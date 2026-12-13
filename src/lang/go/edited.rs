@@ -435,7 +435,12 @@ pub(crate) fn gate(
             &attempt.attempt_dir.join(&bin.binary),
             &t.name,
             &module.join(&bin.cwd_rel),
-            cfg.timeout_floor.max(Duration::from_secs(30)),
+            crate::exec::test::budget_for_config(
+                &cfg.test_budget,
+                &t.id,
+                &t.name,
+                cfg.timeout_floor.max(Duration::from_secs(30)),
+            ),
             &env,
             cfg.go.short,
         )?;

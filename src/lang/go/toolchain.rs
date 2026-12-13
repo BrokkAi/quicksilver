@@ -8,6 +8,31 @@ use std::{
     process::Command,
 };
 
+pub(crate) fn is_inherited_build_env_key(name: &str) -> bool {
+    name.starts_with("CGO_")
+        || matches!(
+            name,
+            "CC" | "CXX"
+                | "AR"
+                | "FC"
+                | "PKG_CONFIG"
+                | "GORACE"
+                | "GOAMD64"
+                | "GOARM"
+                | "GOARM64"
+                | "GO386"
+                | "GOMIPS"
+                | "GOMIPS64"
+                | "GOPPC64"
+                | "GORISCV64"
+                | "GOWASM"
+                | "GOLOONG64"
+                | "GOFIPS140"
+                | "GODEBUG"
+                | "GOEXPERIMENT"
+        )
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceMode {
     Module,

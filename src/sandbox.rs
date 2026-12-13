@@ -518,42 +518,24 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             &overrides,
         )?;
         let keep = |name: &str| {
-            matches!(
-                name,
-                "GOOS"
-                    | "GOARCH"
-                    | "GOLOONG64"
-                    | "AR"
-                    | "GOINSECURE"
-                    | "GOVCS"
-                    | "GOCACHE"
-                    | "GOAMD64"
-                    | "GOARM"
-                    | "GOARM64"
-                    | "GO386"
-                    | "GOMIPS"
-                    | "GOMIPS64"
-                    | "GOPPC64"
-                    | "GORISCV64"
-                    | "GOWASM"
-                    | "GOFIPS140"
-                    | "GODEBUG"
-                    | "GOMODCACHE"
-                    | "GOPATH"
-                    | "GOROOT"
-                    | "GOWORK"
-                    | "GOEXPERIMENT"
-                    | "GORACE"
-                    | "GOPROXY"
-                    | "GOPRIVATE"
-                    | "GONOPROXY"
-                    | "GONOSUMDB"
-                    | "GOSUMDB"
-                    | "CGO_ENABLED"
-                    | "CC"
-                    | "CXX"
-                    | "PKG_CONFIG"
-            ) || name.starts_with("CGO_")
+            crate::lang::go::toolchain::is_inherited_build_env_key(name)
+                || matches!(
+                    name,
+                    "GOOS"
+                        | "GOARCH"
+                        | "GOCACHE"
+                        | "GOMODCACHE"
+                        | "GOPATH"
+                        | "GOROOT"
+                        | "GOWORK"
+                        | "GOPROXY"
+                        | "GOPRIVATE"
+                        | "GONOPROXY"
+                        | "GONOSUMDB"
+                        | "GOSUMDB"
+                        | "GOINSECURE"
+                        | "GOVCS"
+                )
         };
         let mut fixed = BTreeMap::new();
         for (key, value) in &resolved.values {
@@ -562,8 +544,11 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             }
         }
         for (key, value) in &resolved.env {
-            if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+            if let Some(key) = key.to_str() {
                 if keep(key) {
+                    let value = value
+                        .to_str()
+                        .with_context(|| format!("non-UTF-8 Go environment value for {key}"))?;
                     fixed.insert(key.to_string(), value.to_string());
                 }
             }
@@ -639,6 +624,12 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
                     "[test-env] {key} conflicts with the resolved Go environment"
                 );
             }
+        }
+        for key in cfg.test_env.keys() {
+            anyhow::ensure!(
+                !crate::lang::go::toolchain::is_inherited_build_env_key(key) || fixed.contains_key(key),
+                "[test-env] {key} conflicts with the resolved Go environment; set it in [build-env] instead"
+            );
         }
         settings.go_fixed = fixed.into_iter().collect();
     }
@@ -877,6 +868,21 @@ mod tests {
         configure_go(&mut settings, &cfg).unwrap();
         let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
         assert_eq!(vars["GOOS"], std::env::consts::OS);
+        cfg.build_env.insert("FC".into(), "fixture-fc".into());
+        cfg.build_env.insert("CGO_CFLAGS_ALLOW".into(), ".*".into());
+        configure_go(&mut settings, &cfg).unwrap();
+        let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
+        assert_eq!(vars["FC"], "fixture-fc");
+        assert_eq!(vars["CGO_CFLAGS_ALLOW"], ".*");
+        cfg.build_env.remove("CGO_CFLAGS_ALLOW");
+        if std::env::var_os("CGO_CFLAGS_ALLOW").is_none() {
+            cfg.test_env.insert("CGO_CFLAGS_ALLOW".into(), ".*".into());
+            assert!(configure_go(&mut settings, &cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("set it in [build-env] instead"));
+            cfg.test_env.clear();
+        }
         cfg.test_env.insert("GOOS".into(), "plan9".into());
         assert!(configure_go(&mut settings, &cfg)
             .unwrap_err()

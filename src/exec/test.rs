@@ -258,13 +258,31 @@ pub fn set_test_budgets(budgets: &std::collections::BTreeMap<String, f64>) {
     }
 }
 
+pub(crate) fn budget_with_minimum<F>(id: &str, name: &str, budget: Duration, lookup: F) -> Duration
+where
+    F: Fn(&str) -> Option<Duration>,
+{
+    [id, name]
+        .iter()
+        .filter_map(|k| lookup(k))
+        .fold(budget, |b, m| b.max(m))
+}
+
+pub(crate) fn budget_for_config(
+    budgets: &std::collections::BTreeMap<String, f64>,
+    id: &str,
+    name: &str,
+    budget: Duration,
+) -> Duration {
+    budget_with_minimum(id, name, budget, |k| {
+        budgets.get(k).map(|secs| duration_from_secs(*secs))
+    })
+}
+
 /// `budget`, raised to the test's configured minimum.
 fn with_minimum(t: &ResolvedTest, budget: Duration) -> Duration {
     let map = TEST_BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
-    [t.id.as_str(), t.name.as_str()]
-        .iter()
-        .filter_map(|k| map.get(*k))
-        .fold(budget, |b, m| b.max(*m))
+    budget_with_minimum(&t.id, &t.name, budget, |k| map.get(k).copied())
 }
 
 /// CPU growth this large establishes extra computation independently of host load.
@@ -2302,5 +2320,27 @@ mod child_identity_tests {
             .to_string()
             .contains("predates child executable"));
         validate_children(&run, &target, false).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod budget_config_regressions {
+    use super::*;
+    #[test]
+    fn configured_minimum_uses_both_keys_and_floor() {
+        let mut map = std::collections::BTreeMap::new();
+        let base = Duration::from_secs(10);
+        let get = |m: &std::collections::BTreeMap<String, f64>, b| {
+            budget_for_config(m, "pkg::test", "test", b)
+        };
+        assert_eq!(get(&map, base), base);
+        map.insert("test".into(), 20.0);
+        assert_eq!(get(&map, base), Duration::from_secs(20));
+        map.clear();
+        map.insert("pkg::test".into(), 30.0);
+        assert_eq!(get(&map, base), Duration::from_secs(30));
+        map.insert("test".into(), 40.0);
+        assert_eq!(get(&map, base), Duration::from_secs(40));
+        assert_eq!(get(&map, Duration::from_secs(50)), Duration::from_secs(50));
     }
 }

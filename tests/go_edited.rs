@@ -1974,3 +1974,159 @@ fn go_shared_test_names_select_sites_from_both_packages() {
         );
     }
 }
+
+#[test]
+fn go_budget_applies_to_baseline_and_gates_and_timeout_cache_is_retried() {
+    use cargo_quicksilver::{
+        baseline,
+        lang::Language,
+        types::{BaselineFailure, BaselineFailureKind},
+        worktree,
+    };
+    let f = GoFixture::new(&[
+        ("value.go", "package fixture\nfunc Value() bool { return true }\n"),
+        ("value_test.go", "package fixture\nimport (\"testing\"; \"flag\")\nfunc TestBudget(t *testing.T) { if got:=flag.Lookup(\"test.timeout\").Value.String(); got != \"1m40s\" { t.Fatal(got) }; if !Value() { t.Fatal(\"bad\") } }\n"),
+    ]);
+    std::fs::write(
+        f.root.path().join("quicksilver.toml"),
+        "[test-budget]\nTestBudget = 95.0\n[map]\nfail-on-extra-baseline = true\n",
+    )
+    .unwrap();
+    f.git(&["add", "quicksilver.toml"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "config",
+    ]);
+    f.must(&["map"]);
+    let repo = worktree::repo_of(f.root.path()).unwrap();
+    let mut cfg = support::cfg_for(f.root.path());
+    cfg.language = Language::Go;
+    cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
+    let paths = cfg.paths();
+    let mut report = baseline::load_baseline_report(&paths).unwrap().unwrap();
+    report.failures.push(BaselineFailure {
+        id: "example.com/extra::TestTimeout".into(),
+        kind: BaselineFailureKind::Timeout,
+    });
+    baseline::write_baseline_report(&paths, &report).unwrap();
+    std::fs::write(
+        f.root.path().join("quicksilver.toml"),
+        "[test-budget]\nTestBudget = 95.0\n[map]\nfail-on-extra-baseline = true\n",
+    )
+    .unwrap();
+    f.must(&["map"]);
+    assert!(baseline::load_baseline_report(&paths)
+        .unwrap()
+        .unwrap()
+        .failures
+        .is_empty());
+    f.replace("value.go", "return true", "return false");
+    f.must(&["build"]);
+}
+
+#[test]
+fn cgo_allow_drift_is_refused_and_explicit_build_env_masks_ambient() {
+    let f = GoFixture::new(&[
+        ("value.go", "package fixture\nfunc Value() bool { return true }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n"),
+    ]);
+    let run = |args: &[&str], value: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quicksilver"));
+        cmd.arg("--manifest-path")
+            .arg(f.root.path())
+            .args(args)
+            .current_dir(f.root.path())
+            .env("PATH", &f.path);
+        if let Some(value) = value {
+            cmd.env("CGO_CFLAGS_ALLOW", value);
+        } else {
+            cmd.env_remove("CGO_CFLAGS_ALLOW");
+        }
+        cmd.output().unwrap()
+    };
+    let must = |args: &[&str], value| {
+        let out = run(args, value);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    must(&["map"], Some(".*"));
+    f.replace("value.go", "return true", "return false");
+    must(&["build"], Some(".*"));
+    must(&["test"], Some(".*"));
+    let state = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver/state");
+    fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn visit(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        visit(root, &path, out);
+                    } else if path.is_file() {
+                        out.insert(
+                            path.strip_prefix(root).unwrap().to_owned(),
+                            std::fs::read(path).unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+        let mut out = Default::default();
+        visit(dir, dir, &mut out);
+        out
+    }
+    let before = snapshot(&state);
+    for value in [Some("different"), None] {
+        for args in [
+            &["build"][..],
+            &["test"][..],
+            &["test", "--again", "errored"][..],
+            &["uncovered"][..],
+            &["pending"][..],
+            &["survivors"][..],
+        ] {
+            let out = run(args, value);
+            assert!(!out.status.success(), "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("quicksilver map"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(snapshot(&state), before, "{args:?}");
+        }
+    }
+    f.replace("value.go", "return false", "return true");
+    std::fs::write(
+        f.root.path().join("quicksilver.toml"),
+        "[build-env]\nCGO_CFLAGS_ALLOW = '.*'\n",
+    )
+    .unwrap();
+    f.git(&["add", "quicksilver.toml"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "config",
+    ]);
+    must(&["map"], Some(".*"));
+    f.replace("value.go", "return true", "return false");
+    must(&["build"], Some("different"));
+    must(&["test"], None);
+}

@@ -37,6 +37,37 @@ fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
     Ok(Some(crate::util::sha256_bytes(&serde_json::to_vec(value)?)))
 }
 
+fn effective_build_env_digest_from(
+    explicit: &BTreeMap<String, String>,
+    ambient: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Option<String>> {
+    let mut effective = BTreeMap::<String, Vec<u8>>::new();
+    for (key, value) in ambient {
+        if let Some(key) = key.to_str() {
+            if super::toolchain::is_inherited_build_env_key(key) && !explicit.contains_key(key) {
+                #[cfg(unix)]
+                let bytes = {
+                    use std::os::unix::ffi::OsStrExt;
+                    value.as_os_str().as_bytes().to_vec()
+                };
+                #[cfg(not(unix))]
+                let bytes = value.to_string_lossy().as_bytes().to_vec();
+                effective.insert(key.to_owned(), bytes);
+            }
+        }
+    }
+    for (key, value) in explicit {
+        if super::toolchain::is_inherited_build_env_key(key) {
+            effective.insert(key.clone(), value.as_bytes().to_vec());
+        }
+    }
+    digest(&(explicit, effective))
+}
+
+fn effective_build_env_digest(explicit: &BTreeMap<String, String>) -> Result<Option<String>> {
+    effective_build_env_digest_from(explicit, std::env::vars_os())
+}
+
 fn go_env_digest(values: &BTreeMap<String, String>) -> Result<Option<String>> {
     digest(
         &values
@@ -73,7 +104,6 @@ fn go_env_digest(values: &BTreeMap<String, String>) -> Result<Option<String>> {
                             | "GOVCS"
                             | "NETRC"
                             | "GCCGO"
-                            | "AR"
                     )
             })
             .collect::<BTreeMap<_, _>>(),
@@ -94,7 +124,14 @@ pub fn verify_config_pins(cfg: &Config, pinned: &GoProvenance) -> Result<()> {
         && cfg.go.mod_mode == pinned.mod_mode
         && cfg.go.include_generated == pinned.include_generated
         && cfg.go.bin_target == pinned.bin_target
-        && digest(&cfg.build_env)? == pinned.build_env_digest
+        && effective_build_env_digest(&cfg.build_env)? == pinned.build_env_digest
+        && cfg
+            .build_env
+            .get("GORACE")
+            .cloned()
+            .or_else(|| std::env::var("GORACE").ok())
+            .filter(|v| !v.is_empty())
+            == pinned.gorace
         && digest(&cfg.test_env)? == pinned.test_env_digest
         && digest(&raw_flags)? == pinned.goflags_digest;
     anyhow::ensure!(
@@ -246,7 +283,7 @@ pub fn resolve_go_provenance(
         gorace: val("GORACE"),
         goflags_digest: digest(&raw_flags)?,
         go_env_digest: go_env_digest(&env.values)?,
-        build_env_digest: digest(&cfg.build_env)?,
+        build_env_digest: effective_build_env_digest(&cfg.build_env)?,
         test_env_digest: digest(&cfg.test_env)?,
         mutation_packages: mutations,
         test_packages,
@@ -358,6 +395,10 @@ fn prepare_go_baseline_in(
             && report.go_provenance.as_ref() == Some(&context.provenance)
             && report.baseline_runs >= cfg.baseline_runs.max(1)
             && !report.tests.is_empty()
+            && !report
+                .failures
+                .iter()
+                .any(|f| f.kind == BaselineFailureKind::Timeout)
         {
             let blocking: Vec<_> = report
                 .failures
@@ -470,7 +511,12 @@ fn prepare_go_baseline_in(
                             &binary,
                             &test.name,
                             &cwd,
-                            cfg.timeout_floor.max(Duration::from_secs(60)),
+                            crate::exec::test::budget_for_config(
+                                &cfg.test_budget,
+                                &test.id,
+                                &test.name,
+                                cfg.timeout_floor.max(Duration::from_secs(60)),
+                            ),
                             &direct_env,
                             cfg.go.short,
                         )
@@ -600,6 +646,53 @@ mod package_selection_tests {
 #[cfg(test)]
 mod go_env_digest_tests {
     use super::*;
+    #[test]
+    fn effective_inherited_environment_tracks_changes_and_shadowing() {
+        let empty = BTreeMap::new();
+        let hash = |explicit: &BTreeMap<String, String>, vars: Vec<(&str, &str)>| {
+            effective_build_env_digest_from(
+                explicit,
+                vars.into_iter().map(|(k, v)| (k.into(), v.into())),
+            )
+            .unwrap()
+        };
+        let base = hash(&empty, vec![]);
+        for key in ["CGO_CFLAGS_ALLOW", "CGO_CFLAGS_DISALLOW", "AR", "FC"] {
+            let first = hash(&empty, vec![(key, "one")]);
+            assert_ne!(base, first);
+            assert_ne!(first, hash(&empty, vec![(key, "two")]));
+        }
+        let explicit = BTreeMap::from([("CGO_CFLAGS_ALLOW".into(), "fixed".into())]);
+        assert_eq!(
+            hash(&explicit, vec![]),
+            hash(&explicit, vec![("CGO_CFLAGS_ALLOW", "other")])
+        );
+        assert_eq!(
+            base,
+            hash(
+                &empty,
+                vec![("GOMOD", "x"), ("GOGCCFLAGS", "y"), ("GOTELEMETRYDIR", "z")]
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_inherited_values_are_distinct() {
+        use std::os::unix::ffi::OsStringExt;
+        let hash = |v| {
+            effective_build_env_digest_from(
+                &BTreeMap::new(),
+                [(
+                    OsString::from("CGO_CFLAGS_ALLOW"),
+                    OsString::from_vec(vec![v]),
+                )],
+            )
+            .unwrap()
+        };
+        assert_ne!(hash(0xff), hash(0xfe));
+    }
+
     #[test]
     fn local_paths_and_random_build_paths_are_excluded_but_build_settings_are_pinned() {
         let mut values = BTreeMap::from([
