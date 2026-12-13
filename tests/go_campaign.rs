@@ -509,6 +509,18 @@ fn builtin_run_and_resume_use_go_worker() {
     );
     let journal = root.join(".git/quicksilver-go/root/main/.quicksilver/state/outcomes.jsonl");
     let before = std::fs::read(&journal).unwrap();
+    let sidecar = journal.with_extension("go.json");
+    let sidecar_before = std::fs::read(&sidecar).unwrap();
+    for args in [
+        &["--resume", "--timeout-floor-ms", "15000", "run"][..],
+        &["--resume", "--no-sandbox", "run"][..],
+        &["--resume", "run", "--identity-sample", "1"][..],
+        &["--resume", "run", "--schema-batch-size", "1"][..],
+    ] {
+        assert_eq!(run(root, &path, args).status.code(), Some(2), "{args:?}");
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+    }
     assert_eq!(
         run(root, &path, &["--resume", "--go-short", "run"])
             .status
@@ -516,6 +528,7 @@ fn builtin_run_and_resume_use_go_worker() {
         Some(2)
     );
     assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
     assert_eq!(
         run(root, &path, &["--resume", "--go-tags", "special", "run"])
             .status
@@ -546,6 +559,7 @@ fn builtin_run_and_resume_use_go_worker() {
         Some(2)
     );
     assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
 }
 
 #[test]

@@ -373,7 +373,7 @@ pub struct BaselineReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_provenance: Option<crate::lang::GoProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub go_baseline_budget_digest: Option<String>,
+    pub go_exec_policy_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_invocations: Option<u64>,
     #[serde(default)]

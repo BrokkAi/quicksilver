@@ -44,8 +44,55 @@ fn merge_baseline_failure(
     }
 }
 
-fn go_baseline_budget_digest(cfg: &Config) -> Result<Option<String>> {
-    let floor = cfg.timeout_floor.max(Duration::from_secs(60));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoExecPolicyScope {
+    Baseline,
+    Resume,
+}
+
+fn resolve_nearest_existing(path: &Path) -> PathBuf {
+    let mut ancestor = path;
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => ancestor = parent,
+            _ => break,
+        }
+    }
+    let resolved = ancestor
+        .canonicalize()
+        .unwrap_or_else(|_| ancestor.to_path_buf());
+    resolved.join(path.strip_prefix(ancestor).unwrap_or(Path::new("")))
+}
+
+fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+pub(crate) fn go_exec_policy_digest(
+    cfg: &Config,
+    scope: GoExecPolicyScope,
+) -> Result<Option<String>> {
+    go_exec_policy_digest_from(cfg, scope, std::env::vars_os(), std::env::temp_dir())
+}
+
+fn go_exec_policy_digest_from(
+    cfg: &Config,
+    scope: GoExecPolicyScope,
+    ambient: impl IntoIterator<Item = (OsString, OsString)>,
+    default_temp_dir: PathBuf,
+) -> Result<Option<String>> {
+    let floor = match scope {
+        GoExecPolicyScope::Baseline => cfg.timeout_floor.max(Duration::from_secs(60)),
+        GoExecPolicyScope::Resume => cfg.timeout_floor,
+    };
     let budgets: BTreeMap<&str, (u64, u32)> = cfg
         .test_budget
         .iter()
@@ -54,7 +101,37 @@ fn go_baseline_budget_digest(cfg: &Config) -> Result<Option<String>> {
             (k.as_str(), (d.as_secs(), d.subsec_nanos()))
         })
         .collect();
-    digest(&((floor.as_secs(), floor.subsec_nanos()), budgets))
+    let sandbox_identity = if cfg.sandbox {
+        let parent = cfg.sandbox_dir.clone().unwrap_or(default_temp_dir);
+        (
+            true,
+            Some((
+                os_bytes(parent.as_os_str()),
+                os_bytes(resolve_nearest_existing(&parent).as_os_str()),
+            )),
+            BTreeMap::new(),
+        )
+    } else {
+        let values: BTreeMap<String, Vec<u8>> = ambient
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.to_str()?;
+                (crate::sandbox::SANDBOX_ENV_KEYS.contains(&key) && !cfg.test_env.contains_key(key))
+                    .then(|| (key.to_owned(), os_bytes(&v)))
+            })
+            .collect();
+        (false, None, values)
+    };
+    let tag = match scope {
+        GoExecPolicyScope::Baseline => "baseline",
+        GoExecPolicyScope::Resume => "resume",
+    };
+    digest(&(
+        tag,
+        (floor.as_secs(), floor.subsec_nanos()),
+        budgets,
+        sandbox_identity,
+    ))
 }
 
 fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
@@ -414,11 +491,11 @@ fn prepare_go_baseline_in(
         provenance,
         go_sandbox_env,
     };
-    let budget_digest = go_baseline_budget_digest(cfg)?;
+    let budget_digest = go_exec_policy_digest(cfg, GoExecPolicyScope::Baseline)?;
     if let Some(report) = crate::baseline::load_baseline_report(paths)? {
         if report.language == Some(Language::Go)
             && report.go_provenance.as_ref() == Some(&context.provenance)
-            && report.go_baseline_budget_digest == budget_digest
+            && report.go_exec_policy_digest == budget_digest
             && report.baseline_runs >= cfg.baseline_runs.max(1)
             && !report.tests.is_empty()
             && !report
@@ -617,7 +694,7 @@ fn prepare_go_baseline_in(
         baseline_runs: cfg.baseline_runs.max(1),
         language: Some(Language::Go),
         go_provenance: Some(context.provenance.clone()),
-        go_baseline_budget_digest: budget_digest,
+        go_exec_policy_digest: budget_digest,
         build_invocations: Some(builds),
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
@@ -722,20 +799,101 @@ mod go_env_digest_tests {
             diff_against: None,
             identity_sample: 0,
         };
-        let default_60s = go_baseline_budget_digest(&cfg).unwrap();
+        let hash = |cfg: &Config, scope, home: &str, tmp: &str, default: &str| {
+            go_exec_policy_digest_from(
+                cfg,
+                scope,
+                vec![
+                    (OsString::from("HOME"), OsString::from(home)),
+                    (OsString::from("TMPDIR"), OsString::from(tmp)),
+                ],
+                PathBuf::from(default),
+            )
+            .unwrap()
+        };
+        let baseline_10 = hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp");
+        let resume_10 = hash(&cfg, GoExecPolicyScope::Resume, "a", "t", "/tmp");
+        cfg.timeout_floor = Duration::from_secs(30);
+        assert_eq!(
+            baseline_10,
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp")
+        );
+        assert_ne!(
+            resume_10,
+            hash(&cfg, GoExecPolicyScope::Resume, "a", "t", "/tmp")
+        );
+        assert_ne!(
+            baseline_10,
+            hash(&cfg, GoExecPolicyScope::Baseline, "b", "t", "/tmp")
+        );
+        assert_ne!(
+            baseline_10,
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "u", "/tmp")
+        );
+        cfg.sandbox_dir = Some("ignored".into());
+        assert_eq!(
+            baseline_10,
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp")
+        );
+        cfg.test_env.insert("HOME".into(), "pinned".into());
+        assert_eq!(
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp"),
+            hash(&cfg, GoExecPolicyScope::Baseline, "b", "t", "/tmp")
+        );
+        cfg.test_env.clear();
+        cfg.sandbox = true;
+        cfg.sandbox_dir = None;
+        assert_ne!(
+            baseline_10,
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp")
+        );
+        assert_ne!(
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp/a"),
+            hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp/b")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("a")).unwrap();
+            std::fs::create_dir(dir.path().join("b")).unwrap();
+            let link = dir.path().join("link");
+            symlink(dir.path().join("a"), &link).unwrap();
+            cfg.sandbox_dir = Some(link.join("missing"));
+            let first = hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp");
+            std::fs::remove_file(&link).unwrap();
+            symlink(dir.path().join("b"), &link).unwrap();
+            assert_ne!(
+                first,
+                hash(&cfg, GoExecPolicyScope::Baseline, "a", "t", "/tmp")
+            );
+        }
+        cfg.sandbox = false;
+        cfg.sandbox_dir = None;
+        cfg.timeout_floor = Duration::from_secs(10);
+        let default_60s = go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap();
         cfg.timeout_floor = Duration::from_secs(60);
-        assert_eq!(default_60s, go_baseline_budget_digest(&cfg).unwrap());
+        assert_eq!(
+            default_60s,
+            go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap()
+        );
         cfg.timeout_floor = Duration::from_secs(90);
-        let raised_floor = go_baseline_budget_digest(&cfg).unwrap();
+        let raised_floor = go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap();
         assert_ne!(default_60s, raised_floor);
         cfg.timeout_floor = Duration::from_secs(60);
         cfg.test_budget.insert("TestSlow".into(), 95.0);
-        let with_override = go_baseline_budget_digest(&cfg).unwrap();
+        let with_override = go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap();
         assert_ne!(default_60s, with_override);
         cfg.test_budget.insert("TestSlow".into(), 75.0);
-        assert_ne!(with_override, go_baseline_budget_digest(&cfg).unwrap());
+        assert_ne!(
+            with_override,
+            go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap()
+        );
         cfg.test_budget.clear();
-        assert_eq!(default_60s, go_baseline_budget_digest(&cfg).unwrap());
+        assert_eq!(
+            default_60s,
+            go_exec_policy_digest(&cfg, GoExecPolicyScope::Baseline).unwrap()
+        );
     }
 
     #[test]

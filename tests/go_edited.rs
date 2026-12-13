@@ -170,7 +170,7 @@ fn go_baseline_cache_and_attempt_publication() {
         "package sample\nfunc Value() int { return 1 }\n",
     )
     .unwrap();
-    std::fs::write(root.join("sample_test.go"), "package sample\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"wrong\") } }\nfunc TestSkip(t *testing.T) { t.Skip(\"skip\") }\n").unwrap();
+    std::fs::write(root.join("sample_test.go"), "package sample\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"wrong\") } }\nfunc TestSkip(t *testing.T) { t.Skip(\"skip\") }\nfunc TestSecond(t *testing.T) {}\n").unwrap();
     for dir in ["foo", "foo/v2"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
         std::fs::write(
@@ -214,7 +214,7 @@ fn go_baseline_cache_and_attempt_publication() {
     let paths = cfg.paths();
     let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
     let (ctx, mut report) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
-    assert_eq!(report.tests.len(), 3);
+    assert_eq!(report.tests.len(), 4);
     assert_eq!(report.skipped_tests.len(), 1);
     assert!(report.tests[0].duration_secs > 0.0);
     assert!(report.tests[0].cpu_secs.is_some());
@@ -222,6 +222,15 @@ fn go_baseline_cache_and_attempt_publication() {
     cargo_quicksilver::baseline::write_baseline_report(&paths, &report).unwrap();
     let (_, cached) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
     assert_eq!(cached.suite_secs, 12345.0);
+    cfg.skip_tests = vec!["*TestSecond*".into()];
+    let (_, skipped) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert_ne!(skipped.suite_secs, 12345.0);
+    assert!(!skipped.tests.iter().any(|t| t.id.contains("TestSecond")));
+    cargo_quicksilver::baseline::write_baseline_report(&paths, &skipped).unwrap();
+    cfg.skip_tests.clear();
+    let (_, restored) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert!(restored.tests.iter().any(|t| t.id.contains("TestSecond")));
+
     cfg.go.short = true;
     let (_, rebuilt) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
     assert_ne!(rebuilt.suite_secs, 12345.0);
@@ -2149,4 +2158,78 @@ fn cgo_allow_drift_is_refused_and_explicit_build_env_masks_ambient() {
     f.replace("value.go", "return true", "return false");
     must(&["build"], Some("different"));
     must(&["test"], None);
+}
+
+#[test]
+fn sandbox_toggle_invalidates_go_baseline() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("marker"), "present").unwrap();
+    let fixture = GoFixture::new(&[
+        ("value.go", "package fixture\nfunc Value() int { return 1 }\n"),
+        ("value_test.go", "package fixture\nimport (\"testing\"; \"os\"; \"path/filepath\")\nfunc TestHome(t *testing.T) { if _, err := os.Stat(filepath.Join(os.Getenv(\"HOME\"), \"marker\")); err != nil { t.Fatal(err) } }\n"),
+    ]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(fixture.root.path())
+            .args(args)
+            .current_dir(fixture.root.path())
+            .env("PATH", &fixture.path)
+            .env("HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let first = run(&["--no-sandbox", "map"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = run(&["map"]);
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("red baseline"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+#[test]
+fn go_resume_rejects_in_memory_green_suite_drift() {
+    use cargo_quicksilver::{
+        engine, exec::schema::execute_go, lang::Language, plan::Plan, worktree,
+    };
+    use std::sync::{atomic::AtomicBool, Arc};
+    let fixture = GoFixture::new(&[
+        ("value.go", "package fixture\nfunc Value() int { return 1 }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestOne(t *testing.T) {}\nfunc TestTwo(t *testing.T) {}\n"),
+    ]);
+    let repo = worktree::repo_of(fixture.root.path()).unwrap();
+    let mut cfg = support::cfg_for(fixture.root.path());
+    cfg.language = Language::Go;
+    cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
+    let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
+    let mut prepared = engine::prepare_go(cfg, &lock).unwrap();
+    let journal = prepared.paths.state.join("outcomes.jsonl");
+    execute_go(
+        &prepared,
+        Plan::default(),
+        Arc::new(AtomicBool::new(false)),
+        0,
+    )
+    .unwrap();
+    std::fs::write(&journal, b"saved journal").unwrap();
+    let sidecar = journal.with_extension("go.json");
+    let before = std::fs::read(&sidecar).unwrap();
+    prepared.baseline.tests.pop().unwrap();
+    prepared.cfg.resume = true;
+    assert!(execute_go(
+        &prepared,
+        Plan::default(),
+        Arc::new(AtomicBool::new(false)),
+        0
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&journal).unwrap(), b"saved journal");
+    assert_eq!(std::fs::read(&sidecar).unwrap(), before);
 }

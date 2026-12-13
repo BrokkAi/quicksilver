@@ -133,6 +133,20 @@ impl RealDirs {
 }
 
 /// The variables a sandbox at `dir` sets, before the fixed ones.
+pub(crate) const SANDBOX_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+pub(crate) fn effective_parent(cfg: &Config) -> Option<PathBuf> {
+    cfg.sandbox
+        .then(|| cfg.sandbox_dir.clone().unwrap_or_else(std::env::temp_dir))
+}
+
 fn sandbox_vars(dir: &Path) -> Vec<(String, PathBuf)> {
     let home = dir.join("home");
     vec![
@@ -475,8 +489,7 @@ pub fn current() -> Option<Arc<Settings>> {
 /// any git repository. Sandboxes of QS processes that are gone are deleted.
 pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
     let records = paths.session.join("sandbox");
-    let parent = if cfg.sandbox {
-        let parent = cfg.sandbox_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let parent = if let Some(parent) = effective_parent(cfg) {
         if let Some(git_dir) = enclosing_repository(&parent) {
             bail!(
                 "test sandboxes would go under {}, which git sees as inside the repository at {}, so tests that expect their temporary directory outside a repository would fail; set `dir` under [sandbox] in quicksilver.toml to a directory outside any repository, or pass --no-sandbox",

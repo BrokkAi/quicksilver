@@ -80,11 +80,19 @@ pub(crate) fn prepare_outcomes(
 }
 
 /// Bind Go built-in outcomes to their canonical provenance in a separate sidecar.
+pub(crate) struct GoRunResumeSpec<'a> {
+    pub provenance: &'a crate::lang::GoProvenance,
+    pub commit: &'a str,
+    pub candidate_digest: &'a str,
+    pub exec_policy_digest: &'a str,
+    pub green_tests_digest: &'a str,
+    pub identity_sample: usize,
+    pub schema_batch_size: usize,
+}
+
 pub(crate) fn prepare_go_outcomes(
     path: &std::path::Path,
-    provenance: &crate::lang::GoProvenance,
-    commit: &str,
-    candidate_digest: &str,
+    spec: &GoRunResumeSpec<'_>,
     resume: bool,
 ) -> Result<Vec<Outcome>> {
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -92,11 +100,23 @@ pub(crate) fn prepare_go_outcomes(
         commit: String,
         provenance: crate::lang::GoProvenance,
         candidate_digest: String,
+        #[serde(default)]
+        exec_policy_digest: Option<String>,
+        #[serde(default)]
+        green_tests_digest: Option<String>,
+        #[serde(default)]
+        identity_sample: Option<usize>,
+        #[serde(default)]
+        schema_batch_size: Option<usize>,
     }
     let current = GoRunIdentity {
-        commit: commit.to_owned(),
-        provenance: provenance.clone(),
-        candidate_digest: candidate_digest.to_owned(),
+        commit: spec.commit.to_owned(),
+        provenance: spec.provenance.clone(),
+        candidate_digest: spec.candidate_digest.to_owned(),
+        exec_policy_digest: Some(spec.exec_policy_digest.to_owned()),
+        green_tests_digest: Some(spec.green_tests_digest.to_owned()),
+        identity_sample: Some(spec.identity_sample),
+        schema_batch_size: Some(spec.schema_batch_size),
     };
     let sidecar = path.with_extension("go.json");
     let outcomes = if resume && (path.is_file() || sidecar.is_file()) {
@@ -108,7 +128,7 @@ pub(crate) fn prepare_go_outcomes(
         let prior: GoRunIdentity = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
             prior == current,
-            "Go commit, provenance, or candidate set differs from saved outcomes; start a new run without --resume"
+            "Go commit, provenance, execution policy, green test suite, or candidate set differs from saved outcomes; start a new run without --resume"
         );
         load_resume(path)?
     } else {
@@ -125,24 +145,53 @@ pub(crate) fn prepare_go_outcomes(
 mod tests {
     use super::*;
     #[test]
-    fn go_resume_pins_commit_provenance_and_candidate_set() {
+    fn go_resume_refuses_identity_drift_without_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("outcomes.jsonl");
+        let sidecar = path.with_extension("go.json");
         let provenance = crate::lang::GoProvenance::default();
-        prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-a", false).unwrap();
-        assert!(prepare_go_outcomes(&path, &provenance, "commit-b", "candidates-a", true).is_err());
-        fs::write(&path, "").unwrap();
-        assert!(prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-a", true).is_ok());
-        let prior = fs::read(path.with_extension("go.json")).unwrap();
-        assert!(prepare_go_outcomes(&path, &provenance, "commit-b", "candidates-a", true).is_err());
-        assert!(prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-b", true).is_err());
-        let changed = crate::lang::GoProvenance {
-            short: true,
-            ..provenance
+        let mut spec = GoRunResumeSpec {
+            provenance: &provenance,
+            commit: "a",
+            candidate_digest: "b",
+            exec_policy_digest: "c",
+            green_tests_digest: "d",
+            identity_sample: 0,
+            schema_batch_size: 2,
         };
-        assert!(prepare_go_outcomes(&path, &changed, "commit-a", "candidates-a", true).is_err());
-        assert_eq!(prior, fs::read(path.with_extension("go.json")).unwrap());
-        assert_eq!(fs::read(&path).unwrap(), b"");
+        prepare_go_outcomes(&path, &spec, false).unwrap();
+        fs::write(&path, b"journal").unwrap();
+        let current = fs::read(&sidecar).unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&current).unwrap();
+        for key in [
+            "exec_policy_digest",
+            "green_tests_digest",
+            "identity_sample",
+            "schema_batch_size",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let old = fs::read(&sidecar).unwrap();
+        assert!(prepare_go_outcomes(&path, &spec, true).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), b"journal");
+        fs::write(&sidecar, &current).unwrap();
+        for i in 0..4 {
+            match i {
+                0 => spec.exec_policy_digest = "changed",
+                1 => spec.green_tests_digest = "changed",
+                2 => spec.identity_sample = 1,
+                _ => spec.schema_batch_size = 1,
+            }
+            assert!(prepare_go_outcomes(&path, &spec, true).is_err());
+            assert_eq!(fs::read(&sidecar).unwrap(), current);
+            assert_eq!(fs::read(&path).unwrap(), b"journal");
+            spec.exec_policy_digest = "c";
+            spec.green_tests_digest = "d";
+            spec.identity_sample = 0;
+            spec.schema_batch_size = 2;
+        }
     }
     #[test]
     fn run_resume_refuses_profile_drift_without_relabeling_old_verdicts() {

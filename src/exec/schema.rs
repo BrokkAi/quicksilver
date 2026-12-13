@@ -78,11 +78,24 @@ fn execute_inner(
     let mut outcomes = Vec::new();
     let outcomes_path = paths.state.join("outcomes.jsonl");
     let decided = if cfg.language == crate::lang::Language::Go {
-        let baseline =
-            crate::baseline::load_baseline_report(paths)?.context("Go run requires a baseline")?;
-        let provenance = baseline
-            .go_provenance
-            .context("Go baseline lacks provenance")?;
+        let prepared = go.context("Go run requires prepared Go context")?;
+        let provenance = &prepared.context.provenance;
+        let mut green_tests: Vec<_> = prepared
+            .baseline
+            .tests
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        green_tests.sort_unstable();
+        let green_tests_digest = crate::util::sha256_bytes(&serde_json::to_vec(&(
+            prepared.baseline.baseline_runs,
+            green_tests,
+        ))?);
+        let exec_policy_digest = crate::lang::go::baseline::go_exec_policy_digest(
+            cfg,
+            crate::lang::go::baseline::GoExecPolicyScope::Resume,
+        )?
+        .context("missing Go execution policy digest")?;
         let mut ids: Vec<_> = plan
             .not_covered
             .iter()
@@ -97,9 +110,15 @@ fn execute_inner(
         let digest = crate::util::sha256_bytes(&serde_json::to_vec(&ids)?);
         crate::exec::prepare_go_outcomes(
             &outcomes_path,
-            &provenance,
-            &provenance.commit,
-            &digest,
+            &crate::exec::GoRunResumeSpec {
+                provenance,
+                commit: &provenance.commit,
+                candidate_digest: &digest,
+                exec_policy_digest: &exec_policy_digest,
+                green_tests_digest: &green_tests_digest,
+                identity_sample: cfg.identity_sample,
+                schema_batch_size: cfg.schema_batch_size,
+            },
             cfg.resume,
         )?
     } else {
