@@ -2074,3 +2074,171 @@ fn toolchain_runner_kills_children_holding_output_open() {
     assert_eq!(result.outcome, GoTestOutcome::Timeout);
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_runner_does_not_wait_for_detached_pipe_holders() {
+    use cargo_quicksilver::lang::go::{
+        test_run::run_test,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/detached\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    for running in [false, true] {
+        for flood in [false, true] {
+            let path = dir.path().join("test-bin");
+            let writer = if flood {
+                "while :; do printf 1234567890; done"
+            } else {
+                "sleep 20"
+            };
+            let leader = if running { "sleep 20" } else { ":" };
+            fs::write(&path, format!("#!/bin/sh\nsetsid sh -c 'echo $$ > detached.pid; {writer}' &\nwhile [ ! -f detached.pid ]; do sleep .01; done\n{leader}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let start = Instant::now();
+            let outcome = run_test(
+                &path,
+                "TestA",
+                false,
+                Duration::from_millis(200),
+                &env,
+                dir.path(),
+            );
+            let pid: i32 = fs::read_to_string(dir.path().join("detached.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            fs::remove_file(dir.path().join("detached.pid")).unwrap();
+            assert_eq!(outcome.unwrap().outcome, GoTestOutcome::Timeout);
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn embed_checker_batches_probes_and_attributes_parent_overlaps() {
+    use cargo_quicksilver::lang::go::{
+        schema::find_embed_conflicting_packages,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/check\n\ngo 1.21\n",
+    )
+    .unwrap();
+    for package in ["a", "b"] {
+        fs::create_dir(dir.path().join(package)).unwrap();
+        fs::write(
+            dir.path().join(package).join("file.go"),
+            format!("package {package}\nfunc Value() bool {{ return true }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("root.go"), "package root\n").unwrap();
+    let mut env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut packages = env
+        .load_packages(dir.path(), &["./...".into()], &[], false, "readonly")
+        .unwrap();
+    let count = dir.path().join("calls");
+    let wrapper = dir.path().join("gowrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = list ]; then echo x >> '{}'; fi\nexec '{}' \"$@\"\n",
+            count.display(),
+            env.go.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    env.go = wrapper;
+    let candidates: BTreeMap<_, _> = ["a", "b"]
+        .into_iter()
+        .map(|p| {
+            (
+                format!("example.com/check/{p}"),
+                vec![dir.path().join(p).join("file.go")],
+            )
+        })
+        .collect();
+    assert!(find_embed_conflicting_packages(
+        &env,
+        dir.path(),
+        &packages,
+        &candidates,
+        &[],
+        false,
+        "readonly"
+    )
+    .unwrap()
+    .is_empty());
+    assert!(!count.exists());
+    fs::write(
+        dir.path().join("root.go"),
+        "package root\nimport \"embed\"\n//go:embed a/*.go b/*.go\nvar files embed.FS\n",
+    )
+    .unwrap();
+    packages = env
+        .load_packages(dir.path(), &["./...".into()], &[], false, "readonly")
+        .unwrap();
+    fs::remove_file(&count).unwrap();
+    let conflicts = find_embed_conflicting_packages(
+        &env,
+        dir.path(),
+        &packages,
+        &candidates,
+        &[],
+        false,
+        "readonly",
+    )
+    .unwrap();
+    assert_eq!(conflicts.len(), 2);
+    assert!(!count.exists());
+    let candidates = candidates.into_keys().map(|k| (k, Vec::new())).collect();
+    let conflicts = find_embed_conflicting_packages(
+        &env,
+        dir.path(),
+        &packages,
+        &candidates,
+        &[],
+        false,
+        "readonly",
+    )
+    .unwrap();
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+}

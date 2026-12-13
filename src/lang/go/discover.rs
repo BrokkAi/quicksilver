@@ -82,14 +82,112 @@ pub fn variants(f: &ScannedGoFn, shadowed: &[String]) -> Vec<GoBuiltinVariant> {
     out
 }
 
+// Conservative lexical comparison: malformed or ambiguous text never suppresses a mutant.
+fn lexical_tokens(s: &str) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        match b[i] {
+            b'"' | b'\'' | b'`' => {
+                let quote = b[i];
+                i += 1;
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if quote != b'`' && b[i] == b'\\' {
+                        i += 1;
+                        if i == b.len() {
+                            return None;
+                        }
+                    }
+                    if quote != b'`' && b[i] == b'\n' {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && &b[i..i + 2] != b"*/" {
+                    i += 1;
+                }
+                if i + 1 >= b.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            c if c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii() => {
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || !b[i].is_ascii())
+                {
+                    i += 1;
+                }
+                // Numeric literals can absorb a following dot or exponent sign.
+                // Keep the mutant when that boundary needs a full Go lexer.
+                if c.is_ascii_digit()
+                    && (b.get(i) == Some(&b'.')
+                        || (matches!(b.get(i.wrapping_sub(1)), Some(b'e' | b'E' | b'p' | b'P'))
+                            && matches!(b.get(i), Some(b'+' | b'-'))))
+                {
+                    return None;
+                }
+            }
+            c if b"+-*/%&|^<>=!:".contains(&c) => {
+                i += 1;
+                while i < b.len() && b"+-*/%&|^<>=!:".contains(&b[i]) {
+                    i += 1;
+                }
+                // Preserve adjacency of minus to preceding tokens conservatively.
+                if c == b'-' && start > 0 && !b[start - 1].is_ascii_whitespace() {
+                    return None;
+                }
+            }
+            c if b"()[]{}.,;".contains(&c) => {
+                if c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => return None,
+        }
+        tokens.push(s.get(start..i)?);
+    }
+    Some(tokens)
+}
+
 /// Construct physical locations and stable IDs for a scanned function.
 pub fn expand(f: &ScannedGoFn, shadowed: &[String], source: &str) -> Vec<GoDiscoveredMutant> {
     let path = crate::util::rel_slash(&f.rel_path);
     let body = source.get(f.body_start_byte..f.body_end_byte).unwrap_or("");
-    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    let original_tokens = lexical_tokens(body);
     variants(f, shadowed)
         .into_iter()
-        .filter(|v| compact(&v.replacement) != compact(body))
+        .filter(
+            |v| match (&original_tokens, lexical_tokens(&v.replacement)) {
+                (Some(original), Some(replacement)) => *original != replacement,
+                _ => true,
+            },
+        )
         .map(|v| {
             let replacement = v.replacement;
             GoDiscoveredMutant {
@@ -184,47 +282,36 @@ pub(crate) fn discover_locked(
             })
             .collect(),
     })?;
-    let mut conflicts = std::collections::BTreeSet::new();
-    for package in &packages {
-        let functions: Vec<_> = scan
-            .functions
-            .iter()
-            .filter(|f| f.package == package.import_path)
-            .collect();
-        if functions.is_empty() || !selected.contains(&package.import_path) {
-            continue;
-        }
-        let generated_path = std::path::Path::new(&package.dir).join("zz_qs_rt_quicksilver.go");
-        let generated = [(
-            generated_path.as_path(),
-            package.name.as_str(),
-            functions.len(),
-        )];
-        let mutated: Vec<_> = functions.iter().map(|f| module.join(&f.rel_path)).collect();
-        let patterns = vec!["./...".to_string()];
-        let probe = super::schema::EmbedProbe {
-            dir: &module,
-            patterns: &patterns,
-            tags: &cfg.go.tags,
-            race: cfg.go.race,
-            mod_mode: env.mod_mode(&cfg.go),
-            generated: &generated,
-            mutated: &mutated,
-        };
-        if let Err(err) = super::schema::verify_embed_compatibility(&env, &probe) {
-            if format!("{err:#}").contains("conflicts with //go:embed") {
-                conflicts.insert(package.import_path.clone());
-            } else {
-                return Err(err);
-            }
-        }
-    }
     let diff = cfg
         .in_diff
         .as_deref()
         .map(|s| crate::discover::diff_lines(&cfg.repo_root, s))
         .transpose()?;
     let files = crate::discover::file_globset(&cfg.files)?;
+    let mut candidates = std::collections::BTreeMap::<String, Vec<std::path::PathBuf>>::new();
+    for f in &scan.functions {
+        let path = crate::util::rel_slash(&f.rel_path);
+        if selected.contains(&f.package)
+            && !files.as_ref().is_some_and(|g| !g.is_match(&path))
+            && !diff
+                .as_ref()
+                .is_some_and(|d| !d.selects(&path, f.start_line, f.end_line))
+        {
+            candidates
+                .entry(f.package.clone())
+                .or_default()
+                .push(module.join(&f.rel_path));
+        }
+    }
+    let conflicts = super::schema::find_embed_conflicting_packages(
+        &env,
+        &module,
+        &packages,
+        &candidates,
+        &cfg.go.tags,
+        cfg.go.race,
+        env.mod_mode(&cfg.go),
+    )?;
     let mut out = Vec::new();
     for f in &scan.functions {
         let path = crate::util::rel_slash(&f.rel_path);
@@ -345,5 +432,27 @@ mod tests {
         let found = expand(&f, &[], "{ return true }");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].mutant.replacement, "{ return false }");
+    }
+}
+
+#[cfg(test)]
+mod lexical_tests {
+    use super::lexical_tokens;
+    #[test]
+    fn comparison_preserves_literal_contents_and_boundaries() {
+        for (a, b) in [
+            (r#""x y z z y""#, r#""xyzzy""#),
+            (r#"" ""#, r#""""#),
+            ("{ return true }", "{ returntrue }"),
+            ("`a b`", "`ab`"),
+        ] {
+            assert_ne!(lexical_tokens(a), lexical_tokens(b));
+        }
+        assert_eq!(
+            lexical_tokens("{return true}"),
+            lexical_tokens("{\n\treturn true\n}")
+        );
+        assert!(lexical_tokens("return-1").is_none());
+        assert!(lexical_tokens("\"unfinished").is_none());
     }
 }

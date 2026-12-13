@@ -188,6 +188,17 @@ impl WorkerSnapshot {
         if path.file_name().and_then(|s| s.to_str()) != Some("zz_qs_rt_quicksilver.go") {
             bail!("invalid generated path");
         }
+        let relative = path.strip_prefix(&self.worker)?;
+        let tracked = std::process::Command::new("git")
+            .current_dir(&self.worker)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(relative)
+            .output()?;
+        anyhow::ensure!(
+            !tracked.status.success(),
+            "runtime path is tracked: {}",
+            relative.display()
+        );
         match std::fs::symlink_metadata(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
@@ -332,6 +343,134 @@ pub fn parse_go_compiler_errors(worker: &Path, output: &str) -> Result<Vec<GoCom
         });
     }
     Ok(result)
+}
+
+/// Check all workspace consumers and batch-probe generated runtime files.
+pub fn find_embed_conflicting_packages(
+    env: &super::toolchain::ResolvedGoEnv,
+    dir: &Path,
+    workspace_packages: &[super::toolchain::GoPackage],
+    candidates: &BTreeMap<String, Vec<PathBuf>>,
+    tags: &[String],
+    race: bool,
+    mod_mode: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    use std::collections::BTreeSet;
+    let mut conflicts = BTreeSet::new();
+    let mut paths = BTreeMap::new();
+    let mut safety = WorkerSnapshot::new(&env.root)?;
+    for (name, files) in candidates {
+        let package = workspace_packages
+            .iter()
+            .find(|p| &p.import_path == name)
+            .context("missing candidate Go package")?;
+        let runtime = Path::new(&package.dir).join("zz_qs_rt_quicksilver.go");
+        safety.reserve_generated(&runtime)?;
+        for file in files {
+            let file = if file.is_absolute() {
+                file.clone()
+            } else {
+                env.root.join(file)
+            };
+            paths.insert(file.canonicalize()?, name.clone());
+        }
+    }
+    // Reservations do not create files. Drop only after validation.
+    safety.restore()?;
+    for pkg in workspace_packages {
+        for file in pkg
+            .embed_files
+            .iter()
+            .chain(&pkg.test_embed_files)
+            .chain(&pkg.x_test_embed_files)
+        {
+            let path = Path::new(&pkg.dir).join(file).canonicalize()?;
+            if let Some(owner) = paths.get(&path) {
+                conflicts.insert(owner.clone());
+            }
+        }
+    }
+    let embedding: Vec<_> = workspace_packages
+        .iter()
+        .filter(|p| {
+            !p.embed_patterns.is_empty()
+                || !p.test_embed_patterns.is_empty()
+                || !p.x_test_embed_patterns.is_empty()
+        })
+        .collect();
+    let pending: Vec<_> = workspace_packages
+        .iter()
+        .filter(|p| {
+            candidates.contains_key(&p.import_path)
+                && !conflicts.contains(&p.import_path)
+                && embedding
+                    .iter()
+                    .any(|e| Path::new(&p.dir).starts_with(&e.dir))
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(conflicts);
+    }
+    let probe = |packages: &[&super::toolchain::GoPackage]| -> Result<BTreeSet<String>> {
+        let mut snapshot = WorkerSnapshot::new(&env.root)?;
+        let mut generated = BTreeMap::new();
+        for pkg in packages {
+            let path = Path::new(&pkg.dir).join("zz_qs_rt_quicksilver.go");
+            snapshot.reserve_generated(&path)?;
+            std::fs::write(&path, runtime_source(&pkg.name, 1)?)?;
+            generated.insert(path, pkg.import_path.clone());
+        }
+        let result = env.load_packages(dir, &["./...".into()], tags, race, mod_mode);
+        snapshot.restore()?;
+        let loaded = result?;
+        let mut found = BTreeSet::new();
+        for pkg in loaded {
+            for file in pkg
+                .embed_files
+                .iter()
+                .chain(&pkg.test_embed_files)
+                .chain(&pkg.x_test_embed_files)
+            {
+                if let Some(owner) = generated.get(&Path::new(&pkg.dir).join(file)) {
+                    found.insert(owner.clone());
+                }
+            }
+        }
+        Ok(found)
+    };
+    match probe(&pending) {
+        Ok(found) => conflicts.extend(found),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if !is_embed_error(&msg) {
+                return Err(err);
+            }
+            if pending.len() == 1 {
+                conflicts.insert(pending[0].import_path.clone());
+            } else {
+                for pkg in pending {
+                    match probe(&[pkg]) {
+                        Ok(found) => conflicts.extend(found),
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            if is_embed_error(&msg) {
+                                conflicts.insert(pkg.import_path.clone());
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
+fn is_embed_error(message: &str) -> bool {
+    message.contains("cannot embed")
+        || message.contains("go:embed")
+        || (message.contains("pattern ") && message.contains("no matching files found"))
 }
 
 /// Verify existing embedded inputs and probe the package graph with the runtime

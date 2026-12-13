@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const GO_SCHEMA_EPOCH: u32 = 1;
+pub const GO_SCHEMA_EPOCH: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +75,8 @@ pub struct GoProvenance {
     pub gorace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goflags_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_env_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_env_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

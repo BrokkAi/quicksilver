@@ -469,42 +469,26 @@ fn run_go_crate(
             })
             .collect::<Result<Vec<_>>>()?;
         let sites = crate::schema::build_go_sites(&payloads)?;
-        let mut package_counts = BTreeMap::<String, usize>::new();
+        let mut candidates = BTreeMap::<String, Vec<PathBuf>>::new();
         for site in &sites {
-            *package_counts.entry(site.package.clone()).or_default() += 1;
+            candidates
+                .entry(site.package.clone())
+                .or_default()
+                .push(worker.join(&site.path));
         }
-        let generated = package_counts
-            .iter()
-            .map(|(name, count)| {
-                let package = ctx
-                    .packages
-                    .iter()
-                    .find(|p| &p.import_path == name)
-                    .context("missing Go package for embed probe")?;
-                Ok((
-                    PathBuf::from(&package.dir).join("zz_qs_rt_quicksilver.go"),
-                    package.name.clone(),
-                    *count,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let generated_refs: Vec<_> = generated
-            .iter()
-            .map(|(path, name, count)| (path.as_path(), name.as_str(), *count))
-            .collect();
-        let mutated: Vec<_> = sites.iter().map(|s| worker.join(&s.path)).collect();
-        go_schema::verify_embed_compatibility(
+        let conflicts = go_schema::find_embed_conflicting_packages(
             &ctx.env,
-            &go_schema::EmbedProbe {
-                dir: worker,
-                patterns: &["./...".into()],
-                tags: &go_cfg.tags,
-                race: go_cfg.race,
-                mod_mode: ctx.env.mod_mode(&go_cfg),
-                generated: &generated_refs,
-                mutated: &mutated,
-            },
+            worker,
+            &ctx.packages,
+            &candidates,
+            &go_cfg.tags,
+            go_cfg.race,
+            ctx.env.mod_mode(&go_cfg),
         )?;
+        anyhow::ensure!(
+            conflicts.is_empty(),
+            "planned Go packages conflict with //go:embed: {conflicts:?}"
+        );
         let inputs: Vec<_> = sites
             .iter()
             .enumerate()

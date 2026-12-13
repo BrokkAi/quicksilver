@@ -512,20 +512,29 @@ impl ResolvedGoEnv {
                         uses: Vec<Use>,
                     }
                     let parsed: WorkFile = serde_json::from_slice(&output.stdout)?;
-                    let mut packages = BTreeMap::new();
+                    let dir = dir.canonicalize()?;
+                    let mut module_patterns = Vec::new();
                     for entry in parsed.uses {
                         let module = work
                             .parent()
                             .context("workspace has no parent")?
                             .join(entry.disk_path)
                             .canonicalize()?;
-                        for package in
-                            self.load_packages_one(&module, patterns, tags, race, mod_mode)?
-                        {
-                            packages.insert(package.import_path.clone(), package);
-                        }
+                        let relative = module
+                            .strip_prefix(&dir)
+                            .context("workspace module escapes package root")?;
+                        let relative = crate::util::rel_slash(relative);
+                        module_patterns.push(if relative.is_empty() {
+                            "./...".to_owned()
+                        } else {
+                            format!("./{relative}/...")
+                        });
                     }
-                    return Ok(packages.into_values().collect());
+                    anyhow::ensure!(!module_patterns.is_empty(), "workspace has no modules");
+                    let mut packages =
+                        self.load_packages_one(&dir, &module_patterns, tags, race, mod_mode)?;
+                    packages.sort_by(|a, b| a.import_path.cmp(&b.import_path));
+                    return Ok(packages);
                 }
             }
         }

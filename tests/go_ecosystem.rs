@@ -24,11 +24,36 @@ fn workspace_lists_each_main_module_and_rejects_escaping_use() {
         "go 1.20\nuse (\n ./moda\n ./modb\n)\n",
     )
     .unwrap();
-    let env = ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::detect(&root), &BTreeMap::new())
+    let mut env =
+        ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::detect(&root), &BTreeMap::new())
+            .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = root.join("go-wrapper");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = list ]; then echo list >> '{}'; fi\nexec '{}' \"$@\"\n",
+                root.join("list-count").display(),
+                env.go.display()
+            ),
+        )
         .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        env.go = wrapper;
+    }
     let packages = env
         .load_packages(&root, &["./...".into()], &[], false, "readonly")
         .unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read_to_string(root.join("list-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     for name in ["example.com/moda", "example.com/modb"] {
         assert_eq!(packages.iter().filter(|p| p.import_path == name).count(), 1);
     }

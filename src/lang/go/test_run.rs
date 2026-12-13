@@ -123,11 +123,11 @@ pub fn classify_go_attempt(status: ExitStatus, evidence: &GoFrameEvidence) -> Go
             reason: "recording failure or malformed Go test frame".into(),
         };
     }
-    if evidence.saw_skip {
-        return GoTestOutcome::Skipped;
-    }
     if status.success() {
-        if evidence.saw_pass && !evidence.saw_fail {
+        if evidence.saw_run && evidence.saw_skip && !evidence.saw_pass && !evidence.saw_fail {
+            GoTestOutcome::Skipped
+        } else if evidence.saw_run && evidence.saw_pass && !evidence.saw_skip && !evidence.saw_fail
+        {
             GoTestOutcome::Passed
         } else {
             GoTestOutcome::HarnessFault {
@@ -243,12 +243,6 @@ pub fn run_test(
     env: &super::toolchain::ResolvedGoEnv,
     dir: &std::path::Path,
 ) -> anyhow::Result<GoAttempt> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
     let mut command = std::process::Command::new(binary);
     command
         .current_dir(dir)
@@ -258,122 +252,14 @@ pub fn run_test(
         .args(["-test.count=1", "-test.paniconexit0", "-test.v=test2json"])
         .arg(format!(
             "-test.timeout={}ns",
-            budget.saturating_add(Duration::from_secs(5)).as_nanos()
-        ))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+            budget
+                .saturating_add(std::time::Duration::from_secs(5))
+                .as_nanos()
+        ));
     if short {
         command.arg("-test.short");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let (tx, rx) = mpsc::sync_channel(16);
-    let mut readers = Vec::new();
-    for (is_stdout, mut stream) in [
-        (true, Box::new(stdout) as Box<dyn Read + Send>),
-        (false, Box::new(stderr) as Box<dyn Read + Send>),
-    ] {
-        let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx.send((is_stdout, buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }));
-    }
-    drop(tx);
-    let deadline = Instant::now() + budget;
-    let mut parser = GoFrameParser::new(name);
-    let mut tail = std::collections::VecDeque::with_capacity(32768);
-    let mut fatal_tails = [Vec::new(), Vec::new()];
-    let mut saw_fatal = false;
-    let mut status = None;
-    let mut timed_out = false;
-    let mut pipes_closed = false;
-    loop {
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok((stdout, data)) => {
-                if stdout {
-                    parser.push(&data);
-                }
-                {
-                    let fatal_tail = &mut fatal_tails[usize::from(stdout)];
-                    fatal_tail.extend_from_slice(&data);
-                    if fatal_tail
-                        .windows(b"__qs_rt_fatal:".len())
-                        .any(|w| w == b"__qs_rt_fatal:")
-                    {
-                        saw_fatal = true;
-                    }
-                    if fatal_tail.len() > 64 {
-                        fatal_tail.drain(..fatal_tail.len() - 64);
-                    }
-                }
-                for b in data {
-                    if tail.len() == 32768 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(b);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                pipes_closed = true;
-                if status.is_some() {
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
-        }
-        if status.is_none() {
-            status = child.try_wait()?;
-        }
-        if !timed_out && Instant::now() >= deadline && (!pipes_closed || status.is_none()) {
-            timed_out = true;
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-            }
-            #[cfg(not(unix))]
-            child.kill()?;
-            if status.is_none() {
-                status = Some(child.wait()?);
-            }
-        }
-    }
-    for reader in readers {
-        reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("Go output reader panicked"))?;
-    }
-    let mut evidence = parser.finish();
-    evidence.saw_qs_fatal = saw_fatal;
-    let outcome = if timed_out && saw_fatal {
-        GoTestOutcome::HarnessFault {
-            reason: "recording failure or malformed Go test frame".into(),
-        }
-    } else if timed_out {
-        GoTestOutcome::Timeout
-    } else {
-        classify_go_attempt(status.expect("child reaped"), &evidence)
-    };
-    Ok(GoAttempt {
-        outcome,
-        evidence,
-        diagnostic_tail: tail.into(),
-    })
+    Ok(crate::exec::process::run_go_command(command, name, budget)?.0)
 }
 
 fn escape_test_name(name: &str) -> String {
@@ -385,4 +271,57 @@ fn escape_test_name(name: &str) -> String {
         result.push(c);
     }
     result
+}
+
+#[cfg(all(test, unix))]
+mod classification_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn skip_requires_success_and_unambiguous_run() {
+        let skip = GoFrameEvidence {
+            saw_run: true,
+            saw_skip: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_go_attempt(ExitStatus::from_raw(0), &skip),
+            GoTestOutcome::Skipped
+        );
+        assert_eq!(
+            classify_go_attempt(ExitStatus::from_raw(1 << 8), &skip),
+            GoTestOutcome::Failed
+        );
+        assert_eq!(
+            classify_go_attempt(ExitStatus::from_raw(2 << 8), &skip),
+            GoTestOutcome::Crash {
+                code: Some(2),
+                signal: None
+            }
+        );
+        assert_eq!(
+            classify_go_attempt(ExitStatus::from_raw(libc::SIGKILL), &skip),
+            GoTestOutcome::Crash {
+                code: None,
+                signal: Some(libc::SIGKILL)
+            }
+        );
+        let contradictory = GoFrameEvidence {
+            saw_pass: true,
+            ..skip.clone()
+        };
+        assert!(matches!(
+            classify_go_attempt(ExitStatus::from_raw(0), &contradictory),
+            GoTestOutcome::HarnessFault { .. }
+        ));
+        let missing_run = GoFrameEvidence {
+            saw_run: false,
+            ..skip
+        };
+        assert!(matches!(
+            classify_go_attempt(ExitStatus::from_raw(0), &missing_run),
+            GoTestOutcome::HarnessFault { .. }
+        ));
+    }
 }

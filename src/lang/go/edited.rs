@@ -6,7 +6,7 @@ use super::{
         GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest, ScanRequest,
         ScanResponse,
     },
-    schema::{self, EmbedProbe, IsolationSite, WorkerSnapshot},
+    schema::{self, IsolationSite, WorkerSnapshot},
     test_run::GoTestOutcome,
 };
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -461,36 +461,22 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
             )
         })
         .collect();
-    let mut conflicts = BTreeSet::new();
-    for p in &ctx.packages {
-        let funcs: Vec<_> = functions
-            .iter()
-            .filter(|f| f.package == p.import_path)
-            .collect();
-        if funcs.is_empty() {
-            continue;
-        }
-        let generated_path = Path::new(&p.dir).join("zz_qs_rt_quicksilver.go");
-        let generated = [(generated_path.as_path(), p.name.as_str(), funcs.len())];
-        let mutated: Vec<_> = funcs.iter().map(|f| module.join(&f.rel_path)).collect();
-        let patterns = vec!["./...".to_string()];
-        let probe = EmbedProbe {
-            dir: &module,
-            patterns: &patterns,
-            tags: &cfg.go.tags,
-            race: cfg.go.race,
-            mod_mode: ctx.env.mod_mode(&cfg.go),
-            generated: &generated,
-            mutated: &mutated,
-        };
-        if let Err(err) = schema::verify_embed_compatibility(&ctx.env, &probe) {
-            if format!("{err:#}").contains("conflicts with //go:embed") {
-                conflicts.insert(p.import_path.clone());
-            } else {
-                return Err(err);
-            }
-        }
+    let mut candidates = BTreeMap::<String, Vec<PathBuf>>::new();
+    for f in &functions {
+        candidates
+            .entry(f.package.clone())
+            .or_default()
+            .push(module.join(&f.rel_path));
     }
+    let conflicts = schema::find_embed_conflicting_packages(
+        &ctx.env,
+        &module,
+        &ctx.packages,
+        &candidates,
+        &cfg.go.tags,
+        cfg.go.race,
+        ctx.env.mod_mode(&cfg.go),
+    )?;
     functions.retain(|f| {
         if conflicts.contains(&f.package) {
             dropped.push((

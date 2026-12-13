@@ -37,6 +37,49 @@ fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
     Ok(Some(crate::util::sha256_bytes(&serde_json::to_vec(value)?)))
 }
 
+fn go_env_digest(values: &BTreeMap<String, String>) -> Result<Option<String>> {
+    digest(
+        &values
+            .iter()
+            .filter(|(key, _)| {
+                !key.starts_with("GOTELEMETRY")
+                    && !matches!(
+                        key.as_str(),
+                        "GOMOD"
+                            | "GOWORK"
+                            | "GOTOOLDIR"
+                            | "GOGCCFLAGS"
+                            | "GOCACHE"
+                            | "GOMODCACHE"
+                            | "GOPATH"
+                            | "GOROOT"
+                            | "GOTMPDIR"
+                            | "GOENV"
+                            | "GOBIN"
+                            | "GOTOOLCHAIN"
+                            | "GOCACHEPROG"
+                            | "GOHOSTOS"
+                            | "GOHOSTARCH"
+                            | "GOEXE"
+                            | "GOINSECURE"
+                            | "GOTELEMETRY"
+                            | "GOTELEMETRYDIR"
+                            | "GOPROXY"
+                            | "GOPRIVATE"
+                            | "GONOPROXY"
+                            | "GONOSUMDB"
+                            | "GOSUMDB"
+                            | "GOAUTH"
+                            | "GOVCS"
+                            | "NETRC"
+                            | "GCCGO"
+                            | "AR"
+                    )
+            })
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
 /// Check the explicit, secret-free settings pinned by the map before state changes.
 pub fn verify_config_pins(cfg: &Config, pinned: &GoProvenance) -> Result<()> {
     let raw_flags = cfg
@@ -211,6 +254,7 @@ pub fn resolve_go_provenance(
         goexperiment: val("GOEXPERIMENT"),
         gorace: val("GORACE"),
         goflags_digest: digest(&raw_flags)?,
+        go_env_digest: go_env_digest(&env.values)?,
         build_env_digest: digest(&cfg.build_env)?,
         test_env_digest: digest(&cfg.test_env)?,
         mutation_packages: mutations,
@@ -412,6 +456,14 @@ fn prepare_go_baseline_in(
     let started = Instant::now();
     let index = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
+    // Preserve explicitly configured values for direct library callers too.
+    // Placeholder expansion remains the sandbox's responsibility.
+    let direct_env: Vec<_> = cfg
+        .test_env
+        .iter()
+        .filter(|(_, v)| !v.contains(crate::sandbox::PLACEHOLDER))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     std::thread::scope(|scope| {
         for _ in 0..cfg.test_jobs.max(1).min(selected.len()) {
             scope.spawn(|| loop {
@@ -428,7 +480,7 @@ fn prepare_go_baseline_in(
                             &test.name,
                             &cwd,
                             cfg.timeout_floor.max(Duration::from_secs(60)),
-                            &[],
+                            &direct_env,
                             cfg.go.short,
                         )
                     })
@@ -551,5 +603,29 @@ mod package_selection_tests {
         .unwrap_err()
         .to_string()
         .contains("no workspace Go package matches ./cmd/app"));
+    }
+}
+
+#[cfg(test)]
+mod go_env_digest_tests {
+    use super::*;
+    #[test]
+    fn local_paths_and_random_build_paths_are_excluded_but_build_settings_are_pinned() {
+        let mut values = BTreeMap::from([
+            (String::from("GOMOD"), String::from("/tmp/main/go.mod")),
+            (String::from("GOGCCFLAGS"), String::from("/tmp/go-build123")),
+            (String::from("GOAMD64"), String::from("v1")),
+            (String::from("CGO_CFLAGS"), String::from("-O2")),
+        ]);
+        let first = go_env_digest(&values).unwrap();
+        values.insert("GOMOD".into(), "/tmp/verification-random/go.mod".into());
+        values.insert("GOGCCFLAGS".into(), "/tmp/go-build999".into());
+        values.insert("GOTELEMETRYFUTURE".into(), "/tmp/worker-local".into());
+        assert_eq!(first, go_env_digest(&values).unwrap());
+        values.insert("GOAMD64".into(), "v3".into());
+        assert_ne!(first, go_env_digest(&values).unwrap());
+        values.insert("GOAMD64".into(), "v1".into());
+        values.insert("CGO_CFLAGS".into(), "-O3".into());
+        assert_ne!(first, go_env_digest(&values).unwrap());
     }
 }

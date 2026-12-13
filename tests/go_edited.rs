@@ -1590,3 +1590,146 @@ fn go_multi_edit_physical_check_rejects_unused_import() {
         "{json}"
     );
 }
+
+#[test]
+fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidates_baselines() {
+    use cargo_quicksilver::{
+        lang::{
+            go::{
+                baseline::{prepare_go_baseline, resolve_go_provenance},
+                toolchain::{ResolvedGoEnv, WorkspaceMode},
+            },
+            Language,
+        },
+        worktree,
+    };
+    use std::{collections::BTreeMap, ffi::OsString};
+    let f = GoFixture::new(&[("go.work", "go 1.20\nuse .\n"), ("value.go", "package fixture\nfunc Value() bool { return true }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n")]);
+    let repo = worktree::repo_of(f.root.path()).unwrap();
+    let mut cfg = support::cfg_for(f.root.path());
+    cfg.language = Language::Go;
+    cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
+    cfg.build_env.insert("GOAMD64".into(), "v1".into());
+    cfg.build_env.insert("CGO_CFLAGS".into(), "-O2".into());
+    let paths = cfg.paths();
+    let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
+    let (ctx, mut report) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    let commit = worktree::head(f.root.path()).unwrap();
+    let random = format!("verification-{}", cargo_quicksilver::sitemap::random_id());
+    for worker in [
+        paths.main_tree(),
+        worktree::ensure_in(&repo, &cfg.worktree_root, &random, &commit).unwrap(),
+        worktree::ensure_in(&repo, &cfg.worktree_root, "w01", &commit).unwrap(),
+    ] {
+        let mut overrides: BTreeMap<OsString, OsString> = cfg
+            .build_env
+            .iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        overrides.insert("GOTOOLCHAIN".into(), "local".into());
+        overrides.insert("GOENV".into(), "off".into());
+        let env =
+            ResolvedGoEnv::resolve(&worker, &worker, WorkspaceMode::detect(&worker), &overrides)
+                .unwrap();
+        let packages = env
+            .load_packages(
+                &worker,
+                &["./...".into()],
+                &cfg.go.tags,
+                cfg.go.race,
+                env.mod_mode(&cfg.go),
+            )
+            .unwrap();
+        let provenance = resolve_go_provenance(&cfg, &worker, &commit, &env, &packages).unwrap();
+        assert_eq!(
+            provenance.go_env_digest,
+            ctx.provenance.go_env_digest,
+            "{}",
+            worker.display()
+        );
+    }
+    for (key, value) in [("GOAMD64", "v3"), ("CGO_CFLAGS", "-O3")] {
+        report.suite_secs = 12345.0;
+        cargo_quicksilver::baseline::write_baseline_report(&paths, &report).unwrap();
+        let mut changed = cfg.clone();
+        changed.build_env.insert(key.into(), value.into());
+        let (new_ctx, rebuilt) = prepare_go_baseline(&changed, &paths, &lock).unwrap();
+        assert_ne!(
+            new_ctx.provenance.go_env_digest, ctx.provenance.go_env_digest,
+            "{key}"
+        );
+        assert_ne!(rebuilt.suite_secs, 12345.0, "{key}");
+    }
+}
+
+#[test]
+fn inherited_go_build_setting_drift_refuses_build_and_test_before_state_writes() {
+    let f = GoFixture::new(&[("value.go", "package fixture\nfunc Value() bool { return true }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n")]);
+    let run = |args: &[&str], arch: &str, flags: &str| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(f.root.path())
+            .args(args)
+            .current_dir(f.root.path())
+            .env("PATH", &f.path)
+            .env("GOAMD64", arch)
+            .env("CGO_CFLAGS", flags)
+            .output()
+            .unwrap()
+    };
+    let map = run(&["map"], "v1", "-O2");
+    assert!(
+        map.status.success(),
+        "{}",
+        String::from_utf8_lossy(&map.stderr)
+    );
+    f.replace("value.go", "return true", "return false");
+    let build = run(&["build"], "v1", "-O2");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let state = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver/state");
+    fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn visit(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            if !dir.exists() {
+                return;
+            }
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(root, &path, out);
+                } else if path.is_file() {
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_owned(),
+                        std::fs::read(path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = Default::default();
+        visit(dir, dir, &mut out);
+        out
+    }
+    let before = snapshot(&state);
+    for (arch, flags) in [("v3", "-O2"), ("v1", "-O3")] {
+        for cmd in ["build", "test"] {
+            let output = run(&[cmd], arch, flags);
+            assert!(!output.status.success(), "{cmd} {arch} {flags}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("quicksilver map"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(snapshot(&state), before, "{cmd} {arch} {flags}");
+        }
+    }
+}

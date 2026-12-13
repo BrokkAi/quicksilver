@@ -932,3 +932,117 @@ fn builtin_skips_embedded_mutated_source() {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(audit).unwrap()).unwrap();
     assert_eq!(value["lost_kills"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn builtin_list_and_run_batch_embed_checks_and_respect_file_filter() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = tempfile::tempdir().unwrap();
+    let fake_root = bin.path().join("goroot");
+    std::fs::create_dir_all(fake_root.join("bin")).unwrap();
+    let go = Command::new("sh")
+        .args(["-c", "command -v go"])
+        .output()
+        .unwrap();
+    let real_go = String::from_utf8(go.stdout).unwrap().trim().to_owned();
+    let real_root = Command::new(&real_go)
+        .args(["env", "GOROOT"])
+        .output()
+        .unwrap();
+    let real_root = String::from_utf8(real_root.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let log = bin.path().join("go-list.log");
+    let wrapper = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/all.log'\nif [ \"$1\" = env ] && [ \"$2\" = -json ]; then\n  env GOROOT='{real_root}' '{real_go}' \"$@\" | sed 's|\"GOROOT\": \"[^\"]*\"|\"GOROOT\": \"{}\"|'\nelse\n  if [ \"$1\" = list ]; then printf 'list\\n' >> '{}'; fi\n  exec env GOROOT='{real_root}' '{real_go}' \"$@\"\nfi\n", bin.path().display(), fake_root.display(), log.display());
+    for file in [bin.path().join("go"), fake_root.join("bin/go")] {
+        std::fs::write(&file, &wrapper).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let check = Command::new("go")
+        .env("PATH", &path)
+        .args(["env", "-json"])
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains(fake_root.to_str().unwrap()));
+    std::fs::write(root.join("go.mod"), "module example.com/calls\n\ngo 1.20\n").unwrap();
+    for package in ["a", "b", "c"] {
+        std::fs::create_dir(root.join(package)).unwrap();
+        std::fs::write(
+            root.join(package).join("pure.go"),
+            format!("package {package}\nfunc Value() bool {{ return true }}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(package).join("pure_test.go"), format!("package {package}\nimport \"testing\"\nfunc TestValue(t *testing.T) {{ if !Value() {{ t.Fatal(\"bad\") }} }}\n")).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .current_dir(root)
+            .env("PATH", &path)
+            .env_remove("MBX_SESSION_RESTORE")
+            .env_remove("MBX_SOCKET")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = ok(call(&["list"]));
+    assert!(!result.stdout.is_empty());
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_else(|_| {
+            panic!(
+                "no list count; stdout: {}; stderr: {}; wrapper: {}; calls: {:?}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+                wrapper,
+                std::fs::read_to_string(bin.path().join("all.log"))
+            )
+        })
+        .lines()
+        .count();
+    assert_eq!(calls, 1, "unexpected go list calls for list");
+    std::fs::remove_file(&log).unwrap();
+    ok(call(&["run"]));
+    let calls = std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(calls, 2, "unexpected go list calls for run");
+
+    std::fs::write(root.join("a/embed.go"), "package a\nimport _ \"embed\"\n//go:embed embed.go\nvar source string\nfunc Embedded() bool { return source != \"\" }\n").unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "embed",
+        ],
+    );
+    let result = ok(call(&["--file", "a/pure.go", "list"]));
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("Value"), "{output}");
+    assert!(!output.contains("Embedded"), "{output}");
+}

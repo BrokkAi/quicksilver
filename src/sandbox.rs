@@ -526,6 +526,17 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             matches!(
                 name,
                 "GOCACHE"
+                    | "GOAMD64"
+                    | "GOARM"
+                    | "GOARM64"
+                    | "GO386"
+                    | "GOMIPS"
+                    | "GOMIPS64"
+                    | "GOPPC64"
+                    | "GORISCV64"
+                    | "GOWASM"
+                    | "GOFIPS140"
+                    | "GODEBUG"
                     | "GOMODCACHE"
                     | "GOPATH"
                     | "GOROOT"

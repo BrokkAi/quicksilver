@@ -68,46 +68,54 @@ pub fn run_command_timeout(mut cmd: Command, timeout: Duration) -> Result<WaitRe
 fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(WaitResult, f64)> {
     use std::os::unix::process::ExitStatusExt;
     let pid = child.id() as libc::pid_t;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut status = 0;
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let result = loop {
-            let rc = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
-            if rc >= 0 {
-                break Ok((
-                    ExitStatus::from_raw(status),
-                    usage.ru_utime.tv_sec as f64
-                        + usage.ru_utime.tv_usec as f64 / 1e6
-                        + usage.ru_stime.tv_sec as f64
-                        + usage.ru_stime.tv_usec as f64 / 1e6,
-                ));
-            }
+    let deadline = Instant::now() + timeout;
+    let mut status = 0;
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut timed_out = false;
+    #[cfg(target_os = "linux")]
+    let mut snapshot = None;
+    loop {
+        let flags = if timed_out { 0 } else { libc::WNOHANG };
+        let rc = unsafe { libc::wait4(pid, &mut status, flags, &mut usage) };
+        if rc == pid {
+            break;
+        }
+        if rc < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                break Err(err);
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-        };
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => {
-            let (status, cpu) = result?;
-            Ok((WaitResult::Exited(status), cpu))
+            return Err(err.into());
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        if Instant::now() >= deadline {
             #[cfg(target_os = "linux")]
-            let snapshot = group_cpu_secs(pid);
+            {
+                snapshot = group_cpu_secs(pid).ok();
+            }
             kill_tree(child);
-            let (_, cpu) = rx.recv().context("wait4 reaper stopped")??;
-            // Without the snapshot, the reaped CPU still counts the test
-            // process and the children it had waited for.
-            #[cfg(target_os = "linux")]
-            let cpu = snapshot.map_or(cpu, |s| s.max(cpu));
-            Ok((WaitResult::Timeout, cpu))
+            timed_out = true;
+        } else {
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
         }
-        Err(err) => Err(err).context("wait4 reaper stopped"),
     }
+    let cpu = usage.ru_utime.tv_sec as f64
+        + usage.ru_utime.tv_usec as f64 / 1e6
+        + usage.ru_stime.tv_sec as f64
+        + usage.ru_stime.tv_usec as f64 / 1e6;
+    #[cfg(target_os = "linux")]
+    let cpu = snapshot.map_or(cpu, |s| s.max(cpu));
+    Ok((
+        if timed_out {
+            WaitResult::Timeout
+        } else {
+            WaitResult::Exited(ExitStatus::from_raw(status))
+        },
+        cpu,
+    ))
 }
 
 #[cfg(not(unix))]
@@ -315,7 +323,6 @@ pub fn run_go_exact_with_env(
     f64,
     String,
 )> {
-    use crate::lang::go::test_run::{classify_go_attempt, GoFrameParser, GoTestOutcome};
     let escaped: String = test_name
         .chars()
         .flat_map(|c| {
@@ -405,109 +412,283 @@ pub fn run_go_exact_with_env(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let (attempt, elapsed, cpu) = run_go_command(cmd, test_name, timeout)?;
+    Ok((
+        attempt.outcome,
+        elapsed,
+        cpu,
+        String::from_utf8_lossy(&attempt.diagnostic_tail).into_owned(),
+    ))
+}
+
+/// Execute a configured Go test command with a single owner for both pipes.
+#[cfg(unix)]
+pub(crate) fn run_go_command(
+    mut cmd: Command,
+    name: &str,
+    timeout: Duration,
+) -> Result<(crate::lang::go::test_run::GoAttempt, Duration, f64)> {
+    use crate::lang::go::test_run::{classify_go_attempt, GoAttempt, GoFrameParser, GoTestOutcome};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let start = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
-    let stdout = child.stdout.take().context("Go test stdout")?;
-    let stderr = child.stderr.take().context("Go test stderr")?;
-    let name = test_name.to_owned();
-    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
-    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
-    let out = std::thread::spawn(move || {
-        let mut parser = GoFrameParser::new(name);
-        let (tail, fatal) = drain_go(stdout, |chunk| parser.push(chunk));
-        let _ = out_tx.send((tail, fatal, parser.finish()));
-    });
-    let err = std::thread::spawn(move || {
-        let _ = err_tx.send(drain_go(stderr, |_| {}));
-    });
-    let (wait, cpu) = wait_measured(&mut child, timeout)?;
-    let mut timed_out = matches!(wait, WaitResult::Timeout);
-    let drain_budget = if timed_out {
-        Duration::from_millis(100)
+    let deadline = start + timeout;
+    let mut child = cmd.spawn().context("spawn Go test")?;
+    trait Pipe: Read + AsRawFd {}
+    impl<T: Read + AsRawFd> Pipe for T {}
+    let mut pipes: [Option<Box<dyn Pipe>>; 2] = [
+        Some(Box::new(child.stdout.take().context("Go stdout")?)),
+        Some(Box::new(child.stderr.take().context("Go stderr")?)),
+    ];
+    for pipe in pipes.iter().flatten() {
+        let fd = pipe.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    let mut parser = GoFrameParser::new(name);
+    let mut tails = [Vec::new(), Vec::new()];
+    let mut overlaps = [Vec::new(), Vec::new()];
+    let mut fatal = false;
+    const MARKER: &[u8] = b"__qs_rt_fatal:";
+    while pipes.iter().any(Option::is_some) && Instant::now() < deadline {
+        let mut fds: Vec<_> = pipes
+            .iter()
+            .map(|p| libc::pollfd {
+                fd: p.as_ref().map_or(-1, |p| p.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = remaining.min(Duration::from_millis(10)).as_millis().max(1) as libc::c_int;
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(std::io::Error::last_os_error().into());
+        }
+        for i in 0..2 {
+            if fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            let mut consumed = 0;
+            while consumed < 16384 && Instant::now() < deadline {
+                let mut buf = [0u8; 4096];
+                let Some(pipe) = pipes[i].as_mut() else { break };
+                match pipe.read(&mut buf) {
+                    Ok(0) => {
+                        pipes[i] = None;
+                        break;
+                    }
+                    Ok(n) => {
+                        consumed += n;
+                        let data = &buf[..n];
+                        if i == 0 {
+                            parser.push(data);
+                        }
+                        overlaps[i].extend_from_slice(data);
+                        fatal |= overlaps[i].windows(MARKER.len()).any(|w| w == MARKER);
+                        if overlaps[i].len() >= MARKER.len() {
+                            let cut = overlaps[i].len() - MARKER.len() + 1;
+                            overlaps[i].drain(..cut);
+                        }
+                        tails[i].extend_from_slice(data);
+                        if tails[i].len() > STDERR_CAP * 2 {
+                            let cut = tails[i].len() - STDERR_CAP;
+                            tails[i].drain(..cut);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        pipes[i] = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let (wait, cpu) = if pipes.iter().any(Option::is_some) {
+        #[cfg(target_os = "linux")]
+        let snapshot = group_cpu_secs(child.id() as libc::pid_t);
+        kill_tree(&mut child);
+        drop(pipes);
+        let mut status = 0;
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        loop {
+            if unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage) } >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
+        let cpu = usage.ru_utime.tv_sec as f64
+            + usage.ru_utime.tv_usec as f64 / 1e6
+            + usage.ru_stime.tv_sec as f64
+            + usage.ru_stime.tv_usec as f64 / 1e6;
+        #[cfg(target_os = "linux")]
+        let cpu = snapshot.map_or(cpu, |s| s.max(cpu));
+        (WaitResult::Timeout, cpu)
     } else {
-        timeout.saturating_sub(start.elapsed())
+        drop(pipes);
+        wait_measured(
+            &mut child,
+            deadline.saturating_duration_since(Instant::now()),
+        )?
     };
-    let drain_start = Instant::now();
-    let mut stdout_result = out_rx.recv_timeout(drain_budget).ok();
-    let mut stderr_result = err_rx
-        .recv_timeout(drain_budget.saturating_sub(drain_start.elapsed()))
-        .ok();
-    if stdout_result.is_none() || stderr_result.is_none() {
-        timed_out = true;
-        kill_tree(&child);
+    let mut evidence = parser.finish();
+    evidence.saw_qs_fatal = fatal;
+    let outcome = match wait {
+        WaitResult::Timeout if fatal => GoTestOutcome::HarnessFault {
+            reason: "recording failure or malformed Go test frame".into(),
+        },
+        WaitResult::Timeout => GoTestOutcome::Timeout,
+        WaitResult::Exited(status) => classify_go_attempt(status, &evidence),
+    };
+    let mut output = std::mem::take(&mut tails[0]);
+    output.extend_from_slice(&tails[1]);
+    if output.len() > STDERR_CAP {
+        output.drain(..output.len() - STDERR_CAP);
     }
-    if stdout_result.is_none() {
-        stdout_result = out_rx.recv().ok();
+    Ok((
+        GoAttempt {
+            outcome,
+            evidence,
+            diagnostic_tail: output,
+        },
+        start.elapsed(),
+        cpu,
+    ))
+}
+
+#[cfg(any(test, not(unix)))]
+fn run_go_command_fallback(
+    mut cmd: Command,
+    name: &str,
+    timeout: Duration,
+) -> Result<(crate::lang::go::test_run::GoAttempt, Duration, f64)> {
+    use crate::lang::go::test_run::{classify_go_attempt, GoAttempt, GoFrameParser, GoTestOutcome};
+    use std::sync::mpsc;
+    use wait_timeout::ChildExt;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut child = cmd.spawn().context("spawn Go test")?;
+    let stdout = child.stdout.take().context("Go stdout")?;
+    let stderr = child.stderr.take().context("Go stderr")?;
+    let (tx, rx) = mpsc::sync_channel::<(usize, Option<Vec<u8>>)>(8);
+    for (index, mut pipe) in [
+        (0, Box::new(stdout) as Box<dyn Read + Send>),
+        (1, Box::new(stderr) as Box<dyn Read + Send>),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send((index, Some(buf[..n].to_vec()))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((index, None));
+        });
     }
-    if stderr_result.is_none() {
-        stderr_result = err_rx.recv().ok();
+    drop(tx);
+    let mut parser = GoFrameParser::new(name);
+    let mut tails = [Vec::new(), Vec::new()];
+    let mut overlaps = [Vec::new(), Vec::new()];
+    let mut fatal = false;
+    let mut open = 2;
+    const MARKER: &[u8] = b"__qs_rt_fatal:";
+    while open > 0 && Instant::now() < deadline {
+        match rx.recv_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        ) {
+            Ok((_, None)) => open -= 1,
+            Ok((index, Some(data))) => {
+                if index == 0 {
+                    parser.push(&data);
+                }
+                overlaps[index].extend_from_slice(&data);
+                fatal |= overlaps[index].windows(MARKER.len()).any(|w| w == MARKER);
+                if overlaps[index].len() >= MARKER.len() {
+                    let cut = overlaps[index].len() - MARKER.len() + 1;
+                    overlaps[index].drain(..cut);
+                }
+                tails[index].extend_from_slice(&data);
+                if tails[index].len() > STDERR_CAP * 2 {
+                    let cut = tails[index].len() - STDERR_CAP;
+                    tails[index].drain(..cut);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
-    out.join()
-        .map_err(|_| anyhow::anyhow!("Go stdout reader panicked"))?;
-    err.join()
-        .map_err(|_| anyhow::anyhow!("Go stderr reader panicked"))?;
-    let (stdout, fatal_out, mut evidence) = stdout_result.context("Go stdout reader failed")?;
-    let (stderr, fatal_err) = stderr_result.context("Go stderr reader failed")?;
-    evidence.saw_qs_fatal = fatal_out || fatal_err;
-    let elapsed = start.elapsed();
-    let outcome = if timed_out {
-        if evidence.saw_qs_fatal {
+    drop(rx);
+    let status = if open == 0 {
+        child.wait_timeout(deadline.saturating_duration_since(Instant::now()))?
+    } else {
+        None
+    };
+    let mut evidence = parser.finish();
+    evidence.saw_qs_fatal = fatal;
+    let outcome = if let Some(status) = status {
+        classify_go_attempt(status, &evidence)
+    } else {
+        let _ = child.kill();
+        child.wait()?;
+        if fatal {
             GoTestOutcome::HarnessFault {
                 reason: "recording failure or malformed Go test frame".into(),
             }
         } else {
             GoTestOutcome::Timeout
         }
-    } else if let WaitResult::Exited(status) = wait {
-        classify_go_attempt(status, &evidence)
-    } else {
-        unreachable!()
     };
-    let mut output = stdout;
-    output.extend_from_slice(&stderr);
+    let mut output = std::mem::take(&mut tails[0]);
+    output.extend_from_slice(&tails[1]);
     if output.len() > STDERR_CAP {
         output.drain(..output.len() - STDERR_CAP);
     }
     Ok((
-        outcome,
-        elapsed,
-        cpu,
-        String::from_utf8_lossy(&output).into_owned(),
+        GoAttempt {
+            outcome,
+            evidence,
+            diagnostic_tail: output,
+        },
+        start.elapsed(),
+        0.0,
     ))
 }
 
-fn drain_go(mut pipe: impl Read, mut feed: impl FnMut(&[u8])) -> (Vec<u8>, bool) {
-    const MARKER: &[u8] = b"__qs_rt_fatal:";
-    let mut tail = Vec::new();
-    let mut overlap = Vec::new();
-    let mut fatal = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let bytes = &chunk[..n];
-                feed(bytes);
-                overlap.extend_from_slice(bytes);
-                fatal |= overlap.windows(MARKER.len()).any(|w| w == MARKER);
-                if overlap.len() >= MARKER.len() {
-                    overlap.drain(..overlap.len() - MARKER.len() + 1);
-                }
-                tail.extend_from_slice(bytes);
-                if tail.len() > STDERR_CAP * 2 {
-                    tail.drain(..tail.len() - STDERR_CAP);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    if tail.len() > STDERR_CAP {
-        tail.drain(..tail.len() - STDERR_CAP);
-    }
-    (tail, fatal)
+#[cfg(not(unix))]
+pub(crate) fn run_go_command(
+    cmd: Command,
+    name: &str,
+    timeout: Duration,
+) -> Result<(crate::lang::go::test_run::GoAttempt, Duration, f64)> {
+    run_go_command_fallback(cmd, name, timeout)
 }
 
 /// Read `pipe` to its end on a new thread, keeping the last [`STDERR_CAP`]
@@ -549,7 +730,7 @@ fn sandbox(cmd: &mut Command) -> Result<Option<crate::sandbox::Sandbox>> {
     }
 }
 
-fn kill_tree(child: &std::process::Child) {
+fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as i32;
@@ -649,11 +830,89 @@ mod tests {
             .parse()
             .unwrap();
         // A killed child may briefly remain as a zombie awaiting reaping.
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let mut stat = String::new();
+        for _ in 0..50 {
+            stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"),
             "{stat}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_writers_do_not_hold_runner_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for running in [false, true] {
+            for mode in ["silent", "flood", "fatal"] {
+                let script = dir.path().join("detached");
+                let writer = match mode {
+                    "flood" => "while :; do printf 1234567890; done",
+                    "fatal" => "printf __qs_rt_fatal: >&2; printf boom >&2; sleep 20",
+                    _ => "sleep 20",
+                };
+                let leader = if running { "sleep 20" } else { ":" };
+                std::fs::write(&script, format!("#!/bin/sh\nsetsid sh -c 'echo $$ > detached.pid; {writer}' &\nwhile [ ! -f detached.pid ]; do sleep .01; done\n{leader}\n")).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let start = Instant::now();
+                let result = run_go_exact_with_env(
+                    &script,
+                    "TestA",
+                    dir.path(),
+                    Duration::from_millis(200),
+                    &[],
+                    false,
+                );
+                let pid: i32 = std::fs::read_to_string(dir.path().join("detached.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                std::fs::remove_file(dir.path().join("detached.pid")).unwrap();
+                let outcome = result.unwrap().0;
+                if mode == "fatal" {
+                    assert!(matches!(
+                        outcome,
+                        crate::lang::go::test_run::GoTestOutcome::HarnessFault { .. }
+                    ));
+                } else {
+                    assert_eq!(outcome, crate::lang::go::test_run::GoTestOutcome::Timeout);
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portable_go_fallback_returns_without_waiting_for_detached_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path()).args(["-c", "setsid sh -c 'echo $$ > detached.pid; printf __qs_rt_fatal:boom >&2; sleep 20' & while [ ! -f detached.pid ]; do sleep .01; done"]);
+        let start = Instant::now();
+        let result = run_go_command_fallback(cmd, "TestA", Duration::from_millis(200));
+        let pid: i32 = std::fs::read_to_string(dir.path().join("detached.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        assert!(matches!(
+            result.unwrap().0.outcome,
+            crate::lang::go::test_run::GoTestOutcome::HarnessFault { .. }
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[cfg(unix)]
