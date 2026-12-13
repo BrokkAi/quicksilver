@@ -2775,6 +2775,57 @@ fn generic_receiver_constraints_reject_unsafe_shadowing_and_unknown_import_names
 }
 
 #[test]
+fn generic_receiver_constraints_reject_import_shadowing_predeclared_name() {
+    use cargo_quicksilver::lang::go::{
+        helper::{GoHelper, GoHelperPackage, ScanRequest},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/shadowpre\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("types.go"),
+        "package shadowpre\ntype Box[T ~int] struct{}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("methods.go"),
+        "package shadowpre\nimport int \"fmt\"\nfunc (b *Box[U]) F() bool { _ = int.Sprint(b); return true }\n",
+    )
+    .unwrap();
+    let env =
+        ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &Default::default()).unwrap();
+    assert!(env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .status()
+        .unwrap()
+        .success());
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: root.into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/shadowpre".into(),
+                dir: root.into(),
+                go_files: vec!["types.go".into(), "methods.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(scan.dropped.iter().any(|d| {
+        d.fqn.ends_with("::(*Box).F")
+            && d.reason == "generic receiver constraint shadowed by import"
+    }));
+    assert!(!scan.functions.iter().any(|f| f.fqn.ends_with("::(*Box).F")));
+}
+
+#[test]
 fn identity_isolation_does_not_repeat_failed_full_candidate() {
     use cargo_quicksilver::lang::go::schema::{isolate_go_schema, IsolationSite};
     let sites: Vec<_> = (0..4)

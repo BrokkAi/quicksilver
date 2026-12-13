@@ -553,7 +553,7 @@ func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[strin
 				}
 				if used[id.Name] {
 					reason = "generic receiver constraint shadowed by type parameter"
-				} else if spec.file != target && !predeclaredTypeIdent(id.Name) && targetImports[id.Name] != "" {
+				} else if spec.file != target && targetImports[id.Name] != "" {
 					reason = "generic receiver constraint shadowed by import"
 				} else if _, dot := sourceImports["."]; dot && spec.file != target && !predeclaredTypeIdent(id.Name) {
 					reason = "generic receiver constraint requires unimported package"
