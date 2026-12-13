@@ -1911,3 +1911,66 @@ fn go_nested_module_warning_once_for_each_top_level_command() {
         assert!(!err.contains("testdata/ignored/go.mod"), "{err}");
     }
 }
+
+#[test]
+fn go_subprocess_uses_validated_native_target() {
+    let config = format!("[build-env]\nGOOS = {:?}\n", std::env::consts::OS);
+    let f = GoFixture::new(&[
+        ("quicksilver.toml", &config),
+        ("value.go", "package fixture\nfunc Value() int { return 1 }\n"),
+        ("value_test.go", "package fixture\nimport (\"testing\"; \"os/exec\")\nfunc TestValue(t *testing.T) { if out,err:=exec.Command(\"go\",\"run\",\"./cmd/app\").CombinedOutput(); err!=nil { t.Fatalf(\"%s: %v\",out,err) }; if Value()!=1 { t.Fatal(\"wrong\") } }\n"),
+        ("cmd/app/main.go", "package main\nfunc main() {}\n"),
+    ]);
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(f.root.path())
+            .args(args)
+            .current_dir(f.root.path())
+            .env("PATH", &f.path)
+            .env("GOOS", "plan9")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["map"]);
+    f.replace("value.go", "return 1", "return 9");
+    run(&["build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let json = f.root.path().join("out.json");
+    run(&["--json", json.to_str().unwrap(), "test"]);
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+    assert_eq!(
+        report["mutants"][0]["verdict"]["kind"], "caught",
+        "{report}"
+    );
+}
+
+#[test]
+fn go_shared_test_names_select_sites_from_both_packages() {
+    let f = GoFixture::new(&[
+        ("value.go", "package fixture\nfunc First() int { return 1 }\nfunc Second() int { return 1 }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestSame(t *testing.T) { if First()!=1 { t.Fatal(\"first\") } }\n"),
+        ("external_test.go", "package fixture_test\nimport (\"testing\"; f \"example.com/fixture\")\nfunc TestSame(t *testing.T) { if f.Second()!=1 { t.Fatal(\"second\") } }\n"),
+    ]);
+    f.must(&["map"]);
+    for name in ["First", "Second"] {
+        f.replace(
+            "value.go",
+            &format!("{name}() int {{ return 1 }}"),
+            &format!("{name}() int {{ return 2 }}"),
+        );
+        f.must(&["build"]);
+        f.git(&["checkout", "--", "value.go"]);
+        let report = f.verdicts();
+        std::fs::remove_file(f.root.path().join("out.json")).unwrap();
+        assert_eq!(
+            report["mutants"][0]["verdict"]["kind"], "caught",
+            "{name}: {report}"
+        );
+    }
+}

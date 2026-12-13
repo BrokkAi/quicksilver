@@ -7,6 +7,10 @@ pub struct GoFrameEvidence {
     pub saw_pass: bool,
     pub saw_fail: bool,
     pub saw_skip: bool,
+    pub run_count: usize,
+    pub pass_count: usize,
+    pub fail_count: usize,
+    pub skip_count: usize,
     pub malformed: bool,
     pub saw_qs_fatal: bool,
 }
@@ -77,6 +81,7 @@ impl GoFrameParser {
         if let Some(name) = line.strip_prefix("=== RUN   ") {
             if name == self.test {
                 self.evidence.saw_run = true;
+                self.evidence.run_count += 1;
             }
             return;
         }
@@ -88,9 +93,18 @@ impl GoFrameParser {
                 };
                 if name.trim() == self.test {
                     match kind {
-                        0 => self.evidence.saw_pass = true,
-                        1 => self.evidence.saw_fail = true,
-                        _ => self.evidence.saw_skip = true,
+                        0 => {
+                            self.evidence.saw_pass = true;
+                            self.evidence.pass_count += 1;
+                        }
+                        1 => {
+                            self.evidence.saw_fail = true;
+                            self.evidence.fail_count += 1;
+                        }
+                        _ => {
+                            self.evidence.saw_skip = true;
+                            self.evidence.skip_count += 1;
+                        }
                     }
                 }
                 return;
@@ -124,11 +138,32 @@ pub fn classify_go_attempt(status: ExitStatus, evidence: &GoFrameEvidence) -> Go
         };
     }
     if status.success() {
-        if evidence.saw_run && evidence.saw_skip && !evidence.saw_pass && !evidence.saw_fail {
-            GoTestOutcome::Skipped
-        } else if evidence.saw_run && evidence.saw_pass && !evidence.saw_skip && !evidence.saw_fail
-        {
-            GoTestOutcome::Passed
+        let runs = if evidence.run_count > 0 {
+            evidence.run_count
+        } else {
+            usize::from(evidence.saw_run)
+        };
+        let passes = if evidence.pass_count > 0 {
+            evidence.pass_count
+        } else {
+            usize::from(evidence.saw_pass)
+        };
+        let fails = if evidence.fail_count > 0 {
+            evidence.fail_count
+        } else {
+            usize::from(evidence.saw_fail)
+        };
+        let skips = if evidence.skip_count > 0 {
+            evidence.skip_count
+        } else {
+            usize::from(evidence.saw_skip)
+        };
+        if runs > 0 && fails == 0 && passes + skips == runs {
+            if passes > 0 {
+                GoTestOutcome::Passed
+            } else {
+                GoTestOutcome::Skipped
+            }
         } else {
             GoTestOutcome::HarnessFault {
                 reason: "missing passing top-level Go test frame".into(),
@@ -277,6 +312,30 @@ fn escape_test_name(name: &str) -> String {
 mod classification_tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn multiple_top_level_frames_are_counted() {
+        for (runs, passes, skips, expected) in [
+            (2, 2, 0, Some(GoTestOutcome::Passed)),
+            (2, 1, 1, Some(GoTestOutcome::Passed)),
+            (2, 0, 2, Some(GoTestOutcome::Skipped)),
+            (1, 1, 1, None),
+            (2, 1, 0, None),
+        ] {
+            let evidence = GoFrameEvidence {
+                run_count: runs,
+                pass_count: passes,
+                skip_count: skips,
+                ..Default::default()
+            };
+            let outcome = classify_go_attempt(ExitStatus::from_raw(0), &evidence);
+            if let Some(expected) = expected {
+                assert_eq!(outcome, expected);
+            } else {
+                assert!(matches!(outcome, GoTestOutcome::HarnessFault { .. }));
+            }
+        }
+    }
 
     #[test]
     fn skip_requires_success_and_unambiguous_run() {

@@ -520,7 +520,13 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
         let keep = |name: &str| {
             matches!(
                 name,
-                "GOCACHE"
+                "GOOS"
+                    | "GOARCH"
+                    | "GOLOONG64"
+                    | "AR"
+                    | "GOINSECURE"
+                    | "GOVCS"
+                    | "GOCACHE"
                     | "GOAMD64"
                     | "GOARM"
                     | "GOARM64"
@@ -547,7 +553,7 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
                     | "CC"
                     | "CXX"
                     | "PKG_CONFIG"
-            ) || (name.starts_with("CGO_") && name.ends_with("FLAGS"))
+            ) || name.starts_with("CGO_")
         };
         let mut fixed = BTreeMap::new();
         for (key, value) in &resolved.values {
@@ -561,6 +567,16 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
                     fixed.insert(key.to_string(), value.to_string());
                 }
             }
+        }
+        for key in ["GOOS", "GOARCH"] {
+            fixed.insert(
+                key.into(),
+                resolved
+                    .values
+                    .get(key)
+                    .context("missing resolved Go target")?
+                    .clone(),
+            );
         }
         fixed.insert("GOTOOLCHAIN".into(), "local".into());
         fixed.insert("GOENV".into(), "off".into());
@@ -819,7 +835,15 @@ mod tests {
         .unwrap();
         configure_go(&mut settings, &cfg).unwrap();
         let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
-        for key in ["GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH", "GOWORK"] {
+        for key in [
+            "GOROOT",
+            "GOCACHE",
+            "GOMODCACHE",
+            "GOPATH",
+            "GOWORK",
+            "GOOS",
+            "GOARCH",
+        ] {
             assert!(vars.contains_key(key), "{key}");
         }
         assert_eq!(vars["GOTOOLCHAIN"], "local");
@@ -849,6 +873,16 @@ mod tests {
         ] {
             assert!(vars["GOFLAGS"].contains(flag), "{}", vars["GOFLAGS"]);
         }
+        cfg.build_env.insert("GOOS".into(), "".into());
+        configure_go(&mut settings, &cfg).unwrap();
+        let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
+        assert_eq!(vars["GOOS"], std::env::consts::OS);
+        cfg.test_env.insert("GOOS".into(), "plan9".into());
+        assert!(configure_go(&mut settings, &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("GOOS"));
+        cfg.test_env.clear();
         cfg.test_env.insert("GOWORK".into(), "off".into());
         assert!(configure_go(&mut settings, &cfg)
             .unwrap_err()

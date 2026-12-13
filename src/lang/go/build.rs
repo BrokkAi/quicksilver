@@ -99,7 +99,8 @@ pub fn compute_source_digest(
     fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
         path.to_string_lossy().as_bytes().to_vec()
     }
-    let mut files: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec::new();
+    type DigestEntry = (Vec<u8>, u8, u32, Vec<u8>, Vec<u8>);
+    let mut files: Vec<DigestEntry> = Vec::new();
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -111,14 +112,32 @@ pub fn compute_source_digest(
             let typ = entry.file_type()?;
             let path = entry.path();
             let rel = path_bytes(path.strip_prefix(&root)?.as_os_str());
+            let meta = std::fs::symlink_metadata(&path)?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = if meta.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            };
             if typ.is_dir() {
-                files.push((rel, b'd', Vec::new()));
+                files.push((rel, b'd', mode, Vec::new(), Vec::new()));
                 dirs.push(path);
             } else if typ.is_file() {
-                files.push((rel, b'f', Sha256::digest(std::fs::read(&path)?).to_vec()));
+                files.push((
+                    rel,
+                    b'f',
+                    mode,
+                    Sha256::digest(std::fs::read(&path)?).to_vec(),
+                    Vec::new(),
+                ));
             } else if typ.is_symlink() {
                 let target = std::fs::read_link(&path)?;
-                let kind = match std::fs::canonicalize(&path) {
+                let (kind, resolved_rel) = match std::fs::canonicalize(&path) {
                     Ok(resolved) => {
                         if !resolved.starts_with(&root)
                             || resolved.starts_with(root.join(".git"))
@@ -130,16 +149,16 @@ pub fn compute_source_digest(
                                 resolved.display()
                             );
                         }
-                        b'l'
+                        (b'l', path_bytes(resolved.strip_prefix(&root)?.as_os_str()))
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => b'L',
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (b'L', Vec::new()),
                     Err(err) => {
                         return Err(err).with_context(|| {
                             format!("resolve symlink in Go workspace: {}", path.display())
                         });
                     }
                 };
-                files.push((rel, kind, path_bytes(target.as_os_str())));
+                files.push((rel, kind, 0, path_bytes(target.as_os_str()), resolved_rel));
             } else {
                 bail!(
                     "unsupported special file in Go workspace: {}",
@@ -499,6 +518,28 @@ mod tests {
                 &GoProvenance::default(),
                 &[],
             )
+        }
+
+        #[test]
+        fn digest_tracks_intermediate_symlink_destination_and_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            let worker = tempfile::tempdir().unwrap();
+            let root = worker.path();
+            std::fs::create_dir(root.join(".quicksilver")).unwrap();
+            std::fs::write(root.join("file_a"), "a").unwrap();
+            std::fs::write(root.join("file_b"), "b").unwrap();
+            symlink("../file_a", root.join(".quicksilver/hop")).unwrap();
+            symlink(".quicksilver/hop", root.join("link")).unwrap();
+            let before = digest(root).unwrap();
+            std::fs::remove_file(root.join(".quicksilver/hop")).unwrap();
+            symlink("../file_b", root.join(".quicksilver/hop")).unwrap();
+            assert_ne!(before, digest(root).unwrap());
+            std::fs::set_permissions(root.join("file_a"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let before = digest(root).unwrap();
+            std::fs::set_permissions(root.join("file_a"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert_ne!(before, digest(root).unwrap());
         }
 
         #[test]

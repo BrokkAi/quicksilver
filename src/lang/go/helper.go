@@ -172,15 +172,22 @@ func catalog(req request) (response, error) {
 	result := response{Ok: true, Tests: map[string][]string{}}
 	for _, p := range req.Packages {
 		names := map[string]bool{}
-		add := func(name string) error {
-			if names[name] {
+		internalNames := map[string]bool{}
+		externalNames := map[string]bool{}
+		add := func(seen map[string]bool, name string) error {
+			if seen[name] {
 				return fmt.Errorf("duplicate test name %s in %s", name, p.ImportPath)
 			}
+			seen[name] = true
 			names[name] = true
 			return nil
 		}
 		fset := token.NewFileSet()
-		for _, name := range append(append([]string{}, p.TestGoFiles...), p.XTestGoFiles...) {
+		for i, name := range append(append([]string{}, p.TestGoFiles...), p.XTestGoFiles...) {
+			seen := internalNames
+			if i >= len(p.TestGoFiles) {
+				seen = externalNames
+			}
 			file, err := parser.ParseFile(fset, filepath.Join(p.Dir, name), nil, parser.ParseComments)
 			if err != nil {
 				return response{}, err
@@ -198,14 +205,14 @@ func catalog(req request) (response, error) {
 					eligible = (isTestName(name, "Test") && isTestFunc(fn, "T")) || (isTestName(name, "Fuzz") && isTestFunc(fn, "F"))
 				}
 				if eligible {
-					if err := add(name); err != nil {
+					if err := add(seen, name); err != nil {
 						return response{}, err
 					}
 				}
 			}
 			for _, ex := range doc.Examples(file) {
 				if ex.Output != "" || ex.EmptyOutput {
-					if err := add("Example" + ex.Name); err != nil {
+					if err := add(seen, "Example"+ex.Name); err != nil {
 						return response{}, err
 					}
 				}

@@ -1569,7 +1569,7 @@ fn isolation_finds_real_go_global_initializer_cycle() {
 }
 
 #[test]
-fn catalog_rejects_duplicate_binary_names_and_ignores_benchmarks() {
+fn catalog_accepts_names_shared_between_packages_and_ignores_benchmarks() {
     use cargo_quicksilver::lang::go::{
         helper::{CatalogTestsRequest, GoHelper, GoHelperPackage},
         toolchain::{ResolvedGoEnv, WorkspaceMode},
@@ -1617,15 +1617,48 @@ fn catalog_rejects_duplicate_binary_names_and_ignores_benchmarks() {
         .success());
     fs::write(
         dir.path().join("p_test.go"),
-        "package p\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+        "package p\nimport (\"testing\"; \"os\"; \"fmt\")\nfunc TestDuplicate(t *testing.T) { Internal(); fmt.Println(\"internal-hit\"); switch os.Getenv(\"INTERNAL\") { case \"skip\": t.Skip(); case \"fail\": t.Fatal() } }\n",
     )
     .unwrap();
     fs::write(
         dir.path().join("external_test.go"),
-        "package p_test\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+        "package p_test\nimport (\"testing\"; \"os\"; \"fmt\"; p \"example.com/catalog2\")\nfunc TestDuplicate(t *testing.T) { p.External(); fmt.Println(\"external-hit\"); switch os.Getenv(\"EXTERNAL\") { case \"skip\": t.Skip(); case \"fail\": t.Fatal() } }\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("p.go"), "package p\nfunc Internal() { __qs_rt_active(12, 0) }\nfunc External() { __qs_rt_active(13, 1) }\n").unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt.go"),
+        cargo_quicksilver::lang::go::schema::runtime_source("p", 2).unwrap(),
     )
     .unwrap();
     pkg.x_test_go_files.push("external_test.go".into());
+    let result = helper
+        .catalog_tests(&CatalogTestsRequest {
+            packages: vec![pkg.clone()],
+        })
+        .unwrap();
+    assert_eq!(result.tests["example.com/catalog2"], vec!["TestDuplicate"]);
+    fs::write(
+        dir.path().join("other_test.go"),
+        "package p\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+    )
+    .unwrap();
+    pkg.test_go_files.push("other_test.go".into());
+    assert!(helper
+        .catalog_tests(&CatalogTestsRequest {
+            packages: vec![pkg.clone()]
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+    fs::remove_file(dir.path().join("other_test.go")).unwrap();
+    pkg.test_go_files.pop();
+    fs::write(
+        dir.path().join("other_test.go"),
+        "package p_test\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+    )
+    .unwrap();
+    pkg.x_test_go_files.push("other_test.go".into());
     assert!(helper
         .catalog_tests(&CatalogTestsRequest {
             packages: vec![pkg]
@@ -1633,7 +1666,7 @@ fn catalog_rejects_duplicate_binary_names_and_ignores_benchmarks() {
         .unwrap_err()
         .to_string()
         .contains("duplicate"));
-    // Go permits both names in one test binary; the catalog must refuse the ambiguity.
+    fs::remove_file(dir.path().join("other_test.go")).unwrap();
     assert!(env
         .command(dir.path())
         .args(["test", "-c", "-vet=off", "-o"])
@@ -1643,6 +1676,44 @@ fn catalog_rejects_duplicate_binary_names_and_ignores_benchmarks() {
         .unwrap()
         .status
         .success());
+    use cargo_quicksilver::lang::go::test_run::{run_test, GoTestOutcome};
+    for (internal, external, expected) in [
+        ("pass", "pass", GoTestOutcome::Passed),
+        ("pass", "skip", GoTestOutcome::Passed),
+        ("skip", "skip", GoTestOutcome::Skipped),
+        ("pass", "fail", GoTestOutcome::Failed),
+        ("fail", "pass", GoTestOutcome::Failed),
+    ] {
+        let mut env = env.clone();
+        let record = dir.path().join("record");
+        fs::write(&record, "").unwrap();
+        env.env
+            .insert("QS_RECORD_SITES".into(), record.as_os_str().into());
+        env.env.insert("INTERNAL".into(), internal.into());
+        env.env.insert("EXTERNAL".into(), external.into());
+        let attempt = run_test(
+            &dir.path().join("duplicate.test"),
+            "TestDuplicate",
+            false,
+            std::time::Duration::from_secs(20),
+            &env,
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(attempt.outcome, expected);
+        assert_eq!(attempt.evidence.run_count, 2);
+        let sites = cargo_quicksilver::lang::go::test_run::read_recorded_sites(
+            &fs::read_to_string(record).unwrap(),
+            &std::collections::BTreeSet::from([12, 13]),
+        )
+        .unwrap();
+        assert_eq!(sites, std::collections::BTreeSet::from([12, 13]));
+        let output = String::from_utf8_lossy(&attempt.diagnostic_tail);
+        assert!(
+            output.contains("internal-hit") && output.contains("external-hit"),
+            "{output}"
+        );
+    }
 }
 
 #[test]
