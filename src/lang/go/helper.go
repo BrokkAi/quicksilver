@@ -476,6 +476,9 @@ func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[strin
 			}
 		}
 	}
+	if base != "" && used[base] {
+		return nil, nil, "receiver type shadowed by type parameter"
+	}
 	if generic {
 		spec, ok := types[base]
 		if !ok || len(spec.params) != len(args) {

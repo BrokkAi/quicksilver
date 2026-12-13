@@ -2826,6 +2826,56 @@ fn generic_receiver_constraints_reject_import_shadowing_predeclared_name() {
 }
 
 #[test]
+fn generic_receiver_rejects_type_parameter_shadowing_receiver_base() {
+    use cargo_quicksilver::lang::go::{
+        helper::{GoHelper, GoHelperPackage, ScanRequest},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/shadowbase\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("box.go"),
+        "package shadowbase\ntype Box[T any] struct{}\nfunc (b Box[Box]) Val() int { return 1 }\nfunc (b *Box[Box]) Ptr() int { return 2 }\n",
+    )
+    .unwrap();
+    let env =
+        ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &Default::default()).unwrap();
+    assert!(env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .status()
+        .unwrap()
+        .success());
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let req = ScanRequest {
+        workspace_root: root.into(),
+        packages: vec![GoHelperPackage {
+            import_path: "example.com/shadowbase".into(),
+            dir: root.into(),
+            go_files: vec!["box.go".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let scan = helper.scan(&req).unwrap();
+    for suffix in ["::(Box).Val", "::(*Box).Ptr"] {
+        assert!(
+            scan.dropped.iter().any(|d| {
+                d.fqn.ends_with(suffix) && d.reason == "receiver type shadowed by type parameter"
+            }),
+            "{suffix}: {:?}",
+            scan.dropped
+        );
+        assert!(!scan.functions.iter().any(|f| f.fqn.ends_with(suffix)));
+    }
+}
+
+#[test]
 fn identity_isolation_does_not_repeat_failed_full_candidate() {
     use cargo_quicksilver::lang::go::schema::{isolate_go_schema, IsolationSite};
     let sites: Vec<_> = (0..4)
