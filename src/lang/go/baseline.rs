@@ -44,6 +44,19 @@ fn merge_baseline_failure(
     }
 }
 
+fn go_baseline_budget_digest(cfg: &Config) -> Result<Option<String>> {
+    let floor = cfg.timeout_floor.max(Duration::from_secs(60));
+    let budgets: BTreeMap<&str, (u64, u32)> = cfg
+        .test_budget
+        .iter()
+        .map(|(k, secs)| {
+            let d = crate::util::duration_from_secs(*secs);
+            (k.as_str(), (d.as_secs(), d.subsec_nanos()))
+        })
+        .collect();
+    digest(&((floor.as_secs(), floor.subsec_nanos()), budgets))
+}
+
 fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
     Ok(Some(crate::util::sha256_bytes(&serde_json::to_vec(value)?)))
 }
@@ -401,9 +414,11 @@ fn prepare_go_baseline_in(
         provenance,
         go_sandbox_env,
     };
+    let budget_digest = go_baseline_budget_digest(cfg)?;
     if let Some(report) = crate::baseline::load_baseline_report(paths)? {
         if report.language == Some(Language::Go)
             && report.go_provenance.as_ref() == Some(&context.provenance)
+            && report.go_baseline_budget_digest == budget_digest
             && report.baseline_runs >= cfg.baseline_runs.max(1)
             && !report.tests.is_empty()
             && !report
@@ -602,6 +617,7 @@ fn prepare_go_baseline_in(
         baseline_runs: cfg.baseline_runs.max(1),
         language: Some(Language::Go),
         go_provenance: Some(context.provenance.clone()),
+        go_baseline_budget_digest: budget_digest,
         build_invocations: Some(builds),
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
@@ -664,6 +680,62 @@ mod go_env_digest_tests {
         assert_eq!(kind, Some(BaselineFailureKind::Timeout));
         kind = merge_baseline_failure(kind, BaselineFailureKind::Fail);
         assert_eq!(kind, Some(BaselineFailureKind::Timeout));
+    }
+
+    #[test]
+    fn baseline_budget_digest_tracks_effective_floor_and_overrides() {
+        let mut cfg = Config {
+            repo_root: PathBuf::from("."),
+            worktree_root: PathBuf::from("."),
+            prefix: String::new(),
+            language: Language::Go,
+            go: Default::default(),
+            mutation_target: Default::default(),
+            cargo_features: Default::default(),
+            cargo_profile: Default::default(),
+            packages: Vec::new(),
+            files: Vec::new(),
+            in_diff: None,
+            reverse_dependents: false,
+            extra_tests: Vec::new(),
+            skip_tests: Vec::new(),
+            build_jobs: 1,
+            test_jobs: 1,
+            max_build_memory_frac: 0.7,
+            max_scratch: None,
+            sandbox: false,
+            sandbox_dir: None,
+            build_env: Default::default(),
+            test_env: Default::default(),
+            test_budget: Default::default(),
+            nextest_profile: String::new(),
+            fail_on_extra_baseline: false,
+            baseline_runs: 1,
+            json: None,
+            resume: false,
+            shard: None,
+            timeout_floor: Duration::from_secs(10),
+            strict_source_isolation: false,
+            quiet: true,
+            schema_max_rounds: 1,
+            schema_batch_size: 1,
+            diff_against: None,
+            identity_sample: 0,
+        };
+        let default_60s = go_baseline_budget_digest(&cfg).unwrap();
+        cfg.timeout_floor = Duration::from_secs(60);
+        assert_eq!(default_60s, go_baseline_budget_digest(&cfg).unwrap());
+        cfg.timeout_floor = Duration::from_secs(90);
+        let raised_floor = go_baseline_budget_digest(&cfg).unwrap();
+        assert_ne!(default_60s, raised_floor);
+        cfg.timeout_floor = Duration::from_secs(60);
+        cfg.test_budget.insert("TestSlow".into(), 95.0);
+        let with_override = go_baseline_budget_digest(&cfg).unwrap();
+        assert_ne!(default_60s, with_override);
+        cfg.test_budget.insert("TestSlow".into(), 75.0);
+        assert_ne!(with_override, go_baseline_budget_digest(&cfg).unwrap());
+        cfg.test_budget.clear();
+        assert_eq!(default_60s, go_baseline_budget_digest(&cfg).unwrap());
     }
 
     #[test]

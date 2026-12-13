@@ -2025,6 +2025,26 @@ fn go_budget_applies_to_baseline_and_gates_and_timeout_cache_is_retried() {
         .unwrap()
         .failures
         .is_empty());
+    let higher_floor = f.command(&["--timeout-floor-ms", "120000", "map"]);
+    assert!(
+        !higher_floor.status.success(),
+        "raising timeout floor must invalidate cached Go baseline"
+    );
+    assert!(
+        String::from_utf8_lossy(&higher_floor.stderr).contains("2m5s"),
+        "{}",
+        String::from_utf8_lossy(&higher_floor.stderr)
+    );
+    let mut lowered_cfg = cfg.clone();
+    lowered_cfg.test_budget.clear();
+    let go_lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
+    let err =
+        cargo_quicksilver::lang::go::baseline::prepare_go_baseline(&lowered_cfg, &paths, &go_lock)
+            .err()
+            .expect("removing [test-budget] must invalidate cached Go baseline")
+            .to_string();
+    assert!(err.contains("1m5s"), "{err}");
+    drop(go_lock);
     f.replace("value.go", "return true", "return false");
     f.must(&["build"]);
 }
