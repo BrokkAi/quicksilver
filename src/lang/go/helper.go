@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -597,7 +598,10 @@ func scan(req request) (response, error) {
 			dot := false
 			badImport := false
 			for _, imp := range f.file.Imports {
-				raw := strings.Trim(imp.Path.Value, "\"`")
+				raw, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					return response{}, fmt.Errorf("invalid import path: %w", err)
+				}
 				alias := filepath.Base(raw)
 				if imp.Name != nil {
 					alias = imp.Name.Name
@@ -823,7 +827,10 @@ func render(req request) (response, error) {
 	aliases := map[string]bool{}
 	dot := false
 	for _, imp := range file.Imports {
-		raw := strings.Trim(imp.Path.Value, "\"`")
+		raw, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return response{}, fmt.Errorf("invalid import path: %w", err)
+		}
 		alias := filepath.Base(raw)
 		if imp.Name != nil {
 			alias = imp.Name.Name
@@ -842,7 +849,10 @@ func render(req request) (response, error) {
 	importAliases := map[string]bool{}
 	ambiguousImports := false
 	for _, imp := range file.Imports {
-		raw := strings.Trim(imp.Path.Value, "\"`")
+		raw, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return response{}, fmt.Errorf("invalid import path: %w", err)
+		}
 		name := filepath.Base(raw)
 		if imp.Name != nil {
 			name = imp.Name.Name
@@ -969,8 +979,13 @@ func render(req request) (response, error) {
 					if has, _ := directiveText(parsed); has {
 						reason = "edited file has line directive"
 					}
-					if strings.Contains(body, "//go:") || strings.Contains(body, "//export") {
-						reason = "edited body contains directive"
+					for _, group := range parsed.Comments {
+						for _, comment := range group.List {
+							start, end := pos(fs, comment.Pos()), pos(fs, comment.End())
+							if start < site.BodyStart+len(body) && end > site.BodyStart && (strings.HasPrefix(comment.Text, "//go:") || strings.HasPrefix(comment.Text, "//export")) {
+								reason = "edited body contains directive"
+							}
+						}
 					}
 					var found *ast.FuncDecl
 					for _, d := range parsed.Decls {

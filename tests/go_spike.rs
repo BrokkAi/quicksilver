@@ -1856,63 +1856,31 @@ fn shadowed_error_type_parameter_builtin_matches_physical_edit() {
 fn workspace_env_and_local_path_validation() {
     use cargo_quicksilver::lang::go::toolchain::{ResolvedGoEnv, WorkspaceMode};
     let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let module = dir.path().join("module");
-    fs::create_dir(&module).unwrap();
     fs::write(
-        module.join("go.mod"),
-        "module example.com/work\n\ngo 1.21\n",
+        dir.path().join("go.mod"),
+        "module example.com/test\ngo 1.21\n",
     )
     .unwrap();
-    fs::write(module.join("work.go"), "package work\n").unwrap();
     let work = dir.path().join("go.work");
-    fs::write(&work, "go 1.21\n\nuse ./module\n").unwrap();
-    let env = ResolvedGoEnv::resolve(
-        dir.path(),
-        &module,
-        WorkspaceMode::Work(work.clone()),
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        env.env.get(std::ffi::OsStr::new("GOWORK")).unwrap(),
-        work.as_os_str()
-    );
-    assert!(env
-        .load_packages(&module, &[".".into()], &[], false, "readonly")
-        .unwrap()
-        .iter()
-        .any(|p| p.import_path == "example.com/work"));
-    fs::write(
-        &work,
-        format!(
-            "go 1.21\nuse ./module\nreplace\texample.com/x => {}\n",
-            outside.path().display()
-        ),
-    )
-    .unwrap();
-    assert!(ResolvedGoEnv::resolve(
-        dir.path(),
-        &module,
-        WorkspaceMode::Work(work.clone()),
-        &Default::default()
-    )
-    .is_err());
+    fs::write(&work, "go 1.21\nuse .\n").unwrap();
+    let check = || {
+        let err = ResolvedGoEnv::resolve(
+            dir.path(),
+            dir.path(),
+            WorkspaceMode::Module,
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("go.work multi-module workspaces are not yet supported"));
+    };
+    check();
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
-        fs::write(
-            &work,
-            "go 1.21\nuse ./module\nreplace example.com/x => ./escape\n",
-        )
-        .unwrap();
-        assert!(ResolvedGoEnv::resolve(
-            dir.path(),
-            &module,
-            WorkspaceMode::Work(work),
-            &Default::default()
-        )
-        .is_err());
+        fs::remove_file(&work).unwrap();
+        std::os::unix::fs::symlink("missing", &work).unwrap();
+        check();
     }
 }
 
@@ -2275,4 +2243,151 @@ fn unicode_package_runtime_records_and_activates() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read_to_string(record).unwrap().trim(), "12");
+}
+
+#[test]
+fn go_mod_metadata_uses_go_lexing_and_vendor_rules() {
+    use cargo_quicksilver::lang::go::toolchain::{
+        inherited_race, validate_replacements, ResolvedGoEnv, WorkspaceMode,
+    };
+    for flag in ["-race=1", "-race=T", "--race=true"] {
+        assert!(inherited_race(flag));
+    }
+    for flag in ["-race=0", "-race=F", "-race=FALSE"] {
+        assert!(!inherited_race(flag));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("deps/dep")).unwrap();
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/test\ngo 1.13\nreplace example.com/dep => \"./deps//dep\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("vendor")).unwrap();
+    validate_replacements(root, root).unwrap();
+    let resolve =
+        || ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &Default::default()).unwrap();
+    assert!(!resolve().auto_vendor);
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/test\ngo 1.21\nreplace example.com/dep => \"./deps/\\x64ep\"\n",
+    )
+    .unwrap();
+    validate_replacements(root, root).unwrap();
+    fs::write(root.join("vendor/modules.txt"), "## workspace\n").unwrap();
+    assert!(!resolve().auto_vendor);
+    fs::remove_file(root.join("vendor/modules.txt")).unwrap();
+    assert!(resolve().auto_vendor);
+    fs::write(root.join("vendor/modules.txt"), "## explicit; go 1.21\n").unwrap();
+    assert!(resolve().auto_vendor);
+    fs::write(root.join("go.mod"), "not a go.mod").unwrap();
+    assert!(validate_replacements(root, root).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(root.join("go.mod")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("go.mod")).unwrap();
+        assert!(validate_replacements(root, root).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn go_mod_replacement_rejects_go_lexical_symlink_escape() {
+    use cargo_quicksilver::lang::go::toolchain::validate_replacements;
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("root");
+    fs::create_dir_all(root.join("internal/deep")).unwrap();
+    fs::create_dir(root.join("outside")).unwrap();
+    std::os::unix::fs::symlink("internal/deep", root.join("alias")).unwrap();
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/test\ngo 1.21\nreplace example.com/dep => ./alias/../../outside\n",
+    )
+    .unwrap();
+    assert!(validate_replacements(&root, &root).is_err());
+}
+
+#[test]
+fn go_helper_unquotes_imports_and_checks_real_directives() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/fixture\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package fixture\nimport rt \"runt\\x69me\"\nfunc Caller() { rt.Caller(0) }\nfunc Value() string { return \"ok\" }\n";
+    fs::write(dir.path().join("value.go"), source).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/fixture".into(),
+                dir: dir.path().into(),
+                go_files: vec!["value.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        scan.dropped
+            .iter()
+            .any(|f| f.fqn.ends_with("::Caller") && f.reason.contains("stack")),
+        "{:?}",
+        scan.dropped
+    );
+    let f = scan
+        .functions
+        .iter()
+        .find(|f| f.fqn.ends_with("::Value"))
+        .unwrap();
+    let render = |body: &str| {
+        helper
+            .render_file_schema(&RenderSchemaRequest {
+                workspace_root: dir.path().into(),
+                rel_path: "value.go".into(),
+                clean_sha256: format!("{:x}", Sha256::digest(source)),
+                sites: vec![GoSiteRequest {
+                    site_id: 1,
+                    slot: 0,
+                    fqn: f.fqn.clone(),
+                    body_start_byte: f.body_start_byte,
+                    body_end_byte: f.body_end_byte,
+                    identity_variant: Some(1),
+                    variants: vec![GoVariantRequest {
+                        index: 0,
+                        mutant_id: "edit".into(),
+                        kind: "edited".into(),
+                        body: body.into(),
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert!(render("{ return \"//go:embed literal\" }")
+        .rejected_variants
+        .is_empty());
+    assert!(render("{\n//go:noinline\nreturn \"ok\"\n}")
+        .rejected_variants
+        .iter()
+        .any(|r| r.reason.contains("directive")));
 }

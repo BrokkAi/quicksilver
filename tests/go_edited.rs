@@ -347,7 +347,7 @@ fn go_baseline_cache_and_attempt_publication() {
     };
     assert!(err
         .to_string()
-        .contains("workspace use escapes managed root"));
+        .contains("go.work multi-module workspaces are not yet supported"));
     std::fs::remove_file(root.join("go.work")).unwrap();
     std::fs::write(root.join("sample_test.go"), "package sample\n").unwrap();
     std::fs::write(root.join("foo/foo_test.go"), "package foo\n").unwrap();
@@ -514,7 +514,8 @@ fn cli_maps_go_without_cargo_tools_and_restores_worker() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace use escapes managed root"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("go.work multi-module workspaces are not yet supported"));
     assert_eq!(
         std::fs::read_to_string(main.join("value.go")).unwrap(),
         instrumented
@@ -1604,7 +1605,7 @@ fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidat
         worktree,
     };
     use std::{collections::BTreeMap, ffi::OsString};
-    let f = GoFixture::new(&[("go.work", "go 1.20\nuse .\n"), ("value.go", "package fixture\nfunc Value() bool { return true }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n")]);
+    let f = GoFixture::new(&[("value.go", "package fixture\nfunc Value() bool { return true }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n")]);
     let repo = worktree::repo_of(f.root.path()).unwrap();
     let mut cfg = support::cfg_for(f.root.path());
     cfg.language = Language::Go;
@@ -1762,4 +1763,94 @@ fn quoted_goflags_reach_build_and_child_go_run() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn go_symlink_drift_refuses_generation_and_recovers() {
+    use std::os::unix::fs::symlink;
+    let f = GoFixture::new(&[
+        ("go.mod", "module example.com/fixture\ngo 1.20\nrequire example.com/dep v0.0.0\nreplace example.com/dep => ./dep\n"),
+        ("dep_a/go.mod", "module example.com/dep\ngo 1.20\n"),
+        ("dep_a/dep.go", "package dep\nfunc Value() int { return 1 }\n"),
+        ("dep_b/go.mod", "module example.com/dep\ngo 1.20\n"),
+        ("dep_b/dep.go", "package dep\nfunc Value() int { return 1 }\n"),
+        ("value.go", "package fixture\nimport \"example.com/dep\"\nfunc Value() int { return dep.Value() }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n"),
+    ]);
+    symlink("dep_a", f.root.path().join("dep")).unwrap();
+    f.git(&["add", "dep"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "symlink",
+    ]);
+    f.must(&["map"]);
+    f.replace("value.go", "return dep.Value()", "return dep.Value()+1");
+    f.must(&["build"]);
+    f.must(&["test"]);
+    let link = f.root.path().join(".git/quicksilver-go/root/main/dep");
+    std::fs::remove_file(&link).unwrap();
+    symlink("dep_b", &link).unwrap();
+    for args in [&["test"][..], &["test", "--again"][..]] {
+        let out = f.command(args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+    f.git(&["checkout", "--", "value.go"]);
+    f.must(&["map"]);
+    f.replace("value.go", "return dep.Value()", "return dep.Value()+1");
+    f.must(&["build"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_restore_refuses_symlink_target() {
+    use cargo_quicksilver::lang::go::schema::WorkerSnapshot;
+    use std::os::unix::fs::symlink;
+    let f = GoFixture::new(&[("value.go", "package fixture\n")]);
+    let file = f.root.path().join("value.go");
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), "outside").unwrap();
+    let mut snapshot = WorkerSnapshot::new(f.root.path()).unwrap();
+    snapshot.capture_tracked(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    symlink(outside.path(), &file).unwrap();
+    assert!(snapshot.restore().is_err());
+    snapshot.keep_for_tests();
+    assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "outside");
+}
+
+#[test]
+fn go_nested_module_warning_once_for_each_top_level_command() {
+    let f = GoFixture::new(&[
+        ("go.mod", "module example.com/fixture\ngo 1.20\nrequire example.com/dep v0.0.0\nreplace example.com/dep => ./sub/deep\n"),
+        ("value.go", "package fixture\nimport \"example.com/dep\"\nfunc Value() int { return dep.Value() }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n"),
+        ("sub/deep/go.mod", "module example.com/dep\ngo 1.20\n"),
+        ("sub/deep/dep.go", "package dep\nfunc Value() int { return 1 }\n"),
+        ("tools/go.mod", "module example.com/tools\ngo 1.20\n"),
+        ("testdata/ignored/go.mod", "module example.com/ignored\ngo 1.20\n"),
+    ]);
+    for args in [&["map"][..], &["list"][..], &["run"][..]] {
+        let out = f.command(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() || (args == ["run"] && err.contains("decided ")),
+            "{args:?}: {err}"
+        );
+        assert_eq!(
+            err.matches("warning: nested Go module(s)").count(),
+            1,
+            "{err}"
+        );
+        assert!(
+            err.contains("tools/go.mod") && err.contains("sub/deep/go.mod"),
+            "{err}"
+        );
+        assert!(!err.contains("testdata/ignored/go.mod"), "{err}");
+    }
 }

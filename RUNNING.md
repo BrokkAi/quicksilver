@@ -74,8 +74,9 @@ realistic mutants by editing function bodies.
 
 ## Go projects
 
-Run `quicksilver` from a committed module or a directory containing
-`go.work`. It detects `go.mod` or `go.work` as Go and `Cargo.toml` as Rust.
+Run `quicksilver` from a committed single module. Multi-module `go.work`
+workspaces are refused for now; select an individual module using
+`--manifest-path <module>/go.mod`. It detects `go.mod` or `go.work` as Go and `Cargo.toml` as Rust.
 If both languages are present, choose `--lang go` or `--lang rust`, or set
 `language = "go"` or `language = "rust"` in `quicksilver.toml`. The Go and
 Rust managed roots and their state are separate, so cleaning one leaves the
@@ -128,10 +129,9 @@ bin-target = "./cmd/app"
 `--go-include-generated`, and `--bin` select the corresponding settings.
 `-p` / `--package` selects a Go package by import path, relative directory,
 or matching package name. Use the same settings for map, build and test;
-if settings change, map again. A `vendor/modules.txt` is detected
-automatically when no mod mode is specified. `--go-mod vendor` explicitly
-selects vendor mode, including for child Go commands. Go workspace mode
-does not allow `-mod=mod`.
+if settings change, map again. Go automatically selects a compatible vendor
+directory when no mod mode is specified. `--go-mod vendor` explicitly
+selects vendor mode, including for child Go commands.
 
 Use `--bin ./cmd/app` (or `[go] bin-target`) when tests execute a production
 CLI. The target may also be its import path or a unique directory basename,
@@ -145,11 +145,8 @@ as infrastructure errors. Tests that set a child process's `exec.Cmd.Env`
 must preserve the `QS_` variables for that child to record and activate
 mutants.
 
-In a `go.work` workspace, each `use` directory must be under the directory
-containing `go.work`, after resolving symlinks. Place `go.work` at the
-common ancestor or run from the repository root if modules are siblings
-outside that directory. Local `replace` targets in `go.work` and `go.mod`
-must stay within the managed git worktree, including through symlinks.
+Local `replace` targets in `go.mod` must stay within the managed git
+worktree, including through symlinks.
 
 Go v1 deliberately leaves some functions out of mutation. These include
 functions with a bare `recover()`, stack-sensitive `runtime.Caller`,

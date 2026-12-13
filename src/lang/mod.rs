@@ -25,7 +25,6 @@ impl Language {
 pub enum GoWorkspaceMode {
     #[default]
     Module,
-    Work,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +113,8 @@ pub fn detect_language(
         return Ok(lang);
     }
     let rust = project_root.join("Cargo.toml").is_file();
-    let go = project_root.join("go.mod").is_file() || project_root.join("go.work").is_file();
+    let go = project_root.join("go.mod").is_file()
+        || std::fs::symlink_metadata(project_root.join("go.work")).is_ok();
     match (rust, go) {
         (true, false) => Ok(Language::Rust),
         (false, true) => Ok(Language::Go),

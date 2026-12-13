@@ -360,6 +360,13 @@ impl WorkerSnapshot {
         for (path, entry) in &self.entries {
             match entry {
                 SnapshotEntry::Tracked(bytes) | SnapshotEntry::Generated(bytes) => {
+                    let path = self.checked_path(path)?;
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(metadata) if metadata.file_type().is_file() => (),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                        Ok(_) => bail!("snapshot path is not a regular file: {}", path.display()),
+                        Err(err) => return Err(err.into()),
+                    }
                     std::fs::write(path, bytes)?
                 }
                 SnapshotEntry::GeneratedAbsent => match std::fs::remove_file(path) {

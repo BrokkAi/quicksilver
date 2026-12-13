@@ -566,6 +566,12 @@ fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
 fn cmd_list(common: &cli::CommonOpts) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
     let mutants = if cfg.language == lang::Language::Go {
+        let repo = worktree::repo_of(&cfg.repo_root)?;
+        lang::go::toolchain::warn_nested_modules(
+            &repo.toplevel,
+            &worktree::head(&repo.toplevel)?,
+            &cfg.prefix,
+        );
         lang::go::discover::discover(&cfg)?
             .into_iter()
             .map(|m| m.mutant)

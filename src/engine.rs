@@ -209,6 +209,11 @@ pub fn prepare_go(cfg: Config, lock: &crate::worktree::GoWorkspaceLock) -> Resul
     let paths = cfg.paths();
     let (context, baseline) =
         crate::lang::go::baseline::prepare_go_builtin_baseline(&cfg, &paths, lock)?;
+    crate::lang::go::toolchain::warn_nested_modules(
+        &crate::worktree::repo_of(&cfg.repo_root)?.toplevel,
+        &context.provenance.commit,
+        &cfg.prefix,
+    );
     scratch::check_free_space(&paths.session, cfg.max_scratch)?;
     let mutants = crate::lang::go::discover::discover_locked(&cfg, lock)?;
     let selector =

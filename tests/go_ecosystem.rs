@@ -2,184 +2,25 @@ use cargo_quicksilver::lang::go::toolchain::{ResolvedGoEnv, WorkspaceMode};
 use std::{collections::BTreeMap, fs};
 
 #[test]
-fn workspace_lists_each_main_module_and_rejects_escaping_use() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    for name in ["moda", "modb"] {
-        let dir = root.join(name);
-        fs::create_dir(&dir).unwrap();
-        fs::write(
-            dir.join("go.mod"),
-            format!("module example.com/{name}\n\ngo 1.20\n"),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("value.go"),
-            format!("package {name}\nfunc Value() int {{ return 1 }}\n"),
-        )
-        .unwrap();
-    }
-    fs::write(
-        root.join("go.work"),
-        "go 1.20\nuse (\n ./moda\n ./modb\n)\n",
-    )
-    .unwrap();
-    let mut env =
-        ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::detect(&root), &BTreeMap::new())
-            .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let wrapper = root.join("go-wrapper");
-        fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = list ]; then echo list >> '{}'; fi\nexec '{}' \"$@\"\n",
-                root.join("list-count").display(),
-                env.go.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        env.go = wrapper;
-    }
-    let packages = env
-        .load_packages(&root, &["./...".into()], &[], false, "readonly")
-        .unwrap();
-    #[cfg(unix)]
-    assert_eq!(
-        fs::read_to_string(root.join("list-count"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
-    for name in ["example.com/moda", "example.com/modb"] {
-        assert_eq!(packages.iter().filter(|p| p.import_path == name).count(), 1);
-    }
-    fs::write(root.join("go.work"), "go 1.20\nuse /tmp\n").unwrap();
-    let err = ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::detect(&root), &BTreeMap::new())
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("workspace use escapes managed root"));
-}
-
-#[test]
-fn workspace_cli_map_build_and_test() {
-    use std::process::Command;
+fn workspace_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    for name in ["moda", "modb"] {
-        fs::create_dir(root.join(name)).unwrap();
-    }
-    fs::write(
-        root.join("go.work"),
-        "go 1.20\nuse (\n ./moda\n ./modb\n)\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("moda/go.mod"),
-        "module example.com/moda\n\ngo 1.20\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("modb/go.mod"),
-        "module example.com/modb\n\ngo 1.20\nrequire example.com/moda v0.0.0\n",
-    )
-    .unwrap();
-    let source = "package moda\nfunc Value() int { return 1 }\n";
-    fs::write(root.join("moda/value.go"), source).unwrap();
-    fs::write(
-        root.join("modb/value.go"),
-        "package modb\nimport \"example.com/moda\"\nfunc Value() int { return moda.Value() }\n",
-    )
-    .unwrap();
-    fs::write(root.join("modb/value_test.go"), "package modb\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value() != 1 { t.Fatal(\"bad\") } }\n").unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-qm",
-        "fixture",
-    ]);
-    let sentinels = tempfile::tempdir().unwrap();
+    fs::write(root.join("go.work"), "go 1.20\n").unwrap();
+    let err =
+        ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &BTreeMap::new()).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("go.work multi-module workspaces are not yet supported"));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        for name in ["mbx", "cargo-nextest"] {
-            let path = sentinels.path().join(name);
-            fs::write(&path, "#!/bin/sh\nexit 88\n").unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        fs::remove_file(root.join("go.work")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("go.work")).unwrap();
+        let err = ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &BTreeMap::new())
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("go.work multi-module workspaces are not yet supported"));
     }
-    let path = std::env::join_paths(
-        std::iter::once(sentinels.path().to_path_buf())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
-            .current_dir(root)
-            .env("PATH", &path)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            (out.status.success()
-                || (args.last() == Some(&"run")
-                    && String::from_utf8_lossy(&out.stderr).contains("decided "))),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    let forbidden = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
-        .current_dir(root)
-        .env("PATH", &path)
-        .args(["--go-mod", "mod", "list"])
-        .output()
-        .unwrap();
-    assert!(!forbidden.status.success());
-    assert!(String::from_utf8_lossy(&forbidden.stderr).contains("go.work workspace"));
-    let forbidden_env = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
-        .current_dir(root)
-        .env("PATH", &path)
-        .env("GOFLAGS", "-mod=mod")
-        .arg("list")
-        .output()
-        .unwrap();
-    assert!(!forbidden_env.status.success());
-    assert!(String::from_utf8_lossy(&forbidden_env.stderr).contains("GOFLAGS=-mod=mod"));
-    run(&["map"]);
-    fs::write(
-        root.join("moda/value.go"),
-        source.replace("return 1", "return 2"),
-    )
-    .unwrap();
-    run(&["build"]);
-    run(&["test"]);
-    git(&["checkout", "--", "moda/value.go"]);
-    run(&["list"]);
-    run(&["uncovered"]);
-    run(&["run"]);
-    run(&["pending"]);
-    run(&["survivors"]);
-    run(&["audit-selection", "--sample", "1"]);
-    run(&["clean"]);
 }
 
 #[test]
@@ -593,6 +434,7 @@ fn nested_workspace_prefix_maps_repo_relative_sources() {
         let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
             .current_dir(&root)
             .env("PATH", &path)
+            .args(["--manifest-path", "module/go.mod"])
             .args(args)
             .output()
             .unwrap();
@@ -701,35 +543,10 @@ fn workspace_use_outside_prefix_is_refused_clearly() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("lies outside workspace root") && err.contains("common ancestor"),
+        err.contains("go.work multi-module workspaces are not yet supported"),
         "{err}"
     );
     assert!(!err.contains("no eligible Go tests"), "{err}");
-}
-
-#[test]
-fn workspace_local_replace_may_reach_repo_sibling() {
-    use cargo_quicksilver::lang::go::toolchain::validate_workspace;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    fs::create_dir_all(root.join("project/moda")).unwrap();
-    fs::create_dir(root.join("shared")).unwrap();
-    fs::write(
-        root.join("shared/go.mod"),
-        "module example.com/shared\n\ngo 1.20\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("project/moda/go.mod"),
-        "module example.com/moda\n\ngo 1.20\nreplace example.com/shared => ../../shared\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("project/go.work"),
-        "go 1.20\nuse ./moda\nreplace example.com/shared => ../shared\n",
-    )
-    .unwrap();
-    validate_workspace(root, &root.join("project/go.work")).unwrap();
 }
 
 #[cfg(unix)]
@@ -757,5 +574,5 @@ fn workspace_use_cannot_escape_via_symlinked_go_work() {
         &BTreeMap::new(),
     )
     .unwrap_err();
-    assert!(format!("{err:#}").contains("lies outside workspace root"));
+    assert!(format!("{err:#}").contains("go.work multi-module workspaces are not yet supported"));
 }

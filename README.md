@@ -214,8 +214,9 @@ clean` removes everything quicksilver keeps for a repository.
 
 ## Go projects
 
-Use the standalone `quicksilver` binary in a committed Go module or
-`go.work` workspace. It detects Go from `go.mod` or `go.work` and Rust from
+Use the standalone `quicksilver` binary in a committed single Go module.
+Multi-module `go.work` workspaces are refused for now; use
+`--manifest-path <module>/go.mod` to select an individual module. It detects Go from `go.mod` or `go.work` and Rust from
 `Cargo.toml`; a repository containing both must select `--lang go` or
 `--lang rust`, or set `language` in `quicksilver.toml`.
 

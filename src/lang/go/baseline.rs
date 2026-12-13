@@ -180,11 +180,10 @@ pub fn verify_map_provenance(
         &current == pinned,
         "Go toolchain or package scope differs from the map; run `quicksilver map` again"
     );
-    if let Some(work) = env.env.get_mut(std::ffi::OsStr::new("GOWORK")) {
-        if work != "off" {
-            *work = paths.baseline.join("go.work").into_os_string();
-        }
-    }
+    env.values.insert(
+        "GOMOD".into(),
+        paths.baseline.join("go.mod").to_string_lossy().into_owned(),
+    );
     env.root = paths.main_tree().canonicalize()?;
     Ok(env)
 }
@@ -229,15 +228,7 @@ pub fn resolve_go_provenance(
         .unwrap_or_default();
     Ok(GoProvenance {
         schema_epoch: GO_SCHEMA_EPOCH,
-        workspace_mode: if env
-            .env
-            .get(std::ffi::OsStr::new("GOWORK"))
-            .is_some_and(|v| v != "off")
-        {
-            GoWorkspaceMode::Work
-        } else {
-            GoWorkspaceMode::Module
-        },
+        workspace_mode: GoWorkspaceMode::Module,
         workspace_key: crate::lang::workspace_key(&cfg.prefix),
         prefix: cfg.prefix.clone(),
         commit: commit.into(),

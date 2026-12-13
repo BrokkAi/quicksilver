@@ -503,12 +503,7 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             "[test-env] cannot override GOWORK in Go mode"
         );
         let repo = crate::worktree::repo_of(&cfg.repo_root)?;
-        let work = cfg.repo_root.join("go.work");
-        let mode = if work.is_file() {
-            crate::lang::go::toolchain::WorkspaceMode::Work(work)
-        } else {
-            crate::lang::go::toolchain::WorkspaceMode::Module
-        };
+        let mode = crate::lang::go::toolchain::WorkspaceMode::Module;
         let mut overrides: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = cfg
             .build_env
             .iter()

@@ -211,14 +211,6 @@ pub fn merge_config(
         mod_mode: cli.go_mod.clone().or(file.go.mod_mode.clone()),
         bin_target: cli.bin.clone().or(file.go.bin_target.clone()),
     };
-    if language == crate::lang::Language::Go
-        && go.mod_mode.as_deref() == Some("mod")
-        && repo_root.join("go.work").is_file()
-    {
-        anyhow::bail!(
-            "--go-mod mod is not supported in a go.work workspace; use readonly or vendor"
-        );
-    }
     anyhow::ensure!(
         go.mod_mode
             .as_deref()

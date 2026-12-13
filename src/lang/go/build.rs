@@ -48,13 +48,12 @@ pub(crate) fn compile_production_counted(
     } else {
         attempt.join("discard.exe")
     };
-    let dir = Path::new(
-        &packages
-            .iter()
-            .find(|p| !p.go_files.is_empty() || !p.cgo_files.is_empty())
-            .context("missing production package")?
-            .dir,
-    );
+    let dir = env
+        .values
+        .get("GOMOD")
+        .map(Path::new)
+        .and_then(Path::parent)
+        .context("missing Go module directory")?;
     let chunk_size = if cfg!(unix) { names.len() } else { 1 };
     let mut invocations = 0;
     for chunk in names.chunks(chunk_size) {
@@ -90,29 +89,47 @@ pub fn compute_source_digest(
     runtime_targets: &[GoRuntimeTarget],
 ) -> Result<String> {
     let root = worker.canonicalize()?;
-    let mut files = BTreeMap::new();
+    #[cfg(unix)]
+    fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+        path.to_string_lossy().as_bytes().to_vec()
+    }
+    let mut files: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec::new();
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".git" || name == ".quicksilver" {
+            if dir == root && (name == ".git" || name == ".quicksilver") {
                 continue;
             }
             let typ = entry.file_type()?;
+            let path = entry.path();
+            let rel = path_bytes(path.strip_prefix(&root)?.as_os_str());
             if typ.is_dir() {
-                dirs.push(entry.path());
+                files.push((rel, b'd', Vec::new()));
+                dirs.push(path);
             } else if typ.is_file() {
-                let path = entry.path();
-                let rel = path
-                    .strip_prefix(&root)?
-                    .to_str()
-                    .context("non-UTF-8 workspace path")?
-                    .replace('\\', "/");
-                files.insert(rel, crate::util::sha256_file(&path)?);
+                files.push((rel, b'f', Sha256::digest(std::fs::read(&path)?).to_vec()));
+            } else if typ.is_symlink() {
+                files.push((
+                    rel,
+                    b'l',
+                    path_bytes(std::fs::read_link(&path)?.as_os_str()),
+                ));
+            } else {
+                bail!(
+                    "unsupported special file in Go workspace: {}",
+                    path.display()
+                );
             }
         }
     }
+    files.sort();
     let mut targets = runtime_targets.to_vec();
     targets.sort_by(|a, b| {
         (&a.import_path, &a.generated_rel_path).cmp(&(&b.import_path, &b.generated_rel_path))

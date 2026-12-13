@@ -11,17 +11,10 @@ use std::{
 #[derive(Debug, Clone)]
 pub enum WorkspaceMode {
     Module,
-    Work(PathBuf),
 }
-
 impl WorkspaceMode {
-    pub fn detect(dir: &Path) -> Self {
-        let work = dir.join("go.work");
-        if work.is_file() {
-            Self::Work(work)
-        } else {
-            Self::Module
-        }
+    pub fn detect(_dir: &Path) -> Self {
+        Self::Module
     }
 }
 
@@ -198,8 +191,8 @@ pub fn inherited_race(flags: &str) -> bool {
         .unwrap_or_default()
         .iter()
         .filter_map(|flag| match goflag_name_value(flag) {
-            Some(("race", None | Some("true"))) => Some(true),
-            Some(("race", Some("false"))) => Some(false),
+            Some(("race", None | Some("1" | "t" | "T" | "true" | "TRUE" | "True"))) => Some(true),
+            Some(("race", Some("0" | "f" | "F" | "false" | "FALSE" | "False"))) => Some(false),
             _ => None,
         })
         .next_back()
@@ -223,227 +216,208 @@ fn sanitized_flags(flags: &str) -> Result<String> {
     join_goflags(&kept)
 }
 
-/// Validate local replacements without following paths outside the managed tree.
-/// A syntax we cannot confidently parse is refused rather than allowed through.
-pub fn validate_replacements(root: &Path, module_dir: &Path) -> Result<()> {
-    let root = root.canonicalize()?;
-    let module_dir = module_dir.canonicalize()?;
-    if !module_dir.starts_with(&root) {
-        bail!("module escapes managed root");
-    }
-    let contents = std::fs::read_to_string(module_dir.join("go.mod"))?;
-    let mut in_replace = false;
-    for raw in contents.lines() {
-        let raw = raw.trim();
-        if raw.is_empty() || raw.starts_with("//") {
-            continue;
-        }
-        // Go accepts raw strings and escape sequences that a shell lexer
-        // interprets differently. Refuse them rather than misclassify a path.
-        if (in_replace || raw.starts_with("replace")) && (raw.contains('`') || raw.contains('\\')) {
-            bail!("unsupported go.mod replace quoting");
-        }
-        let line = raw.split("//").next().unwrap_or("").trim();
-        if in_replace && line == ")" {
-            in_replace = false;
-            continue;
-        }
-        let directive = if in_replace {
-            line
-        } else if let Some(rest) = line.strip_prefix("replace") {
-            if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
-                continue;
-            }
-            let rest = rest.trim();
-            if rest == "(" {
-                in_replace = true;
-                continue;
-            }
-            rest
-        } else {
-            continue;
-        };
-        let parts = shell_words::split(directive).context("invalid go.mod replace")?;
-        let Some(pos) = parts.iter().position(|x| x == "=>") else {
-            bail!("invalid go.mod replace");
-        };
-        if pos == 0 || pos + 1 >= parts.len() || parts.len() > pos + 3 {
-            bail!("invalid go.mod replace");
-        }
-        let target = &parts[pos + 1];
-        let path = Path::new(target);
-        if path.is_absolute()
-            || target.starts_with("./")
-            || target.starts_with("../")
-            || target == "."
-            || target == ".."
-        {
-            let canonical = module_dir
-                .join(path)
-                .canonicalize()
-                .with_context(|| format!("invalid local replace {target}"))?;
-            if !canonical.starts_with(&root) {
-                bail!("local replace escapes managed root: {target}");
-            }
-        }
-    }
-    if in_replace {
-        bail!("unterminated go.mod replace block");
-    }
-    Ok(())
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ModFile {
+    go: Option<String>,
+    #[serde(default)]
+    replace: Option<Vec<ModReplace>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ModReplace {
+    new: ModTarget,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ModTarget {
+    path: String,
+    #[serde(default)]
+    version: String,
 }
 
-/// Validate every local workspace use and replacement before invoking Go.
-pub fn validate_workspace(root: &Path, work: &Path) -> Result<()> {
-    let root = root.canonicalize()?;
-    let workspace_root = work
-        .parent()
-        .context("workspace has no parent")?
-        .canonicalize()?;
-    let work = work.canonicalize()?;
-    if !work.starts_with(&root) {
-        bail!("workspace escapes managed root");
-    }
-    let base = work.parent().context("workspace has no parent")?;
-    let contents = std::fs::read_to_string(&work)?;
-    let mut block: Option<&str> = None;
-    let mut uses = 0usize;
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        // Refuse escapes rather than guessing Go's quoted-string semantics.
-        if line.contains('\\') || line.contains('`') {
-            bail!("unsupported workspace quoting");
-        }
-        let line = line.split("//").next().unwrap_or("").trim();
-        if line == ")" {
-            if block.take().is_none() {
-                bail!("unexpected workspace block end");
+fn clean(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => (),
+            std::path::Component::ParentDir => {
+                result.pop();
             }
+            c => result.push(c.as_os_str()),
+        }
+    }
+    result
+}
+
+fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) -> Result<ModFile> {
+    let root = clean(&std::path::absolute(root)?);
+    let module_dir = clean(&std::path::absolute(module_dir)?);
+    let canonical_root = root.canonicalize()?;
+    anyhow::ensure!(
+        module_dir.starts_with(&root) && module_dir.canonicalize()?.starts_with(&canonical_root),
+        "module escapes managed root"
+    );
+    let go_mod = module_dir.join("go.mod");
+    std::fs::symlink_metadata(&go_mod).context("missing go.mod")?;
+    let canonical_mod = go_mod.canonicalize().context("invalid go.mod")?;
+    anyhow::ensure!(
+        canonical_mod.starts_with(&canonical_root) && canonical_mod.is_file(),
+        "go.mod is not a regular file inside managed root"
+    );
+    let mut cmd = Command::new("go");
+    cmd.args(["mod", "edit", "-json"])
+        .arg(&go_mod)
+        .current_dir(&module_dir)
+        .env_clear()
+        .envs(env);
+    for (key, value) in [
+        ("GOWORK", "off"),
+        ("GOTOOLCHAIN", "local"),
+        ("GOENV", "off"),
+        ("GOFLAGS", ""),
+        ("GOPROXY", "off"),
+        ("GO111MODULE", "on"),
+    ] {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().context("go mod edit -json")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "go mod edit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: ModFile =
+        serde_json::from_slice(&output.stdout).context("invalid go mod edit JSON")?;
+    for rep in parsed.replace.iter().flatten() {
+        if !rep.new.version.is_empty() {
             continue;
         }
-        let (kind, directive) = if let Some(kind) = block {
-            (kind, line)
-        } else if let Some(rest) = line
-            .strip_prefix("use")
-            .filter(|s| s.starts_with(char::is_whitespace) || s.starts_with('('))
-        {
-            ("use", rest.trim())
-        } else if let Some(rest) = line
-            .strip_prefix("replace")
-            .filter(|s| s.starts_with(char::is_whitespace) || s.starts_with('('))
-        {
-            ("replace", rest.trim())
-        } else {
+        let path = Path::new(&rep.new.path);
+        let target = clean(&module_dir.join(path));
+        anyhow::ensure!(
+            target.starts_with(&root),
+            "local replace escapes managed root: {}",
+            rep.new.path
+        );
+        let canonical = target
+            .canonicalize()
+            .with_context(|| format!("invalid local replace {}", rep.new.path))?;
+        anyhow::ensure!(
+            canonical.starts_with(&canonical_root)
+                && !canonical.starts_with(canonical_root.join(".git"))
+                && !canonical.starts_with(canonical_root.join(".quicksilver")),
+            "local replace escapes managed root: {}",
+            rep.new.path
+        );
+    }
+    Ok(parsed)
+}
+
+pub fn validate_replacements(root: &Path, module_dir: &Path) -> Result<()> {
+    read_mod(root, module_dir, &std::env::vars_os().collect()).map(|_| ())
+}
+
+fn auto_vendor(module_dir: &Path, parsed: &ModFile) -> bool {
+    let Some(version) = parsed.go.as_deref() else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let minor = parts.next().and_then(|s| {
+        s.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .ok()
+    });
+    if !major.zip(minor).is_some_and(|v| v >= (1, 14)) || !module_dir.join("vendor").is_dir() {
+        return false;
+    }
+    let workspace = std::fs::read_to_string(module_dir.join("vendor/modules.txt"))
+        .ok()
+        .and_then(|s| s.lines().next().map(str::to_owned))
+        .is_some_and(|line| {
+            line.strip_prefix("## ")
+                .is_some_and(|annotations| annotations.split(';').any(|a| a.trim() == "workspace"))
+        });
+    !workspace
+}
+
+pub fn detect_nested_modules(
+    repo_toplevel: &Path,
+    commit: &str,
+    prefix: &str,
+) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_toplevel)
+        .args(["ls-tree", "-r", "-z", commit])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git ls-tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut result = Vec::new();
+    for entry in output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
             continue;
         };
-        if directive == "(" {
-            if block.is_some() {
-                bail!("nested workspace block");
-            }
-            block = Some(kind);
+        let header = &entry[..tab];
+        if !(header.starts_with(b"100644 blob ") || header.starts_with(b"100755 blob ")) {
             continue;
         }
-        let words = shell_words::split(directive).context("invalid workspace directive")?;
-        if kind == "use" {
-            if words.len() != 1 {
-                bail!("invalid workspace use");
-            }
-            let target = base
-                .join(&words[0])
-                .canonicalize()
-                .context("workspace use target")?;
-            if !target.starts_with(&root) {
-                bail!("workspace use escapes managed root");
-            }
-            if !target.starts_with(&workspace_root) {
-                bail!("go.work use target '{}' lies outside workspace root '{}'; place go.work at the common ancestor or run from repository root", words[0], workspace_root.display());
-            }
-            validate_replacements(&root, &target)?;
-            uses += 1;
-        } else {
-            let arrow = words
-                .iter()
-                .position(|s| s == "=>")
-                .context("invalid workspace replace")?;
-            if arrow == 0 || arrow + 1 >= words.len() || words.len() > arrow + 3 {
-                bail!("invalid workspace replace");
-            }
-            let target = &words[arrow + 1];
-            let path = Path::new(target);
-            if path.is_absolute()
-                || target.starts_with("./")
-                || target.starts_with("../")
-                || target == "."
-                || target == ".."
-            {
-                let resolved = base
-                    .join(path)
-                    .canonicalize()
-                    .context("workspace replace target")?;
-                if !resolved.starts_with(&root) {
-                    bail!("workspace replace escapes managed root");
-                }
-            }
+        let path = std::str::from_utf8(&entry[tab + 1..]).context("non-UTF-8 git path")?;
+        let Some(relative) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if !relative.ends_with("/go.mod") {
+            continue;
         }
+        if relative
+            .split('/')
+            .take_while(|c| *c != "go.mod")
+            .any(|c| c == "vendor" || c == "testdata" || c.starts_with('.') || c.starts_with('_'))
+        {
+            continue;
+        }
+        result.push(path.to_owned());
     }
-    if block.is_some() {
-        bail!("unterminated workspace block");
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+pub fn warn_nested_modules(repo_toplevel: &Path, commit: &str, prefix: &str) {
+    match detect_nested_modules(repo_toplevel, commit, prefix) {
+        Ok(paths) if !paths.is_empty() => eprintln!("warning: nested Go module(s) are not enumerated independently as main modules in single-module mode: {}; run with --manifest-path <path> to test a nested module", paths.join(", ")),
+        Err(err) => tracing::warn!("cannot inspect nested Go modules: {err:#}"),
+        _ => (),
     }
-    if uses == 0 {
-        bail!("workspace contains no use directives");
-    }
-    Ok(())
 }
 
 impl ResolvedGoEnv {
     pub fn resolve(
         root: &Path,
         module_dir: &Path,
-        mode: WorkspaceMode,
+        _mode: WorkspaceMode,
         overrides: &BTreeMap<OsString, OsString>,
     ) -> Result<Self> {
-        let root = root.canonicalize()?;
-        if !module_dir.canonicalize()?.starts_with(&root) {
-            bail!("project directory escapes managed root");
-        }
-        if matches!(mode, WorkspaceMode::Module) {
-            validate_replacements(&root, module_dir)?;
+        if std::fs::symlink_metadata(module_dir.join("go.work")).is_ok() {
+            bail!("go.work multi-module workspaces are not yet supported; run Quicksilver against an individual module directory or pass --manifest-path <module>/go.mod");
         }
         let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         env.extend(overrides.clone());
+        let parsed = read_mod(root, module_dir, &env)?;
+        let auto_vendor = auto_vendor(module_dir, &parsed);
+        let root = root.canonicalize()?;
         env.insert("GO111MODULE".into(), "on".into());
         let flags = env
             .get(&OsString::from("GOFLAGS"))
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if matches!(mode, WorkspaceMode::Work(_))
-            && split_goflags(&flags)?
-                .iter()
-                .any(|flag| goflag_name_value(flag) == Some(("mod", Some("mod"))))
-        {
-            bail!(
-                "GOFLAGS=-mod=mod is not supported in a go.work workspace; use readonly or vendor"
-            );
-        }
         env.insert("GOFLAGS".into(), sanitized_flags(&flags)?.into());
-        let work = match mode {
-            WorkspaceMode::Module => OsString::from("off"),
-            WorkspaceMode::Work(path) => {
-                if !path.is_absolute() {
-                    bail!("GOWORK must be absolute");
-                }
-                validate_workspace(&root, &path)?;
-                let path = path.canonicalize()?;
-                if !path.starts_with(&root) {
-                    bail!("GOWORK escapes managed root");
-                }
-                path.into_os_string()
-            }
-        };
-        env.insert("GOWORK".into(), work);
+        env.insert("GOWORK".into(), "off".into());
         let gorace = env.get(&OsString::from("GORACE")).cloned();
         let out = Command::new("go")
             .args(["env", "-json"])
@@ -486,7 +460,7 @@ impl ResolvedGoEnv {
             gorace,
             env,
             root,
-            auto_vendor: module_dir.join("vendor/modules.txt").is_file(),
+            auto_vendor,
         })
     }
     pub fn mod_mode<'a>(&'a self, cfg: &'a crate::lang::GoConfig) -> &'a str {
@@ -533,56 +507,6 @@ impl ResolvedGoEnv {
         race: bool,
         mod_mode: &str,
     ) -> Result<Vec<GoPackage>> {
-        if patterns == ["./..."] {
-            if let Some(work) = self.env.get(std::ffi::OsStr::new("GOWORK")) {
-                if work != "off" {
-                    let work = Path::new(work);
-                    let output = self
-                        .command(dir)
-                        .args(["work", "edit", "-json"])
-                        .output()
-                        .context("go work edit -json")?;
-                    if !output.status.success() {
-                        bail!("go work edit: {}", String::from_utf8_lossy(&output.stderr));
-                    }
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "PascalCase")]
-                    struct Use {
-                        disk_path: String,
-                    }
-                    // `Use` is a reserved Rust keyword, and its JSON spelling is exact.
-                    #[derive(Deserialize)]
-                    struct WorkFile {
-                        #[serde(rename = "Use", default)]
-                        uses: Vec<Use>,
-                    }
-                    let parsed: WorkFile = serde_json::from_slice(&output.stdout)?;
-                    let dir = dir.canonicalize()?;
-                    let mut module_patterns = Vec::new();
-                    for entry in parsed.uses {
-                        let module = work
-                            .parent()
-                            .context("workspace has no parent")?
-                            .join(entry.disk_path)
-                            .canonicalize()?;
-                        let relative = module
-                            .strip_prefix(&dir)
-                            .context("workspace module escapes package root")?;
-                        let relative = crate::util::rel_slash(relative);
-                        module_patterns.push(if relative.is_empty() {
-                            "./...".to_owned()
-                        } else {
-                            format!("./{relative}/...")
-                        });
-                    }
-                    anyhow::ensure!(!module_patterns.is_empty(), "workspace has no modules");
-                    let mut packages =
-                        self.load_packages_one(&dir, &module_patterns, tags, race, mod_mode)?;
-                    packages.sort_by(|a, b| a.import_path.cmp(&b.import_path));
-                    return Ok(packages);
-                }
-            }
-        }
         self.load_packages_one(dir, patterns, tags, race, mod_mode)
     }
 
