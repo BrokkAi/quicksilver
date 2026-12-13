@@ -148,10 +148,11 @@ mutants.
 Local `replace` targets in `go.mod` must stay within the managed git
 worktree, including through symlinks.
 
-Go v1 deliberately leaves some functions out of mutation. These include
-functions with a bare `recover()`, stack-sensitive `runtime.Caller`,
-`runtime.Callers` or `t.Helper()` calls, generic receiver methods, blank
-type parameters, `init()` and `func _()`, sensitive compiler directives,
+Go supports generic receiver methods. Go v1 deliberately leaves some
+functions out of mutation. These include functions with a bare `recover()`,
+stack-sensitive `runtime.Caller`, `runtime.Callers` or `t.Helper()` calls,
+blank type parameters, generic receiver constraints requiring imports absent
+from the method file, `init()` and `func _()`, sensitive compiler directives,
 and files with `//line` or `/*line*/` directives. CGo source is not mutated.
 Quicksilver refuses conflicting `//go:embed` inputs and edited bodies that
 would remove a file's sole use of an import. Interacting edited variant

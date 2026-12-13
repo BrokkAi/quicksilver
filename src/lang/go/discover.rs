@@ -249,7 +249,6 @@ pub(crate) fn discover_locked(
         .iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-    overrides.insert("GOTOOLCHAIN".into(), "local".into());
     overrides.insert("GOENV".into(), "off".into());
     let env = ResolvedGoEnv::resolve(&worker, &module, WorkspaceMode::detect(&module), &overrides)?;
     let helper = GoHelper::ensure(&paths.session, &env)?;

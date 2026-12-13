@@ -2233,3 +2233,63 @@ fn go_resume_rejects_in_memory_green_suite_drift() {
     assert_eq!(std::fs::read(&journal).unwrap(), b"saved journal");
     assert_eq!(std::fs::read(&sidecar).unwrap(), before);
 }
+
+#[test]
+fn map_drops_only_selected_package_and_uses_go_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/filter\n\ngo 1.20\n",
+    )
+    .unwrap();
+    for (pkg, name) in [("pkg_a", "Selected"), ("pkg_b", "Unselected")] {
+        std::fs::create_dir(root.join(pkg)).unwrap();
+        std::fs::write(
+            root.join(pkg).join("value.go"),
+            format!("package {pkg}\nfunc {name}() int {{ return 1 }}\nfunc init() {{}}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(pkg).join("value_test.go"), format!("package {pkg}\nimport \"testing\"\nfunc TestValue(t *testing.T) {{ if {name}() != 1 {{ t.Fatal(\"bad\") }} }}\n")).unwrap();
+    }
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .args(["-p", "./pkg_a", "map"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("`quicksilver build`"), "{stderr}");
+    assert!(!stderr.contains("`cargo quicksilver build`"), "{stderr}");
+    let map: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".git/quicksilver-go/root/main/.quicksilver/index/sitemap.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let dropped = map["dropped"].to_string();
+    assert!(
+        dropped.contains("example.com/filter/pkg_a::init"),
+        "{dropped}"
+    );
+    assert!(!dropped.contains("example.com/filter/pkg_b::"), "{dropped}");
+}

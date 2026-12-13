@@ -222,6 +222,7 @@ fn compile_candidate(
     generation: u32,
     mutants: &BTreeMap<String, crate::capture::EditedMutant>,
     counter: Option<&std::cell::Cell<u64>>,
+    verified_physical: &std::cell::RefCell<BTreeMap<(String, String), bool>>,
 ) -> Result<(WorkerSnapshot, AttemptBuild, Vec<GoRuntimeTarget>)> {
     let worker = paths.main_tree();
     let module = &paths.baseline;
@@ -255,9 +256,20 @@ fn compile_candidate(
         snapshot.capture_tracked(&full)?;
         let contents = std::fs::read(&full)?;
         let pkg = &entries[0].package;
+        let package = ctx
+            .packages
+            .iter()
+            .find(|p| &p.import_path == pkg)
+            .context("missing Go package for schema")?;
         let request = RenderSchemaRequest {
             workspace_root: module.to_path_buf(),
             rel_path: rel.into(),
+            package_files: package
+                .go_files
+                .iter()
+                .chain(&package.cgo_files)
+                .map(|f| std::path::Path::new(&package.dir).join(f))
+                .collect(),
             clean_sha256: crate::util::sha256_bytes(&contents),
             package_symbols: scan.package_symbols.get(pkg).cloned().unwrap_or_default(),
             package_shadowed_predeclared: scan
@@ -320,6 +332,19 @@ fn compile_candidate(
         patched_files.push((full, rendered.patched_source));
     }
     for (pkg, mutant_id) in physical_checks {
+        if let Some(valid) = verified_physical
+            .borrow()
+            .get(&(pkg.clone(), mutant_id.clone()))
+            .copied()
+        {
+            if !valid {
+                bail!(
+                    "Go variant rejected {}: physical edit does not compile",
+                    mutant_id
+                );
+            }
+            continue;
+        }
         let mutant = mutants
             .get(&mutant_id)
             .context("missing physical variant")?;
@@ -352,14 +377,18 @@ fn compile_candidate(
         if let Some(counter) = counter {
             counter.set(counter.get() + 1);
         }
-        if !schema::verify_physical_variant_with_config(
+        let valid = schema::verify_physical_variant_with_config(
             &ctx.env,
             module,
             &pkg,
             &physical_files,
             &discard,
             Some(&cfg.go),
-        )? {
+        )?;
+        verified_physical
+            .borrow_mut()
+            .insert((pkg.clone(), mutant_id.clone()), valid);
+        if !valid {
             bail!(
                 "Go variant rejected {}: physical edit does not compile",
                 mutant_id
@@ -483,6 +512,11 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
     let mut dropped: Vec<_> = scan
         .dropped
         .iter()
+        .filter(|d| {
+            d.fqn
+                .split_once("::")
+                .is_some_and(|(pkg, _)| ctx.provenance.mutation_packages.iter().any(|p| p == pkg))
+        })
         .map(|d| {
             (
                 crate::util::rel_slash(&d.path),
@@ -568,26 +602,24 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
         .collect();
     let map_id = crate::sitemap::random_id();
     let files = tracked_files(&module)?;
-    let compile = |candidate: &[IsolationSite]| -> Result<(WorkerSnapshot, AttemptBuild, Vec<GoRuntimeTarget>)> { compile_candidate(cfg, paths, &ctx, &scan, &sites, candidate, &baseline.tests, &map_id, 0, &BTreeMap::new(), None) };
-    let isolated = schema::isolate_go_schema_with_null_gate(
-        &isolation,
-        |candidate| match compile(candidate) {
-            Ok(_) => Ok(true),
+    let verified_physical = std::cell::RefCell::new(BTreeMap::new());
+    let compile = |candidate: &[IsolationSite]| -> Result<(WorkerSnapshot, AttemptBuild, Vec<GoRuntimeTarget>)> { compile_candidate(cfg, paths, &ctx, &scan, &sites, candidate, &baseline.tests, &map_id, 0, &BTreeMap::new(), None, &verified_physical) };
+    let (isolated, artifact) = schema::isolate_go_schema_with_artifact(&isolation, |candidate| {
+        match compile(candidate) {
+            Ok(artifact) => {
+                gate(cfg, &artifact.1, &module, &baseline.tests, None)?;
+                Ok(Some(artifact))
+            }
             Err(err)
                 if format!("{err:#}").contains("go build:")
                     || format!("{err:#}").contains("go test -c ")
                     || format!("{err:#}").contains("helper:") =>
             {
-                Ok(false)
+                Ok(None)
             }
             Err(err) => Err(err),
-        },
-        |candidate| {
-            let (_snapshot, attempt, _) = compile(candidate)?;
-            gate(cfg, &attempt, &module, &baseline.tests, None)?;
-            Ok(true)
-        },
-    )?;
+        }
+    })?;
     if !isolated.interactions.is_empty() {
         bail!(
             "Go identity sites interact and cannot be mapped: {:?}",
@@ -608,20 +640,7 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
         .into_iter()
         .filter(|s| kept.contains(&s.site_id))
         .collect();
-    let (_snapshot, attempt, targets) = compile_candidate(
-        cfg,
-        paths,
-        &ctx,
-        &scan,
-        &sites,
-        &isolated.sites,
-        &baseline.tests,
-        &map_id,
-        0,
-        &BTreeMap::new(),
-        None,
-    )?;
-    gate(cfg, &attempt, &module, &baseline.tests, None)?;
+    let (_snapshot, attempt, targets) = artifact.context("missing isolated Go map artifact")?;
     let policy = TestRunPolicy {
         floor: cfg.timeout_floor.max(Duration::from_secs(30)),
         slowdown: 3.0,
@@ -1068,6 +1087,7 @@ pub fn build(
         .collect();
     let counter = std::cell::Cell::new(0);
     let errors = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+    let verified_physical = std::cell::RefCell::new(BTreeMap::new());
     let compile = |candidate: &[IsolationSite]| {
         compile_candidate(
             cfg,
@@ -1081,28 +1101,26 @@ pub fn build(
             next_gen,
             &selected,
             Some(&counter),
+            &verified_physical,
         )
     };
-    let isolated = schema::isolate_go_schema_with_null_gate(
-        &candidates,
-        |candidate| match compile(candidate) {
-            Ok((_snapshot, attempt, _)) => {
-                match gate(cfg, &attempt, &paths.baseline, &map.tests, None) {
-                    Ok(()) => Ok(true),
-                    Err(err) => {
-                        let ids: BTreeSet<_> = candidate
-                            .iter()
-                            .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.clone()))
-                            .collect();
-                        if ids.len() == 1 {
-                            errors
-                                .borrow_mut()
-                                .insert(ids.into_iter().next().unwrap(), format!("{err:#}"));
-                        }
-                        Ok(false)
+    let (isolated, artifact) = schema::isolate_go_schema_with_artifact(&candidates, |candidate| {
+        match compile(candidate) {
+            Ok(artifact) => match gate(cfg, &artifact.1, &paths.baseline, &map.tests, None) {
+                Ok(()) => Ok(Some(artifact)),
+                Err(err) => {
+                    let ids: BTreeSet<_> = candidate
+                        .iter()
+                        .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.clone()))
+                        .collect();
+                    if ids.len() == 1 {
+                        errors
+                            .borrow_mut()
+                            .insert(ids.into_iter().next().unwrap(), format!("{err:#}"));
                     }
+                    Ok(None)
                 }
-            }
+            },
             Err(err) => {
                 let message = format!("{err:#}");
                 if message.contains("go build:")
@@ -1119,18 +1137,13 @@ pub fn build(
                             .borrow_mut()
                             .insert(ids.into_iter().next().unwrap(), message);
                     }
-                    Ok(false)
+                    Ok(None)
                 } else {
                     Err(err)
                 }
             }
-        },
-        |candidate| {
-            let (_snapshot, attempt, _) = compile(candidate)?;
-            gate(cfg, &attempt, &paths.baseline, &map.tests, None)?;
-            Ok(true)
-        },
-    )?;
+        }
+    })?;
     if !isolated.dropped_sites.is_empty() {
         bail!("mapped identity sites no longer compile; run `quicksilver map` again");
     }
@@ -1171,8 +1184,7 @@ pub fn build(
             .results
             .push((record.mutant.clone(), record.status.clone()));
     }
-    let (mut snapshot, attempt, _) = compile(&isolated.sites)?;
-    gate(cfg, &attempt, &paths.baseline, &map.tests, None)?;
+    let (mut snapshot, attempt, _) = artifact.context("missing isolated Go build artifact")?;
     let run_dir = paths.runs.join(format!("gen-{next_gen}"));
     attempt.publish(&run_dir)?;
     state.generation = next_gen;

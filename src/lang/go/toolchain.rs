@@ -298,7 +298,6 @@ fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) 
         .envs(env);
     for (key, value) in [
         ("GOWORK", "off"),
-        ("GOTOOLCHAIN", "local"),
         ("GOENV", "off"),
         ("GOFLAGS", ""),
         ("GOPROXY", "off"),
@@ -476,9 +475,12 @@ impl ResolvedGoEnv {
         if get("GOOS")? != get("GOHOSTOS")? || get("GOARCH")? != get("GOHOSTARCH")? {
             bail!("cross-target Go testing is unsupported");
         }
-        let go = Path::new(get("GOROOT")?)
+        let goroot = get("GOROOT")?.to_owned();
+        let go = Path::new(&goroot)
             .join("bin")
             .join(if cfg!(windows) { "go.exe" } else { "go" });
+        env.insert("GOROOT".into(), goroot.into());
+        env.insert("GOTOOLCHAIN".into(), "local".into());
         Ok(Self {
             values,
             go,

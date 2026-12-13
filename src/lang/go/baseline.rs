@@ -286,7 +286,6 @@ pub fn verify_map_provenance(
         .iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-    overrides.insert("GOTOOLCHAIN".into(), "local".into());
     overrides.insert("GOENV".into(), "off".into());
     let mut env =
         ResolvedGoEnv::resolve(worker, &module, WorkspaceMode::detect(&module), &overrides)
@@ -458,7 +457,6 @@ fn prepare_go_baseline_in(
         .iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-    overrides.insert("GOTOOLCHAIN".into(), "local".into());
     overrides.insert("GOENV".into(), "off".into());
     let env = ResolvedGoEnv::resolve(&worker, &module, WorkspaceMode::detect(&module), &overrides)?;
     let helper = GoHelper::ensure(&paths.session, &env)?;

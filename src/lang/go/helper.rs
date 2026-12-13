@@ -31,7 +31,6 @@ impl GoHelper {
             .iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        overrides.insert("GOTOOLCHAIN".into(), "local".into());
         overrides.insert("GOENV".into(), "off".into());
         let env = super::toolchain::ResolvedGoEnv::resolve(
             &root,
@@ -345,6 +344,8 @@ pub struct GoSiteRequest {
 pub struct RenderSchemaRequest {
     pub workspace_root: PathBuf,
     pub rel_path: PathBuf,
+    #[serde(default)]
+    pub package_files: Vec<PathBuf>,
     pub clean_sha256: String,
     #[serde(default)]
     pub package_symbols: Vec<String>,

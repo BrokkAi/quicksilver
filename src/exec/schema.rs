@@ -555,33 +555,22 @@ fn run_go_crate(
             production?;
             Ok((rendered, attempt))
         };
-        let isolation = go_schema::isolate_go_schema_with_null_gate(
-            &inputs,
-            |selected| match compile(selected) {
-                Ok(_) => Ok(true),
-                Err(err) => {
-                    let diagnostic = format!("{err:#}");
-                    if diagnostic.contains("Go variant rejected")
-                        || !go_schema::parse_go_compiler_errors(worker, &diagnostic)?.is_empty()
-                    {
-                        Ok(false)
-                    } else {
-                        Err(err)
+        let (isolation, artifact) =
+            go_schema::isolate_go_schema_with_artifact(&inputs, |selected| {
+                match compile(selected) {
+                    Ok(artifact) => Ok(Some(artifact)),
+                    Err(err) => {
+                        let diagnostic = format!("{err:#}");
+                        if diagnostic.contains("Go variant rejected")
+                            || !go_schema::parse_go_compiler_errors(worker, &diagnostic)?.is_empty()
+                        {
+                            Ok(None)
+                        } else {
+                            Err(err)
+                        }
                     }
                 }
-            },
-            |selected| {
-                let (_schema, attempt) = compile(selected)?;
-                crate::lang::go::edited::gate(
-                    cfg,
-                    &attempt,
-                    worker,
-                    &prepared.baseline.tests,
-                    None,
-                )?;
-                Ok(true)
-            },
-        )?;
+            })?;
         if !isolation.interactions.is_empty() {
             if batch.len() < 2 {
                 bail!("Go schema interaction cannot be split further");
@@ -607,7 +596,7 @@ fn run_go_crate(
         if active_ids.is_empty() {
             continue;
         }
-        let (mut rendered, attempt) = compile(&isolation.sites)?;
+        let (mut rendered, attempt) = artifact.context("missing isolated Go schema artifact")?;
         null_schema_gate(cfg, &attempt.attempt_dir, worker, &batch)?;
         let by_id: HashMap<_, _> = batch
             .iter()

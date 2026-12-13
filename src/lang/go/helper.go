@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"go/ast"
 	"go/doc"
 	"go/parser"
+	"go/printer"
 	"go/scanner"
 	"go/token"
 	"os"
@@ -42,6 +44,7 @@ type request struct {
 	Files            []string     `json:"files"`
 	Candidates       []candidate  `json:"candidates"`
 	RelPath          string       `json:"rel_path"`
+	PackageFiles     []string     `json:"package_files,omitempty"`
 	CleanSHA         string       `json:"clean_sha256"`
 	Sites            []renderSite `json:"sites"`
 	AllowRecover     bool         `json:"allow_recover_for_test"`
@@ -313,12 +316,67 @@ func sourceExpr(fset *token.FileSet, src []byte, n ast.Node) string {
 	}
 	return string(src[a:b])
 }
-func recvInfo(fn *ast.FuncDecl) (string, bool) {
+
+type genericParam struct {
+	name       string
+	constraint ast.Expr
+}
+type genericType struct {
+	params []genericParam
+	file   *ast.File
+}
+
+func collectGenericTypes(files []*ast.File) map[string]genericType {
+	result := map[string]genericType{}
+	for _, file := range files {
+		for _, d := range file.Decls {
+			g, ok := d.(*ast.GenDecl)
+			if !ok || g.Tok != token.TYPE {
+				continue
+			}
+			for _, s := range g.Specs {
+				t, ok := s.(*ast.TypeSpec)
+				if !ok || t.TypeParams == nil {
+					continue
+				}
+				spec := genericType{file: file}
+				for _, f := range t.TypeParams.List {
+					for _, n := range f.Names {
+						spec.params = append(spec.params, genericParam{n.Name, f.Type})
+					}
+				}
+				if len(spec.params) > 0 {
+					result[t.Name.Name] = spec
+				}
+			}
+		}
+	}
+	return result
+}
+func imports(file *ast.File) map[string]string {
+	m := map[string]string{}
+	for _, i := range file.Imports {
+		p, e := strconv.Unquote(i.Path.Value)
+		if e != nil {
+			continue
+		}
+		a := filepath.Base(p)
+		if i.Name != nil {
+			a = i.Name.Name
+		}
+		if a != "_" {
+			m[a] = p
+		}
+	}
+	return m
+}
+func recvInfo(fn *ast.FuncDecl) (prefix, base string, args []string, generic, valid bool) {
+	valid = true
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
-		return "", false
+		return
 	}
 	t := fn.Recv.List[0].Type
-	ptr, generic := false, false
+	ptr := false
 	for {
 		switch n := t.(type) {
 		case *ast.ParenExpr:
@@ -328,21 +386,185 @@ func recvInfo(fn *ast.FuncDecl) (string, bool) {
 			t = n.X
 		case *ast.IndexExpr:
 			generic = true
+			id, ok := n.Index.(*ast.Ident)
+			if !ok {
+				valid = false
+			} else {
+				args = append(args, id.Name)
+			}
 			t = n.X
 		case *ast.IndexListExpr:
 			generic = true
+			for _, arg := range n.Indices {
+				id, ok := arg.(*ast.Ident)
+				if !ok {
+					valid = false
+				} else {
+					args = append(args, id.Name)
+				}
+			}
 			t = n.X
 		default:
 			id, ok := t.(*ast.Ident)
 			if !ok {
-				return "", generic
+				valid = false
+				return
 			}
+			base = id.Name
 			if ptr {
-				return "(*" + id.Name + ").", generic
+				prefix = "(*" + base + ")."
+			} else {
+				prefix = "(" + base + ")."
 			}
-			return "(" + id.Name + ").", generic
+			return
 		}
 	}
+}
+func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[string]genericType, fset *token.FileSet, src []byte) (decls, names []string, reason string) {
+	_, base, args, generic, valid := recvInfo(fn)
+	used := map[string]bool{}
+	add := func(n string) string {
+		if n == "_" {
+			return "blank type parameter"
+		}
+		if reserved(n) {
+			return "reserved identifier collision"
+		}
+		if used[n] {
+			return "duplicate type parameter"
+		}
+		used[n] = true
+		return ""
+	}
+	if generic {
+		if !valid {
+			return nil, nil, "unsupported generic receiver"
+		}
+		for _, n := range args {
+			if r := add(n); r != "" {
+				return nil, nil, r
+			}
+		}
+	}
+	if fn.Type.TypeParams != nil {
+		for _, f := range fn.Type.TypeParams.List {
+			for _, n := range f.Names {
+				if r := add(n.Name); r != "" {
+					return nil, nil, r
+				}
+			}
+		}
+	}
+	if generic {
+		spec, ok := types[base]
+		if !ok || len(spec.params) != len(args) {
+			return nil, nil, "unknown generic receiver constraint"
+		}
+		subst := map[string]string{}
+		for i, p := range spec.params {
+			subst[p.name] = args[i]
+		}
+		sourceImports, targetImports := imports(spec.file), imports(target)
+		for i, p := range spec.params {
+			var buf bytes.Buffer
+			if err := printer.Fprint(&buf, token.NewFileSet(), p.constraint); err != nil {
+				return nil, nil, "unsupported generic receiver"
+			}
+			expr, err := parser.ParseExpr(buf.String())
+			if err != nil {
+				return nil, nil, "unsupported generic receiver"
+			}
+			skip := map[*ast.Ident]bool{}
+			aliases := map[*ast.Ident]string{}
+			ast.Inspect(expr, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.Field:
+					for _, id := range x.Names {
+						skip[id] = true
+					}
+				case *ast.SelectorExpr:
+					skip[x.Sel] = true
+					if id, ok := x.X.(*ast.Ident); ok {
+						if subst[id.Name] != "" {
+							break
+						}
+						if path, ok := sourceImports[id.Name]; ok {
+							alias := ""
+							if targetImports[id.Name] == path && !used[id.Name] {
+								alias = id.Name
+							} else {
+								for a, p := range targetImports {
+									if a != "." && a != "_" && p == path && !used[a] && (alias == "" || a < alias) {
+										alias = a
+									}
+								}
+							}
+							if alias == "" {
+								reason = "generic receiver constraint requires unimported package"
+							} else {
+								aliases[id] = alias
+							}
+						} else if spec.file != target {
+							reason = "generic receiver constraint requires unimported package"
+						} else if used[id.Name] {
+							reason = "generic receiver constraint shadowed by type parameter"
+						}
+					}
+				}
+				return true
+			})
+			if reason != "" {
+				return nil, nil, reason
+			}
+			ast.Inspect(expr, func(n ast.Node) bool {
+				id, ok := n.(*ast.Ident)
+				if !ok || skip[id] {
+					return true
+				}
+				if alias, ok := aliases[id]; ok {
+					id.Name = alias
+					return true
+				}
+				if replacement, ok := subst[id.Name]; ok {
+					id.Name = replacement
+					return true
+				}
+				if used[id.Name] {
+					reason = "generic receiver constraint shadowed by type parameter"
+				} else if spec.file != target && !predeclaredTypeIdent(id.Name) && targetImports[id.Name] != "" {
+					reason = "generic receiver constraint shadowed by import"
+				} else if _, dot := sourceImports["."]; dot && spec.file != target && !predeclaredTypeIdent(id.Name) {
+					reason = "generic receiver constraint requires unimported package"
+				}
+				return true
+			})
+			if reason != "" {
+				return nil, nil, reason
+			}
+			buf.Reset()
+			if err := printer.Fprint(&buf, token.NewFileSet(), expr); err != nil {
+				return nil, nil, "unsupported generic receiver"
+			}
+			decls = append(decls, args[i]+" "+buf.String())
+			names = append(names, args[i])
+		}
+	}
+	if fn.Type.TypeParams != nil {
+		for _, f := range fn.Type.TypeParams.List {
+			for _, n := range f.Names {
+				decls = append(decls, n.Name+" "+sourceExpr(fset, src, f.Type))
+				names = append(names, n.Name)
+			}
+		}
+	}
+	return
+}
+func predeclaredTypeIdent(n string) bool {
+	switch n {
+	case "any", "comparable", "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "true", "false", "iota", "nil":
+		return true
+	}
+	return false
 }
 func directiveText(file *ast.File) (bool, map[string]bool) {
 	line := false
@@ -485,6 +707,19 @@ func scan(req request) (response, error) {
 				out.TestLines[filepath.ToSlash(rel)] = []int{1, count}
 			}
 		}
+		var genericFiles []*ast.File
+		for _, f := range files {
+			include := f.mutable
+			for _, name := range p.CgoFiles {
+				if f.name == name {
+					include = true
+				}
+			}
+			if include {
+				genericFiles = append(genericFiles, f.file)
+			}
+		}
+		genericTypes := collectGenericTypes(genericFiles)
 		var packageName string
 		for _, f := range files {
 			if f.mutable {
@@ -634,7 +869,7 @@ func scan(req request) (response, error) {
 				if !ok {
 					continue
 				}
-				recv, generic := recvInfo(fn)
+				recv, _, _, _, _ := recvInfo(fn)
 				fqn := p.ImportPath + "::" + recv + fn.Name.Name
 				reason := ""
 				switch {
@@ -646,8 +881,6 @@ func scan(req request) (response, error) {
 					reason = "blank function name"
 				case fn.Name.Name == "init":
 					reason = "package init function not supported"
-				case generic:
-					reason = "generic receiver method"
 				case linked[fn.Name.Name] || sensitive(fn):
 					reason = "sensitive compiler directive"
 				case runtimeReserved || (runtimeBlocked && req.Cmd != "scan-discovery") || badImport:
@@ -667,6 +900,10 @@ func scan(req request) (response, error) {
 							}
 						}
 					}
+				}
+				_, typeParamNames, typeParamProblem := resolveMethodTypeParams(fn, f.file, genericTypes, fset, f.src)
+				if reason == "" {
+					reason = typeParamProblem
 				}
 				if reason == "" {
 					reason = dangerous(fn.Body, aliases, dot)
@@ -693,12 +930,8 @@ func scan(req request) (response, error) {
 					}
 				}
 				params := map[string]bool{}
-				if fn.Type.TypeParams != nil {
-					for _, field := range fn.Type.TypeParams.List {
-						for _, id := range field.Names {
-							params[id.Name] = true
-						}
-					}
+				for _, name := range typeParamNames {
+					params[name] = true
 				}
 				if fn.Type.Results != nil {
 					for _, field := range fn.Type.Results.List {
@@ -827,6 +1060,18 @@ func render(req request) (response, error) {
 	if err != nil {
 		return response{}, err
 	}
+	packageFiles := []*ast.File{file}
+	for _, name := range req.PackageFiles {
+		if filepath.Clean(name) == filepath.Clean(path) {
+			continue
+		}
+		other, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			return response{}, err
+		}
+		packageFiles = append(packageFiles, other)
+	}
+	genericTypes := collectGenericTypes(packageFiles)
 	lineDirective, linked := directiveText(file)
 	if lineDirective {
 		return response{}, fmt.Errorf("line directives are unsupported")
@@ -910,11 +1155,11 @@ func render(req request) (response, error) {
 				}
 			}
 		}
-		recv, generic := recvInfo(fn)
+		recv, _, _, _, _ := recvInfo(fn)
 		if site.Fqn != "" && !strings.HasSuffix(site.Fqn, "::"+recv+fn.Name.Name) {
 			return response{}, fmt.Errorf("schema function name mismatch")
 		}
-		if generic || fn.Name.Name == "_" || fn.Name.Name == "init" || sensitive(fn) || linked[fn.Name.Name] {
+		if fn.Name.Name == "_" || fn.Name.Name == "init" || sensitive(fn) || linked[fn.Name.Name] {
 			return response{}, fmt.Errorf("unsupported original function")
 		}
 		originalProblem := dangerous(fn.Body, aliases, dot)
@@ -923,17 +1168,17 @@ func render(req request) (response, error) {
 		}
 		// Construct helper signatures from the original physical declaration.
 		tpDecl, tpArgs := "", ""
+		tpDecls, tpNames, reason := resolveMethodTypeParams(fn, file, genericTypes, fset, src)
+		if reason != "" {
+			return response{}, fmt.Errorf("unsupported original function: %s", reason)
+		}
 		typeNames := map[string]bool{}
-		if fn.Type.TypeParams != nil {
-			tpDecl = sourceExpr(fset, src, fn.Type.TypeParams)
-			var names []string
-			for _, f := range fn.Type.TypeParams.List {
-				for _, n := range f.Names {
-					names = append(names, n.Name)
-					typeNames[n.Name] = true
-				}
-			}
-			tpArgs = "[" + strings.Join(names, ", ") + "]"
+		for _, name := range tpNames {
+			typeNames[name] = true
+		}
+		if len(tpNames) > 0 {
+			tpDecl = "[" + strings.Join(tpDecls, ", ") + "]"
+			tpArgs = "[" + strings.Join(tpNames, ", ") + "]"
 		}
 		var decls, args []string
 		for _, fields := range []*ast.FieldList{fn.Recv, fn.Type.Params} {

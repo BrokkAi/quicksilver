@@ -522,7 +522,6 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             .iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        overrides.insert("GOTOOLCHAIN".into(), "local".into());
         overrides.insert("GOENV".into(), "off".into());
         let resolved = crate::lang::go::toolchain::ResolvedGoEnv::resolve(
             &repo.toplevel,

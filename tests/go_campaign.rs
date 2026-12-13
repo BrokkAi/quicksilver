@@ -476,7 +476,15 @@ fn builtin_run_and_resume_use_go_worker() {
         serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
     assert_eq!(value["language"], "go");
     assert!(value["go_provenance"].is_object());
-    assert!(value["build_invocations"].as_u64().unwrap() > 0);
+    let builds = value["build_invocations"].as_u64().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    eprintln!("clean Go campaign build invocations: {builds}");
+    assert!(builds > 0 && builds <= 6, "{stderr}");
+    assert!(
+        stderr.contains(&format!("{builds} go invocations")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cargo invocations"), "{stderr}");
     assert_eq!(value["counts"]["cargo_invocations"], 0);
     assert!(value["counts"]["caught"].as_u64().unwrap() >= 1);
     assert!(value["counts"]["missed"].as_u64().unwrap() >= 1);

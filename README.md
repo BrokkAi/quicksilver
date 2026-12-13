@@ -231,7 +231,9 @@ quicksilver clean
 ```
 
 `quicksilver list` lists built-in mutants and `quicksilver run` tests them;
-`--in-diff origin/main...HEAD` limits a run to changed lines. Go keeps its
+`--in-diff origin/main...HEAD` limits a run to changed lines. Generic receiver
+methods are supported, subject to the constraint and blank type parameter
+limits described in RUNNING.md. Go keeps its
 managed worktrees under `.git/quicksilver-go/<workspace-key>/`, separately
 from Rust's `.git/quicksilver/`. See
 [Go projects in RUNNING.md](RUNNING.md#go-projects) for configuration,

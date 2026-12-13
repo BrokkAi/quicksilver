@@ -106,7 +106,6 @@ impl CommittedWorkspace {
             .iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        overrides.insert("GOTOOLCHAIN".into(), "local".into());
         overrides.insert("GOENV".into(), "off".into());
         let env = ResolvedGoEnv::resolve(
             snapshot.tree(),

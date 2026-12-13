@@ -134,8 +134,13 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         "map written to {}",
         sitemap::SiteMap::path(&paths).display()
     );
+    let tool = if cfg.language == lang::Language::Go {
+        "quicksilver"
+    } else {
+        "cargo quicksilver"
+    };
     eprintln!(
-        "next: edit function bodies in {}, then run `cargo quicksilver build`",
+        "next: edit function bodies in {}, then run `{tool} build`",
         cfg.repo_root.display()
     );
     if let Some(path) = &cfg.json {
@@ -236,7 +241,12 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         if cfg.language == lang::Language::Go { "Go build" } else { "cargo" },
         report.secs
     );
-    eprintln!("next: run `cargo quicksilver test`");
+    let tool = if cfg.language == lang::Language::Go {
+        "quicksilver"
+    } else {
+        "cargo quicksilver"
+    };
+    eprintln!("next: run `{tool} test`");
     Ok(if !report.import_rejected.is_empty() {
         2
     } else if unviable > 0 {
@@ -463,7 +473,12 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     tested.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     if results.is_empty() {
         if tested.is_empty() {
-            eprintln!("no compiled mutants to test; run `cargo quicksilver build` first");
+            let tool = if cfg.language == lang::Language::Go {
+                "quicksilver"
+            } else {
+                "cargo quicksilver"
+            };
+            eprintln!("no compiled mutants to test; run `{tool} build` first");
         } else {
             eprintln!(
                 "every compiled mutant already has a verdict ({} in all)",
@@ -628,7 +643,11 @@ fn cmd_run(common: &cli::CommonOpts, args: cli::RunArgs) -> Result<i32> {
         } else {
             false
         };
-        report::print_outcomes(&exec.outcomes, 0);
+        report::print_outcomes_for_language(
+            &exec.outcomes,
+            lang::Language::Go,
+            exec.cargo_invocations + prepared.baseline.build_invocations.unwrap_or(0),
+        );
         if let Some(path) = &prepared.cfg.json {
             report::write_json_with_metadata(
                 path,

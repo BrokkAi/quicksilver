@@ -769,81 +769,230 @@ pub fn isolate_go_schema<F>(sites: &[IsolationSite], mut compiles: F) -> Result<
 where
     F: FnMut(&[IsolationSite]) -> Result<bool>,
 {
+    Ok(isolate_go_schema_with_artifact(sites, |s| Ok(compiles(s)?.then_some(())))?.0)
+}
+
+pub fn isolate_go_schema_with_artifact<T, F>(
+    sites: &[IsolationSite],
+    mut build: F,
+) -> Result<(IsolationResult, Option<T>)>
+where
+    F: FnMut(&[IsolationSite]) -> Result<Option<T>>,
+{
     use std::collections::{BTreeMap, BTreeSet};
-    fn selected(sites: &[IsolationSite], ids: &BTreeSet<String>) -> Vec<IsolationSite> {
+    type Ids = BTreeSet<String>;
+    fn selected(sites: &[IsolationSite], ids: &Ids) -> Vec<IsolationSite> {
         let mut slots = BTreeMap::<String, usize>::new();
         sites
             .iter()
             .cloned()
-            .map(|mut site| {
-                site.variants.retain(|v| ids.contains(&v.mutant_id));
-                let slot = slots.entry(site.package.clone()).or_default();
-                site.slot = *slot;
+            .map(|mut s| {
+                s.variants.retain(|v| ids.contains(&v.mutant_id));
+                let slot = slots.entry(s.package.clone()).or_default();
+                s.slot = *slot;
                 *slot += 1;
-                site
+                s
             })
             .collect()
     }
-    let none = BTreeSet::new();
-    let mut retained = sites.to_vec();
-    let mut dropped_sites = Vec::new();
-    if !compiles(&selected(&retained, &none))? {
-        let mut good_sites = Vec::new();
-        for site in &retained {
-            if compiles(&selected(std::slice::from_ref(site), &none))? {
-                good_sites.push(site.clone());
-            } else {
-                dropped_sites.push(site.site_id);
-            }
-        }
-        retained = good_sites;
-        if !compiles(&selected(&retained, &none))? {
-            let interactions = vec![retained
-                .iter()
-                .map(|site| format!("identity:{}", site.site_id))
-                .collect()];
-            return Ok(IsolationResult {
-                sites: selected(&retained, &none),
-                unviable: Vec::new(),
-                interactions,
-                dropped_sites,
-            });
+    fn key(sites: &[IsolationSite], ids: &Ids) -> (Vec<u32>, Ids) {
+        (sites.iter().map(|s| s.site_id).collect(), ids.clone())
+    }
+    fn attempt<T, F: FnMut(&[IsolationSite]) -> Result<Option<T>>>(
+        sites: &[IsolationSite],
+        ids: &Ids,
+        last: &mut Option<(Vec<u32>, Ids, T)>,
+        build: &mut F,
+    ) -> Result<bool> {
+        drop(last.take());
+        if let Some(artifact) = build(&selected(sites, ids))? {
+            let (s, i) = key(sites, ids);
+            *last = Some((s, i, artifact));
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
-    let ids: BTreeSet<_> = retained
+    fn matching<T>(
+        sites: &[IsolationSite],
+        ids: &Ids,
+        last: &mut Option<(Vec<u32>, Ids, T)>,
+    ) -> Option<T> {
+        if last
+            .as_ref()
+            .is_some_and(|(s, i, _)| (s, i) == (&key(sites, ids).0, ids))
+        {
+            last.take().map(|x| x.2)
+        } else {
+            None
+        }
+    }
+    fn bisect_sites<T, F: FnMut(&[IsolationSite]) -> Result<Option<T>>>(
+        sites: &[IsolationSite],
+        failed: bool,
+        last: &mut Option<(Vec<u32>, Ids, T)>,
+        build: &mut F,
+        good: &mut Vec<IsolationSite>,
+        dropped: &mut Vec<u32>,
+    ) -> Result<()> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        if !failed && attempt(sites, &Ids::new(), last, build)? {
+            good.extend_from_slice(sites);
+        } else if sites.len() == 1 {
+            dropped.push(sites[0].site_id);
+        } else {
+            let mid = sites.len() / 2;
+            bisect_sites(&sites[..mid], false, last, build, good, dropped)?;
+            bisect_sites(&sites[mid..], false, last, build, good, dropped)?;
+        }
+        Ok(())
+    }
+    fn bisect<T, F: FnMut(&[IsolationSite]) -> Result<Option<T>>>(
+        sites: &[IsolationSite],
+        ids: &[String],
+        failed: bool,
+        last: &mut Option<(Vec<u32>, Ids, T)>,
+        build: &mut F,
+        good: &mut Ids,
+        bad: &mut Vec<String>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if !failed && attempt(sites, &ids.iter().cloned().collect(), last, build)? {
+            good.extend(ids.iter().cloned());
+        } else if ids.len() == 1 {
+            bad.push(ids[0].clone());
+        } else {
+            let mid = ids.len() / 2;
+            bisect(sites, &ids[..mid], false, last, build, good, bad)?;
+            bisect(sites, &ids[mid..], false, last, build, good, bad)?;
+        }
+        Ok(())
+    }
+    let all: Ids = sites
         .iter()
         .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.clone()))
         .collect();
-    let mut good = BTreeSet::new();
-    let mut unviable = Vec::new();
-    for id in &ids {
-        let one = BTreeSet::from([id.clone()]);
-        if compiles(&selected(&retained, &one))? {
-            good.insert(id.clone());
-        } else {
-            unviable.push(id.clone());
+    let none = Ids::new();
+    let mut retained = sites.to_vec();
+    let mut dropped = Vec::new();
+    let mut last = None;
+    if attempt(&retained, &all, &mut last, &mut build)? {
+        return Ok((
+            IsolationResult {
+                sites: selected(&retained, &all),
+                unviable: vec![],
+                interactions: vec![],
+                dropped_sites: dropped,
+            },
+            last.map(|x| x.2),
+        ));
+    }
+    if all.is_empty() || !attempt(&retained, &none, &mut last, &mut build)? {
+        let mut good_sites = Vec::new();
+        bisect_sites(
+            &retained,
+            true,
+            &mut last,
+            &mut build,
+            &mut good_sites,
+            &mut dropped,
+        )?;
+        retained = good_sites;
+        if matching(&retained, &none, &mut last)
+            .map(|a| {
+                last = Some((key(&retained, &none).0, none.clone(), a));
+            })
+            .is_none()
+            && !attempt(&retained, &none, &mut last, &mut build)?
+        {
+            let interactions = vec![retained
+                .iter()
+                .map(|s| format!("identity:{}", s.site_id))
+                .collect()];
+            return Ok((
+                IsolationResult {
+                    sites: selected(&retained, &none),
+                    unviable: vec![],
+                    interactions,
+                    dropped_sites: dropped,
+                },
+                None,
+            ));
         }
     }
+    if all.is_empty() {
+        let artifact = matching(&retained, &none, &mut last);
+        return Ok((
+            IsolationResult {
+                sites: selected(&retained, &none),
+                unviable: vec![],
+                interactions: vec![],
+                dropped_sites: dropped,
+            },
+            artifact,
+        ));
+    }
+    let ids: Vec<_> = retained
+        .iter()
+        .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.clone()))
+        .collect::<Ids>()
+        .into_iter()
+        .collect();
+    let mut good = Ids::new();
+    let mut bad = Vec::new();
+    bisect(
+        &retained,
+        &ids,
+        dropped.is_empty(),
+        &mut last,
+        &mut build,
+        &mut good,
+        &mut bad,
+    )?;
     let mut interactions = Vec::new();
-    if !good.is_empty() && !compiles(&selected(&retained, &good))? {
-        // Reduce a failing set without assuming monotonicity beyond the
-        // compilation checks actually performed.
+    let mut artifact = matching(&retained, &good, &mut last);
+    if artifact.is_none()
+        && !(good == all && dropped.is_empty())
+        && !attempt(&retained, &good, &mut last, &mut build)?
+        && good.is_empty()
+    {
+        return Ok((
+            IsolationResult {
+                sites: selected(&retained, &good),
+                unviable: bad,
+                interactions: vec![vec![]],
+                dropped_sites: dropped,
+            },
+            None,
+        ));
+    }
+    if artifact.is_none() {
+        artifact = matching(&retained, &good, &mut last);
+    }
+    if !good.is_empty() && artifact.is_none() {
         let mut failing = good.clone();
         for id in &good {
             let mut rest = failing.clone();
             rest.remove(id);
-            if !rest.is_empty() && !compiles(&selected(&retained, &rest))? {
+            if !rest.is_empty() && !attempt(&retained, &rest, &mut last, &mut build)? {
                 failing = rest;
             }
         }
         interactions.push(failing.into_iter().collect());
     }
-    Ok(IsolationResult {
-        sites: selected(&retained, &good),
-        unviable,
-        interactions,
-        dropped_sites,
-    })
+    Ok((
+        IsolationResult {
+            sites: selected(&retained, &good),
+            unviable: bad,
+            interactions,
+            dropped_sites: dropped,
+        },
+        artifact,
+    ))
 }
 
 /// Match a diagnostic to either generated span without path suffix matching.
@@ -947,6 +1096,17 @@ pub fn render_builtin_schema(
         let mut request = RenderSchemaRequest {
             workspace_root: module.to_path_buf(),
             rel_path: rel.clone().into(),
+            package_files: {
+                let pkg = packages
+                    .iter()
+                    .find(|p| &p.import_path == package)
+                    .context("missing Go package for schema")?;
+                pkg.go_files
+                    .iter()
+                    .chain(&pkg.cgo_files)
+                    .map(|f| Path::new(&pkg.dir).join(f))
+                    .collect()
+            },
             clean_sha256: crate::util::sha256_bytes(&contents),
             package_symbols: scan
                 .package_symbols

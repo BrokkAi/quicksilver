@@ -69,9 +69,22 @@ pub(crate) fn caught_details(timeouts: usize, crashes: usize) -> String {
 }
 
 pub fn print_outcomes(outcomes: &[Outcome], cargo_invocations: u64) {
+    print_outcomes_for_language(outcomes, crate::lang::Language::Rust, cargo_invocations);
+}
+
+pub fn print_outcomes_for_language(
+    outcomes: &[Outcome],
+    language: crate::lang::Language,
+    build_invocations: u64,
+) {
+    let tool = if language == crate::lang::Language::Go {
+        "go"
+    } else {
+        "cargo"
+    };
     let c = OutcomeCounts::from_outcomes(outcomes);
     eprintln!(
-        "outcomes: {} total — {} caught{}, {} missed, {} not covered, {} unviable, {} errored, {} timeout ({} mutant builds, {} cargo invocations)",
+        "outcomes: {} total — {} caught{}, {} missed, {} not covered, {} unviable, {} errored, {} timeout ({} mutant builds, {} {} invocations)",
         c.total(),
         c.caught,
         caught_details(c.caught_by_timeout, c.caught_by_crash),
@@ -81,7 +94,8 @@ pub fn print_outcomes(outcomes: &[Outcome], cargo_invocations: u64) {
         c.errored,
         c.timeout,
         c.builds,
-        cargo_invocations
+        build_invocations,
+        tool
     );
     for o in outcomes {
         match o.kind {
