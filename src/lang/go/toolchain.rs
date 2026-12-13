@@ -486,7 +486,7 @@ impl ResolvedGoEnv {
         patterns: &[String],
         tags: &[String],
         race: bool,
-        vendor: bool,
+        mod_mode: &str,
     ) -> Result<Vec<GoPackage>> {
         if patterns == ["./..."] {
             if let Some(work) = self.env.get(std::ffi::OsStr::new("GOWORK")) {
@@ -520,7 +520,7 @@ impl ResolvedGoEnv {
                             .join(entry.disk_path)
                             .canonicalize()?;
                         for package in
-                            self.load_packages_one(&module, patterns, tags, race, vendor)?
+                            self.load_packages_one(&module, patterns, tags, race, mod_mode)?
                         {
                             packages.insert(package.import_path.clone(), package);
                         }
@@ -529,7 +529,7 @@ impl ResolvedGoEnv {
                 }
             }
         }
-        self.load_packages_one(dir, patterns, tags, race, vendor)
+        self.load_packages_one(dir, patterns, tags, race, mod_mode)
     }
 
     fn load_packages_one(
@@ -538,15 +538,11 @@ impl ResolvedGoEnv {
         patterns: &[String],
         tags: &[String],
         race: bool,
-        vendor: bool,
+        mod_mode: &str,
     ) -> Result<Vec<GoPackage>> {
         let mut cmd = self.command(dir);
         cmd.args(["list", "-json", "-deps"]);
-        cmd.arg(if vendor {
-            "-mod=vendor"
-        } else {
-            "-mod=readonly"
-        });
+        cmd.arg(format!("-mod={mod_mode}"));
         if race {
             cmd.arg("-race");
         }

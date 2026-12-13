@@ -94,7 +94,7 @@ fn toolchain_runner_and_runtime_recording() {
     let env =
         ResolvedGoEnv::resolve(dir.path(), dir.path(), WorkspaceMode::Module, &overrides).unwrap();
     let pkgs = env
-        .load_packages(dir.path(), &[".".into()], &[], false, false)
+        .load_packages(dir.path(), &[".".into()], &[], false, "readonly")
         .unwrap();
     assert!(pkgs
         .iter()
@@ -378,7 +378,7 @@ fn embed_probe_restores_generated_runtime_on_conflict() {
         patterns: &patterns,
         tags: &[],
         race: false,
-        vendor: false,
+        mod_mode: "readonly",
         generated: &generated,
         mutated: &[],
     };
@@ -1879,7 +1879,7 @@ fn workspace_env_and_local_path_validation() {
         work.as_os_str()
     );
     assert!(env
-        .load_packages(&module, &[".".into()], &[], false, false)
+        .load_packages(&module, &[".".into()], &[], false, "readonly")
         .unwrap()
         .iter()
         .any(|p| p.import_path == "example.com/work"));
@@ -1952,7 +1952,7 @@ fn built_in_schema_renderer_preserves_source_and_activates_variants() {
     let env =
         ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &Default::default()).unwrap();
     let packages = env
-        .load_packages(root, &[".".into()], &[], false, false)
+        .load_packages(root, &[".".into()], &[], false, "readonly")
         .unwrap();
     let helper = GoHelper::ensure(root, &env).unwrap();
     let scan = helper
@@ -1990,4 +1990,87 @@ fn built_in_schema_renderer_preserves_source_and_activates_variants() {
     drop(rendered);
     assert_eq!(fs::read_to_string(root.join("p.go")).unwrap(), source);
     assert!(!root.join("zz_qs_rt_quicksilver.go").exists());
+}
+
+#[test]
+fn go_list_uses_effective_mod_mode() {
+    use cargo_quicksilver::lang::go::toolchain::{ResolvedGoEnv, WorkspaceMode};
+    use std::collections::BTreeMap;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("dep")).unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/main\n\ngo 1.21\n\nreplace example.com/dep => ./dep\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("dep/go.mod"),
+        "module example.com/dep\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("dep/dep.go"),
+        "package dep\nconst Value = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.go"),
+        "package main\nimport _ \"example.com/dep\"\nfunc main() {}\n",
+    )
+    .unwrap();
+    let mut overrides = BTreeMap::new();
+    overrides.insert("GOFLAGS".into(), "-mod=mod -buildvcs=false".into());
+    let env =
+        ResolvedGoEnv::resolve(dir.path(), dir.path(), WorkspaceMode::Module, &overrides).unwrap();
+    assert!(env
+        .load_packages(dir.path(), &[".".into()], &[], false, "readonly")
+        .is_err());
+    env.load_packages(dir.path(), &[".".into()], &[], false, "mod")
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn toolchain_runner_kills_children_holding_output_open() {
+    use cargo_quicksilver::lang::go::{
+        test_run::run_test,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/runner\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let script = dir.path().join("testbin");
+    fs::write(
+        &script,
+        "#!/bin/sh\nsleep 60 &\nprintf '\\026=== RUN   TestA\\n\\026--- PASS: TestA (0.00s)\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let result = run_test(
+        &script,
+        "TestA",
+        false,
+        Duration::from_millis(300),
+        &env,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(result.outcome, GoTestOutcome::Timeout);
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

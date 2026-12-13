@@ -116,7 +116,7 @@ pub fn verify_map_provenance(
             &["./...".into()],
             &cfg.go.tags,
             cfg.go.race,
-            env.mod_mode(&cfg.go) == "vendor",
+            env.mod_mode(&cfg.go),
         )?
         .into_iter()
         .filter(|p| super::toolchain::is_workspace_package(p, &module))
@@ -295,20 +295,13 @@ fn prepare_go_baseline_in(
             &["./...".into()],
             &cfg.go.tags,
             cfg.go.race,
-            env.mod_mode(&cfg.go) == "vendor",
+            env.mod_mode(&cfg.go),
         )?
         .into_iter()
         .filter(|p| super::toolchain::is_workspace_package(p, &module))
         .collect();
     packages.sort_by(|a, b| a.import_path.cmp(&b.import_path));
-    let mut provenance = resolve_go_provenance(cfg, &worker, &commit, &env, &packages)?;
-    if builtin {
-        // A test may execute a selected package through `go run` without an
-        // import edge, so all workspace test packages are recording candidates.
-        provenance.test_packages = packages.iter().map(|p| p.import_path.clone()).collect();
-        provenance.test_packages.sort();
-        provenance.test_packages.dedup();
-    }
+    let provenance = resolve_go_provenance(cfg, &worker, &commit, &env, &packages)?;
     let mut sandbox_cfg = cfg.clone();
     sandbox_cfg.repo_root = module.clone();
     crate::sandbox::configure(&sandbox_cfg, paths)?;
@@ -331,6 +324,24 @@ fn prepare_go_baseline_in(
             && report.baseline_runs >= cfg.baseline_runs.max(1)
             && !report.tests.is_empty()
         {
+            let blocking: Vec<_> = report
+                .failures
+                .iter()
+                .filter(|failure| {
+                    cfg.fail_on_extra_baseline
+                        || failure.id.split_once("::").is_some_and(|(pkg, _)| {
+                            context
+                                .provenance
+                                .mutation_packages
+                                .iter()
+                                .any(|p| p == pkg)
+                        })
+                })
+                .map(|failure| failure.id.as_str())
+                .collect();
+            if !blocking.is_empty() {
+                bail!("red baseline (cached): {}", blocking.join(", "));
+            }
             let mut report = report;
             if builtin {
                 report.build_invocations = Some(context.helper.build_invocations());

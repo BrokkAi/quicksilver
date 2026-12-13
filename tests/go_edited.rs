@@ -1503,3 +1503,90 @@ fn go_relative_package_selector_is_rooted_at_workspace() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn go_cached_extra_failure_obeys_strict_policy() {
+    let f = GoFixture::new(&[
+        ("a/a.go", "package a\nfunc Value() int { return 1 }\n"),
+        ("a/a_test.go", "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n"),
+        ("b/b.go", "package b\n"),
+        ("b/b_test.go", "package b\nimport \"testing\"\nfunc TestBad(t *testing.T) { t.Fatal(\"bad\") }\n"),
+    ]);
+    let args = ["-p", "./a", "--extra-tests", "./b", "map"];
+    f.must(&args);
+    std::fs::write(
+        f.root.path().join("quicksilver.toml"),
+        "[map]\nfail-on-extra-baseline = true\n",
+    )
+    .unwrap();
+    let out = f.command(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("red baseline (cached)") && stderr.contains("TestBad"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn go_builtin_run_respects_selected_test_packages() {
+    let f = GoFixture::new(&[
+        ("a/a.go", "package a\nfunc Value() bool { return true }\n"),
+        ("a/a_test.go", "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n"),
+        ("b/b.go", "package b\n"),
+        ("b/b_test.go", "package b\nimport (\"testing\"; \"fmt\")\nfunc TestBad(t *testing.T) { fmt.Println(\"__qs_rt_fatal: bad harness\") }\n"),
+    ]);
+    f.must(&["-p", "./a", "run"]);
+    let out = f.command(&["-p", "./a", "--extra-tests", "./b", "run"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("harness fault"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn go_multi_edit_physical_check_rejects_unused_import() {
+    let f = GoFixture::new(&[
+        ("value.go", "package fixture\nimport \"fmt\"\nfunc First() string { return fmt.Sprint(1) }\nfunc Second() string { return fmt.Sprint(2) }\n"),
+        ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValues(t *testing.T) { if First()!=\"1\" || Second()!=\"2\" { t.Fatal(\"bad\") } }\n"),
+    ]);
+    f.must(&["map"]);
+    f.replace("value.go", "return fmt.Sprint(1)", "return \"a\"");
+    f.replace("value.go", "return fmt.Sprint(2)", "return \"b\"");
+    f.must(&["build"]);
+    let state = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    let records = json["records"].as_array_mut().unwrap();
+    let second = records.pop().unwrap();
+    let edit = second["mutant"]["edits"][0].clone();
+    records[0]["mutant"]["edits"]
+        .as_array_mut()
+        .unwrap()
+        .push(edit);
+    let imported = f.root.path().join("imported.json");
+    std::fs::write(&imported, serde_json::to_vec(&json).unwrap()).unwrap();
+    f.git(&["checkout", "--", "value.go"]);
+    f.must(&["clean"]);
+    f.must(&["map"]);
+    let out = f.command(&["build", "--from", imported.to_str().unwrap()]);
+    assert!(
+        !out.status.success(),
+        "multi-edit mutant should be unviable: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    assert!(
+        json["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"]["status"] == "unviable"),
+        "{json}"
+    );
+}

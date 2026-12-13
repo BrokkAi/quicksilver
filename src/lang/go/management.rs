@@ -132,7 +132,7 @@ pub(crate) fn analyze(
         &["./...".into()],
         &cfg.go.tags,
         cfg.go.race,
-        env.mod_mode(&cfg.go) == "vendor",
+        env.mod_mode(&cfg.go),
     )?;
     let packages: Vec<_> = packages
         .into_iter()

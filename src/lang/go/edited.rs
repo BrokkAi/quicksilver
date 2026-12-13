@@ -228,6 +228,8 @@ fn compile_candidate(
             .or_default()
             .push(site);
     }
+    let mut physical_checks = std::collections::BTreeSet::new();
+    let mut patched_files = Vec::new();
     for (rel, entries) in files {
         let full = module.join(&rel);
         snapshot.capture_tracked(&full)?;
@@ -289,44 +291,63 @@ fn compile_candidate(
                 rejected.reason
             );
         }
-        for variant in &rendered.needs_physical_compile_check {
-            let mutant = mutants
-                .get(&variant.mutant_id)
-                .context("missing physical variant")?;
-            let edit = mutant
-                .edits
+        physical_checks.extend(
+            rendered
+                .needs_physical_compile_check
                 .iter()
-                .find(|e| request.sites.iter().any(|s| s.site_id == e.site_id))
-                .context("missing physical edit")?;
+                .map(|v| (pkg.clone(), v.mutant_id.clone())),
+        );
+        patched_files.push((full, rendered.patched_source));
+    }
+    for (pkg, mutant_id) in physical_checks {
+        let mutant = mutants
+            .get(&mutant_id)
+            .context("missing physical variant")?;
+        let mut by_file = BTreeMap::<String, Vec<_>>::new();
+        for edit in mutant.edits.iter().filter(|edit| edit.package == pkg) {
             let site = sites
                 .iter()
-                .find(|s| s.site_id == edit.site_id)
+                .find(|site| site.site_id == edit.site_id)
                 .context("missing physical site")?;
-            let mut physical = contents.clone();
-            physical.splice(
-                site.body_start_byte..site.body_end_byte,
-                edit.body.as_bytes().iter().copied(),
-            );
-            let discard = paths.session.join("attempts");
-            std::fs::create_dir_all(&discard)?;
-            if let Some(counter) = counter {
-                counter.set(counter.get() + 1);
-            }
-            if !schema::verify_physical_variant_with_config(
-                &ctx.env,
-                module,
-                pkg,
-                &[(full.clone(), physical)],
-                &discard,
-                Some(&cfg.go),
-            )? {
-                bail!(
-                    "Go variant rejected {}: physical edit does not compile",
-                    variant.mutant_id
+            by_file
+                .entry(edit.path.clone())
+                .or_default()
+                .push((site, edit));
+        }
+        let mut physical_files = Vec::new();
+        for (path, mut edits) in by_file {
+            let full = module.join(path);
+            let mut physical = std::fs::read(&full)?;
+            edits.sort_by_key(|(site, _)| std::cmp::Reverse(site.body_start_byte));
+            for (site, edit) in edits {
+                physical.splice(
+                    site.body_start_byte..site.body_end_byte,
+                    edit.body.as_bytes().iter().copied(),
                 );
             }
+            physical_files.push((full, physical));
         }
-        std::fs::write(full, rendered.patched_source)?;
+        let discard = paths.session.join("attempts");
+        std::fs::create_dir_all(&discard)?;
+        if let Some(counter) = counter {
+            counter.set(counter.get() + 1);
+        }
+        if !schema::verify_physical_variant_with_config(
+            &ctx.env,
+            module,
+            &pkg,
+            &physical_files,
+            &discard,
+            Some(&cfg.go),
+        )? {
+            bail!(
+                "Go variant rejected {}: physical edit does not compile",
+                mutant_id
+            );
+        }
+    }
+    for (path, patched) in patched_files {
+        std::fs::write(path, patched)?;
     }
     let mut by_pkg = BTreeMap::<String, Vec<String>>::new();
     for t in tests {
@@ -458,7 +479,7 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
             patterns: &patterns,
             tags: &cfg.go.tags,
             race: cfg.go.race,
-            vendor: ctx.env.mod_mode(&cfg.go) == "vendor",
+            mod_mode: ctx.env.mod_mode(&cfg.go),
             generated: &generated,
             mutated: &mutated,
         };
@@ -978,7 +999,7 @@ pub fn build(
             &["./...".into()],
             &cfg.go.tags,
             cfg.go.race,
-            env.mod_mode(&cfg.go) == "vendor",
+            env.mod_mode(&cfg.go),
         )?
         .into_iter()
         .filter(|p| super::toolchain::is_workspace_package(p, &paths.baseline))

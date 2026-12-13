@@ -663,6 +663,8 @@ fn selection_loses_no_kill_against_full_suite_for_go_child() {
     ok(invoke(&[
         "-p",
         "example.com/child/cmd/app",
+        "--extra-tests",
+        "example.com/child",
         "--file",
         "cmd/app/main.go",
         "--json",
@@ -690,6 +692,8 @@ fn selection_loses_no_kill_against_full_suite_for_go_child() {
     ok(invoke(&[
         "-p",
         "example.com/child/cmd/app",
+        "--extra-tests",
+        "example.com/child",
         "--file",
         "cmd/app/main.go",
         "--json",

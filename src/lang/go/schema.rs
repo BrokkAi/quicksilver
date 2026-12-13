@@ -341,7 +341,7 @@ pub struct EmbedProbe<'a> {
     pub patterns: &'a [String],
     pub tags: &'a [String],
     pub race: bool,
-    pub vendor: bool,
+    pub mod_mode: &'a str,
     pub generated: &'a [(&'a Path, &'a str, usize)],
     pub mutated: &'a [PathBuf],
 }
@@ -354,11 +354,11 @@ pub fn verify_embed_compatibility(
         patterns,
         tags,
         race,
-        vendor,
+        mod_mode,
         generated,
         mutated,
     } = *probe;
-    let before = env.load_packages(dir, patterns, tags, race, vendor)?;
+    let before = env.load_packages(dir, patterns, tags, race, mod_mode)?;
     let mutated = mutated
         .iter()
         .map(|p| {
@@ -395,7 +395,7 @@ pub fn verify_embed_compatibility(
         std::fs::write(actual, runtime_source(name, *count)?)?;
     }
     let after = env
-        .load_packages(dir, patterns, tags, race, vendor)
+        .load_packages(dir, patterns, tags, race, mod_mode)
         .context("generated runtime conflicts with //go:embed")?;
     type EmbedSets = BTreeMap<String, (Vec<String>, Vec<String>, Vec<String>)>;
     let embedded = |packages: &[super::toolchain::GoPackage]| -> EmbedSets {

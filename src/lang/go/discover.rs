@@ -161,7 +161,7 @@ pub(crate) fn discover_locked(
             &["./...".into()],
             &cfg.go.tags,
             cfg.go.race,
-            env.mod_mode(&cfg.go) == "vendor",
+            env.mod_mode(&cfg.go),
         )?
         .into_iter()
         .filter(|p| super::toolchain::is_workspace_package(p, &module))
@@ -207,7 +207,7 @@ pub(crate) fn discover_locked(
             patterns: &patterns,
             tags: &cfg.go.tags,
             race: cfg.go.race,
-            vendor: env.mod_mode(&cfg.go) == "vendor",
+            mod_mode: env.mod_mode(&cfg.go),
             generated: &generated,
             mutated: &mutated,
         };

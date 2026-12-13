@@ -500,7 +500,7 @@ fn run_go_crate(
                 patterns: &["./...".into()],
                 tags: &go_cfg.tags,
                 race: go_cfg.race,
-                vendor: ctx.env.mod_mode(&go_cfg) == "vendor",
+                mod_mode: ctx.env.mod_mode(&go_cfg),
                 generated: &generated_refs,
                 mutated: &mutated,
             },

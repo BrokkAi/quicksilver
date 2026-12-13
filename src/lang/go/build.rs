@@ -295,7 +295,7 @@ pub(crate) fn compile_test_attempt_counted(
             &["./...".into()],
             &cfg.tags,
             cfg.race,
-            env.mod_mode(cfg) == "vendor",
+            env.mod_mode(cfg),
         )?;
         let pkg = super::toolchain::resolve_binary(target, &packages, &workspace)?;
         let name = Path::new(&pkg.dir)

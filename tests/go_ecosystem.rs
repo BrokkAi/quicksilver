@@ -27,7 +27,7 @@ fn workspace_lists_each_main_module_and_rejects_escaping_use() {
     let env = ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::detect(&root), &BTreeMap::new())
         .unwrap();
     let packages = env
-        .load_packages(&root, &["./...".into()], &[], false, false)
+        .load_packages(&root, &["./...".into()], &[], false, "readonly")
         .unwrap();
     for name in ["example.com/moda", "example.com/modb"] {
         assert_eq!(packages.iter().filter(|p| p.import_path == name).count(), 1);

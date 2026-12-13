@@ -412,27 +412,58 @@ pub fn run_go_exact_with_env(
     let stdout = child.stdout.take().context("Go test stdout")?;
     let stderr = child.stderr.take().context("Go test stderr")?;
     let name = test_name.to_owned();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
     let out = std::thread::spawn(move || {
         let mut parser = GoFrameParser::new(name);
         let (tail, fatal) = drain_go(stdout, |chunk| parser.push(chunk));
-        (tail, fatal, parser.finish())
+        let _ = out_tx.send((tail, fatal, parser.finish()));
     });
-    let err = std::thread::spawn(move || drain_go(stderr, |_| {}));
+    let err = std::thread::spawn(move || {
+        let _ = err_tx.send(drain_go(stderr, |_| {}));
+    });
     let (wait, cpu) = wait_measured(&mut child, timeout)?;
-    let elapsed = start.elapsed();
-    let (stdout, fatal_out, mut evidence) = out
-        .join()
+    let mut timed_out = matches!(wait, WaitResult::Timeout);
+    let drain_budget = if timed_out {
+        Duration::from_millis(100)
+    } else {
+        timeout.saturating_sub(start.elapsed())
+    };
+    let drain_start = Instant::now();
+    let mut stdout_result = out_rx.recv_timeout(drain_budget).ok();
+    let mut stderr_result = err_rx
+        .recv_timeout(drain_budget.saturating_sub(drain_start.elapsed()))
+        .ok();
+    if stdout_result.is_none() || stderr_result.is_none() {
+        timed_out = true;
+        kill_tree(&child);
+    }
+    if stdout_result.is_none() {
+        stdout_result = out_rx.recv().ok();
+    }
+    if stderr_result.is_none() {
+        stderr_result = err_rx.recv().ok();
+    }
+    out.join()
         .map_err(|_| anyhow::anyhow!("Go stdout reader panicked"))?;
-    let (stderr, fatal_err) = err
-        .join()
+    err.join()
         .map_err(|_| anyhow::anyhow!("Go stderr reader panicked"))?;
+    let (stdout, fatal_out, mut evidence) = stdout_result.context("Go stdout reader failed")?;
+    let (stderr, fatal_err) = stderr_result.context("Go stderr reader failed")?;
     evidence.saw_qs_fatal = fatal_out || fatal_err;
-    let outcome = match wait {
-        WaitResult::Exited(status) => classify_go_attempt(status, &evidence),
-        WaitResult::Timeout if evidence.saw_qs_fatal => GoTestOutcome::HarnessFault {
-            reason: "recording failure or malformed Go test frame".into(),
-        },
-        WaitResult::Timeout => GoTestOutcome::Timeout,
+    let elapsed = start.elapsed();
+    let outcome = if timed_out {
+        if evidence.saw_qs_fatal {
+            GoTestOutcome::HarnessFault {
+                reason: "recording failure or malformed Go test frame".into(),
+            }
+        } else {
+            GoTestOutcome::Timeout
+        }
+    } else if let WaitResult::Exited(status) = wait {
+        classify_go_attempt(status, &evidence)
+    } else {
+        unreachable!()
     };
     let mut output = stdout;
     output.extend_from_slice(&stderr);
@@ -590,6 +621,39 @@ mod tests {
             GoTestOutcome::Skipped
         );
         assert!(matches!(run("fatal", "#!/bin/sh\nprintf '__qs_rt_fatal: broken' >&2\nprintf '\\026=== RUN   TestA\\n\\026--- PASS: TestA (0.00s)\\n'\n"), GoTestOutcome::HarnessFault { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_output_inherited_by_background_child_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("background");
+        std::fs::write(&script, "#!/bin/sh\nsleep 60 &\necho $! > child.pid\nprintf '\\026=== RUN   TestA\\n\\026--- PASS: TestA (0.00s)\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let (outcome, _, _, _) = run_go_exact_with_env(
+            &script,
+            "TestA",
+            dir.path(),
+            Duration::from_millis(300),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome, crate::lang::go::test_run::GoTestOutcome::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A killed child may briefly remain as a zombie awaiting reaping.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"),
+            "{stat}"
+        );
     }
 
     #[cfg(unix)]

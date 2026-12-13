@@ -274,12 +274,13 @@ pub fn run_test(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::sync_channel(16);
+    let mut readers = Vec::new();
     for (is_stdout, mut stream) in [
         (true, Box::new(stdout) as Box<dyn Read + Send>),
         (false, Box::new(stderr) as Box<dyn Read + Send>),
     ] {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        readers.push(std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match stream.read(&mut buf) {
@@ -291,7 +292,7 @@ pub fn run_test(
                     }
                 }
             }
-        });
+        }));
     }
     drop(tx);
     let deadline = Instant::now() + budget;
@@ -301,6 +302,7 @@ pub fn run_test(
     let mut saw_fatal = false;
     let mut status = None;
     let mut timed_out = false;
+    let mut pipes_closed = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok((stdout, data)) => {
@@ -328,6 +330,7 @@ pub fn run_test(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                pipes_closed = true;
                 if status.is_some() {
                     break;
                 }
@@ -337,7 +340,7 @@ pub fn run_test(
         if status.is_none() {
             status = child.try_wait()?;
         }
-        if status.is_none() && Instant::now() >= deadline {
+        if !timed_out && Instant::now() >= deadline && (!pipes_closed || status.is_none()) {
             timed_out = true;
             #[cfg(unix)]
             unsafe {
@@ -345,16 +348,23 @@ pub fn run_test(
             }
             #[cfg(not(unix))]
             child.kill()?;
-            status = Some(child.wait()?);
+            if status.is_none() {
+                status = Some(child.wait()?);
+            }
         }
-        // Do not wait forever if grandchildren have inherited the pipes.
-        if status.is_some() && Instant::now() >= deadline + Duration::from_millis(100) {
-            break;
-        }
+    }
+    for reader in readers {
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("Go output reader panicked"))?;
     }
     let mut evidence = parser.finish();
     evidence.saw_qs_fatal = saw_fatal;
-    let outcome = if timed_out {
+    let outcome = if timed_out && saw_fatal {
+        GoTestOutcome::HarnessFault {
+            reason: "recording failure or malformed Go test frame".into(),
+        }
+    } else if timed_out {
         GoTestOutcome::Timeout
     } else {
         classify_go_attempt(status.expect("child reaped"), &evidence)
