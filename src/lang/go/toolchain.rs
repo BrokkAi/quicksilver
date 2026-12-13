@@ -140,46 +140,87 @@ pub fn resolve_binary<'a>(
     Ok(pkg)
 }
 
+pub fn split_goflags(mut s: &str) -> Result<Vec<&str>> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        s = s.trim_start_matches([' ', '\t', '\n', '\r']);
+        if s.is_empty() {
+            break;
+        }
+        let first = s.as_bytes()[0];
+        if first == b'\'' || first == b'"' {
+            let end = s[1..]
+                .find(first as char)
+                .context("unterminated GOFLAGS quote")?
+                + 1;
+            out.push(&s[1..end]);
+            s = &s[end + 1..];
+        } else {
+            let end = s.find([' ', '\t', '\n', '\r']).unwrap_or(s.len());
+            out.push(&s[..end]);
+            s = &s[end..];
+        }
+    }
+    Ok(out)
+}
+pub fn join_goflags<S: AsRef<str>>(args: &[S]) -> Result<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let arg = arg.as_ref();
+        if !arg.is_empty()
+            && !arg.contains([' ', '\t', '\n', '\r'])
+            && !arg.starts_with(['\'', '"'])
+        {
+            out.push(arg.to_owned());
+        } else if !arg.contains('\'') {
+            out.push(format!("'{arg}'"));
+        } else if !arg.contains('"') {
+            out.push(format!("\"{arg}\""));
+        } else {
+            bail!("GOFLAGS token cannot be quoted");
+        }
+    }
+    Ok(out.join(" "))
+}
+pub fn goflag_name_value(flag: &str) -> Option<(&str, Option<&str>)> {
+    let flag = flag.strip_prefix('-')?;
+    let flag = flag.strip_prefix('-').unwrap_or(flag);
+    if flag.is_empty() || flag.starts_with(['-', '=']) {
+        return None;
+    }
+    Some(match flag.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (flag, None),
+    })
+}
 pub fn inherited_race(flags: &str) -> bool {
-    shell_words::split(flags)
+    split_goflags(flags)
         .unwrap_or_default()
         .iter()
-        .filter_map(|flag| match flag.as_str() {
-            "-race" | "-race=true" => Some(true),
-            "-race=false" => Some(false),
+        .filter_map(|flag| match goflag_name_value(flag) {
+            Some(("race", None | Some("true"))) => Some(true),
+            Some(("race", Some("false"))) => Some(false),
             _ => None,
         })
         .next_back()
         .unwrap_or(false)
 }
-
 fn sanitized_flags(flags: &str) -> Result<String> {
-    let words = shell_words::split(flags).context("invalid GOFLAGS")?;
+    let words = split_goflags(flags).context("invalid GOFLAGS")?;
     let mut kept = Vec::new();
     let mut iter = words.into_iter();
     while let Some(flag) = iter.next() {
-        let name = flag.split('=').next().unwrap_or("");
-        if ["-overlay", "-modfile", "-toolexec", "-run", "-skip"].contains(&name) {
-            if !flag.contains('=') {
-                iter.next().context("missing GOFLAGS argument")?;
+        if let Some((name, value)) = goflag_name_value(flag) {
+            if ["overlay", "modfile", "toolexec", "run", "skip"].contains(&name) {
+                if value.is_none() {
+                    iter.next().context("missing GOFLAGS argument")?;
+                }
+                continue;
             }
-        } else {
-            kept.push(flag);
         }
+        kept.push(flag);
     }
-    // Go's GOFLAGS tokenizer accepts single or double quoted tokens, not shell escapes.
-    let mut out = Vec::new();
-    for word in kept {
-        if word.contains(['\'', '"']) {
-            bail!("unsupported quotes in GOFLAGS");
-        }
-        out.push(if word.contains(char::is_whitespace) {
-            format!("'{word}'")
-        } else {
-            word
-        });
-    }
-    Ok(out.join(" "))
+    join_goflags(&kept)
 }
 
 /// Validate local replacements without following paths outside the managed tree.
@@ -379,9 +420,9 @@ impl ResolvedGoEnv {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         if matches!(mode, WorkspaceMode::Work(_))
-            && shell_words::split(&flags)?
+            && split_goflags(&flags)?
                 .iter()
-                .any(|flag| flag == "-mod=mod")
+                .any(|flag| goflag_name_value(flag) == Some(("mod", Some("mod"))))
         {
             bail!(
                 "GOFLAGS=-mod=mod is not supported in a go.work workspace; use readonly or vendor"
@@ -454,9 +495,13 @@ impl ResolvedGoEnv {
             .get(std::ffi::OsStr::new("GOFLAGS"))
             .and_then(|v| v.to_str())
             .unwrap_or_default();
-        let inherited = flags
-            .split_whitespace()
-            .filter_map(|flag| flag.strip_prefix("-mod="))
+        let inherited = split_goflags(flags)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|flag| match goflag_name_value(flag) {
+                Some(("mod", Some(value))) => Some(value),
+                _ => None,
+            })
             .next_back();
         cfg.mod_mode
             .as_deref()
@@ -617,4 +662,47 @@ pub struct GoPackage {
     pub error: Option<serde_json::Value>,
     #[serde(default)]
     pub deps_errors: Vec<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod goflags_quoting_regression {
+    use super::*;
+    #[test]
+    fn quoted_mod_mode() {
+        let env = ResolvedGoEnv {
+            values: BTreeMap::new(),
+            go: PathBuf::new(),
+            gorace: None,
+            env: [("GOFLAGS".into(), "'--mod=vendor'".into())]
+                .into_iter()
+                .collect(),
+            root: PathBuf::new(),
+            auto_vendor: false,
+        };
+        assert_eq!(env.mod_mode(&crate::lang::GoConfig::default()), "vendor");
+    }
+    #[test]
+    fn go_quoting_and_flag_names() {
+        let raw = r#"'-ldflags=-X "example.com/m/pkg.Version=dev build"' "-x=it's fine" --overlay=bad --mod=vendor --race"#;
+        let flags = split_goflags(raw).unwrap();
+        assert_eq!(
+            flags[0],
+            r#"-ldflags=-X "example.com/m/pkg.Version=dev build""#
+        );
+        assert_eq!(flags[1], "-x=it's fine");
+        assert_eq!(
+            split_goflags(&join_goflags(&flags).unwrap()).unwrap(),
+            flags
+        );
+        assert!(!sanitized_flags(raw).unwrap().contains("overlay"));
+        assert!(inherited_race(raw));
+        assert!(!inherited_race("--race --race=false"));
+        assert_eq!(
+            goflag_name_value("--mod=vendor"),
+            Some(("mod", Some("vendor")))
+        );
+        assert_eq!(goflag_name_value("---mod"), None);
+        assert!(split_goflags("'bad").is_err());
+        assert!(join_goflags(&["both ' and \" "]).is_err());
+    }
 }

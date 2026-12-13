@@ -384,13 +384,18 @@ pub fn run(common: &CommonOpts, args: SurvivorsArgs) -> Result<i32> {
     } else {
         None
     };
+    let packages = if map.language == crate::lang::Language::Go && !cfg.packages.is_empty() {
+        crate::lang::go::management::resolve_packages(&cfg, &map)?
+    } else {
+        cfg.packages.clone()
+    };
     let files = crate::discover::file_globset(&cfg.files)?;
     let records = collect_for(
         &map,
         &state,
         &cfg.repo_root,
         &head,
-        &cfg.packages,
+        &packages,
         files.as_ref(),
         helper.as_ref(),
     );

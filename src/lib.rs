@@ -268,6 +268,18 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
+    anyhow::ensure!(
+        map.language == cfg.language,
+        "map language differs from selected language"
+    );
+    if map.language == lang::Language::Go {
+        lang::go::baseline::verify_config_pins(
+            &cfg,
+            map.go_provenance
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Go map lacks provenance"))?,
+        )?;
+    }
     if args.not_green {
         print!("{}", not_green_report(&map));
         eprintln!(
@@ -276,9 +288,23 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
         );
         return Ok(0);
     }
+    let go_ws = if map.language == lang::Language::Go {
+        Some(lang::go::management::CommittedWorkspace::open(&cfg, &map)?)
+    } else {
+        None
+    };
+    let packages = if let Some(ws) = &go_ws {
+        if cfg.packages.is_empty() {
+            Vec::new()
+        } else {
+            ws.select_packages(&cfg.packages)?
+        }
+    } else {
+        cfg.packages.clone()
+    };
     let files = crate::discover::file_globset(&cfg.files)?;
     let in_scope = |s: &sitemap::MapSite| {
-        (cfg.packages.is_empty() || cfg.packages.contains(&s.package))
+        (packages.is_empty() || packages.contains(&s.package))
             && files.as_ref().is_none_or(|g| g.is_match(&s.path))
     };
     let total = map.sites.iter().filter(|s| in_scope(s)).count();
@@ -304,8 +330,8 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let (no_callers, go_ranked) = if map.language == lang::Language::Go {
-        lang::go::management::analyze(&cfg, &map, &shown, &mapped)?
+    let (no_callers, go_ranked) = if let Some(ws) = &go_ws {
+        ws.analyze(&cfg, &map, &shown, &mapped)?
     } else {
         (
             sitemap::without_callers(&map, &cfg.repo_root, &shown).unwrap_or_else(|err| {

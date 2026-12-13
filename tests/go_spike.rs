@@ -2255,10 +2255,10 @@ fn unicode_package_runtime_records_and_activates() {
     .unwrap();
     fs::write(
         dir.path().join("runtime.go"),
-        runtime_source("café", 1).unwrap(),
+        runtime_source("codec٢", 1).unwrap(),
     )
     .unwrap();
-    fs::write(dir.path().join("value_test.go"), "package café\nimport \"testing\"\nfunc TestRuntime(t *testing.T) { if __qs_rt_active(12, 0) != 0 { t.Fatal(\"inactive\") } }\n").unwrap();
+    fs::write(dir.path().join("value_test.go"), "package codec٢\nimport \"testing\"\nfunc TestRuntime(t *testing.T) { if __qs_rt_active(12, 0) != 0 { t.Fatal(\"inactive\") } }\n").unwrap();
     let record = dir.path().join("record");
     fs::write(&record, "").unwrap();
     let out = Command::new("go")

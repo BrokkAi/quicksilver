@@ -1733,3 +1733,33 @@ fn inherited_go_build_setting_drift_refuses_build_and_test_before_state_writes()
         }
     }
 }
+
+#[test]
+fn quoted_goflags_reach_build_and_child_go_run() {
+    let source = "package fixture\nvar Version = \"unset\"\nfunc Value() int { return 1 }\n";
+    let test = "package fixture\nimport (\"testing\"; \"os/exec\")\nfunc TestChild(t *testing.T) { if Version != \"dev build\" { t.Fatal(Version) }; out,err:=exec.Command(\"go\",\"run\",\"./cmd/app\").CombinedOutput(); if err!=nil || string(out)!=\"dev build\\n\" { t.Fatalf(\"%s %v\",out,err) } }\n";
+    let main = "package main\nimport (\"fmt\"; \"example.com/fixture\")\nfunc main(){ fmt.Println(fixture.Version) }\n";
+    let f = GoFixture::new(&[
+        ("value.go", source),
+        ("value_test.go", test),
+        ("cmd/app/main.go", main),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .arg("--manifest-path")
+        .arg(f.root.path())
+        .arg("map")
+        .current_dir(f.root.path())
+        .env("PATH", &f.path)
+        .env("GOPROXY", "off")
+        .env(
+            "GOFLAGS",
+            r#"'-ldflags=-X "example.com/fixture.Version=dev build"'"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

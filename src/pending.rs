@@ -117,10 +117,15 @@ pub fn run(common: &CommonOpts, args: PendingArgs) -> Result<i32> {
         "state language or Go provenance differs from map"
     );
     state.reconcile(&map);
+    let packages = if map.language == crate::lang::Language::Go && !cfg.packages.is_empty() {
+        crate::lang::go::management::resolve_packages(&cfg, &map)?
+    } else {
+        cfg.packages.clone()
+    };
     let files = crate::discover::file_globset(&cfg.files)?;
     let rows: Vec<_> = inventory(&map, &state, args.min_lines)
         .into_iter()
-        .filter(|r| cfg.packages.is_empty() || cfg.packages.contains(&r.package))
+        .filter(|r| packages.is_empty() || packages.contains(&r.package))
         .filter(|r| files.as_ref().is_none_or(|g| g.is_match(&r.path)))
         .collect();
     let pending = rows.iter().filter(|r| r.mutants == 0).count();

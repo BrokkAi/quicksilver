@@ -575,20 +575,23 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             .get(std::ffi::OsStr::new("GOFLAGS"))
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut flags = shell_words::split(&inherited)?;
+        use crate::lang::go::toolchain::{goflag_name_value, join_goflags, split_goflags};
+        let mut flags = split_goflags(&inherited)?.into_iter();
         let mut filtered = Vec::new();
-        while !flags.is_empty() {
-            let flag = flags.remove(0);
-            if (flag == "-mod" || flag.starts_with("-mod="))
-                || (!cfg.go.tags.is_empty() && (flag == "-tags" || flag.starts_with("-tags=")))
-                || (cfg.go.race && (flag == "-race" || flag.starts_with("-race=")))
-            {
-                if (flag == "-tags" || flag == "-mod") && !flags.is_empty() {
-                    flags.remove(0);
+        while let Some(flag) = flags.next() {
+            let parsed = goflag_name_value(flag);
+            if let Some((name, value)) = parsed {
+                if name == "mod"
+                    || (name == "tags" && !cfg.go.tags.is_empty())
+                    || (name == "race" && cfg.go.race)
+                {
+                    if value.is_none() && name != "race" {
+                        flags.next().context("missing GOFLAGS argument")?;
+                    }
+                    continue;
                 }
-            } else {
-                filtered.push(flag);
             }
+            filtered.push(flag.to_owned());
         }
         if !cfg.go.tags.is_empty() {
             filtered.push(format!("-tags={}", cfg.go.tags.join(",")));
@@ -597,7 +600,7 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
             filtered.push("-race".into());
         }
         filtered.push(format!("-mod={}", resolved.mod_mode(&cfg.go)));
-        let flags = shell_words::join(filtered);
+        let flags = join_goflags(&filtered)?;
         if let Some(override_flags) = cfg.test_env.get("GOFLAGS") {
             anyhow::ensure!(
                 *override_flags == flags,
@@ -839,11 +842,16 @@ mod tests {
         cfg.go.mod_mode = None;
         cfg.build_env.insert(
             "GOFLAGS".into(),
-            "-tags=integration -race -mod=vendor".into(),
+            r#"'-ldflags=-X "example.com/m/pkg.Version=dev build"' --tags=integration --race '--mod=vendor'"#.into(),
         );
         configure_go(&mut settings, &cfg).unwrap();
         let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
-        for flag in ["-tags=integration", "-race", "-mod=vendor"] {
+        for flag in [
+            "--tags=integration",
+            "--race",
+            "-mod=vendor",
+            r#"-ldflags=-X "example.com/m/pkg.Version=dev build""#,
+        ] {
             assert!(vars["GOFLAGS"].contains(flag), "{}", vars["GOFLAGS"]);
         }
         cfg.test_env.insert("GOWORK".into(), "off".into());

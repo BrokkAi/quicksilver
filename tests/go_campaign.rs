@@ -57,7 +57,7 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
         "module example.com/campaign\n\ngo 1.20\n",
     )
     .unwrap();
-    let source = "package campaign\nimport \"fmt\"\nfunc Caught() int { return 1 }\nfunc Survivor(v int) int { if v > 10 { return 10 }; return v }\nfunc Dead() int { return 2 }\nfunc Called() int { return 3 }\nfunc Wrapper() int { return Called() }\nfunc Sole() string { return fmt.Sprint(1) }\n";
+    let source = "// $Format:%H$\npackage campaign\nimport \"fmt\"\nfunc Caught() int { return 1 }\nfunc Survivor(v int) int { if v > 10 { return 10 }; return v }\nfunc Dead() int { return 2 }\nfunc Called() int { /* $Format:%H$ */ return 3 }\nfunc Wrapper() int { return Called() }\nfunc Sole() string { return fmt.Sprint(1) }\n";
     std::fs::write(root.join("value.go"), source).unwrap();
     std::fs::write(root.join("value_test.go"), "package campaign\nimport \"testing\"\nfunc TestValues(t *testing.T) { if Caught()!=1 || Survivor(5)!=5 { t.Fatal(\"wrong\") } }\n").unwrap();
     std::fs::create_dir(root.join("dep")).unwrap();
@@ -67,6 +67,11 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
     )
     .unwrap();
     std::fs::write(root.join("dep/dep_test.go"), "package dep\nimport \"testing\"\nfunc TestUse(t *testing.T) { if Use()!=2 { t.Fatal(\"wrong\") } }\n").unwrap();
+    std::fs::write(
+        root.join(".gitattributes"),
+        "dep/dep.go export-ignore\nvalue.go export-subst\n",
+    )
+    .unwrap();
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(
@@ -92,6 +97,14 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
     assert!(
         !stdout
             .lines()
+            .find(|l| l.contains("::Dead"))
+            .unwrap()
+            .contains("no callers"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
             .find(|l| l.contains("::Called"))
             .unwrap()
             .contains("no callers"),
@@ -103,6 +116,15 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
         .unwrap()
         .contains("no callers"));
     assert!(String::from_utf8_lossy(&uncovered.stderr).contains("example.com/campaign/dep"));
+    for selector in [".", "campaign", "./..."] {
+        let selected = ok(run(root, &path, &["-p", selector, "uncovered"]));
+        assert!(String::from_utf8_lossy(&selected.stdout).contains("::Called"));
+        let selected = ok(run(root, &path, &["-p", selector, "pending"]));
+        assert!(String::from_utf8_lossy(&selected.stdout).contains("::Survivor"));
+    }
+    assert!(!run(root, &path, &["-p", "./missing", "uncovered"])
+        .status
+        .success());
     let pending = ok(run(root, &path, &["pending"]));
     assert!(String::from_utf8_lossy(&pending.stdout).contains("::Survivor"));
     std::fs::write(
@@ -174,6 +196,11 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
     ok(run(root, &path, &["test", "--again", "timeouts"]));
     let survivors = ok(run(root, &path, &["survivors"]));
     assert!(String::from_utf8_lossy(&survivors.stdout).contains("Survivor"));
+    for selector in [".", "campaign", "./..."] {
+        let selected = ok(run(root, &path, &["-p", selector, "survivors"]));
+        assert!(String::from_utf8_lossy(&selected.stdout).contains("Survivor"));
+    }
+
     ok(run(root, &path, &["apply", id]));
     assert!(std::fs::read_to_string(root.join("value.go"))
         .unwrap()
@@ -1207,4 +1234,74 @@ fn go_worker_refresh_removes_residue_and_preserves_state() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn management_resolves_go_selectors_for_each_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = std::env::var_os("PATH").unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/selectors\n\ngo 1.20\n",
+    )
+    .unwrap();
+    for (dir, name) in [("internal/parser", "parser"), ("other", "other")] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("value.go"), format!("package {name}\nfunc Dead() int {{ return 2 }}\nfunc Pending() int {{ return 1 }}\nfunc Survivor(v int) int {{ if v > 10 {{ return 10 }}; return v }}\n")).unwrap();
+        std::fs::write(root.join(dir).join("value_test.go"), format!("package {name}\nimport \"testing\"\nfunc TestValues(t *testing.T) {{ if Pending()!=1 || Survivor(5)!=5 {{ t.Fatal(\"wrong\") }} }}\n")).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    ok(run(root, &path, &["map"]));
+    for selector in ["./internal/parser", "parser", "./internal/..."] {
+        for (command, name) in [("uncovered", "Dead"), ("pending", "Pending")] {
+            let result = ok(run(root, &path, &["-p", selector, command]));
+            let text = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                text.contains(name) && text.contains("parser") && !text.contains("other"),
+                "{text}"
+            );
+        }
+    }
+    for command in ["uncovered", "pending", "survivors"] {
+        assert!(!run(root, &path, &["-p", "./missing", command])
+            .status
+            .success());
+    }
+    let file = root.join("internal/parser/value.go");
+    let source = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        source.replace("if v > 10 { return 10 }; return v", "return 5"),
+    )
+    .unwrap();
+    ok(run(root, &path, &["build"]));
+    git(root, &["checkout", "--", "internal/parser/value.go"]);
+    let report = root.join("report.json");
+    ok(run(
+        root,
+        &path,
+        &["--json", report.to_str().unwrap(), "test"],
+    ));
+    for selector in ["./internal/parser", "parser", "./internal/..."] {
+        let result = ok(run(root, &path, &["-p", selector, "survivors"]));
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            text.contains("Survivor") && text.contains("parser") && !text.contains("other"),
+            "{text}"
+        );
+    }
 }
