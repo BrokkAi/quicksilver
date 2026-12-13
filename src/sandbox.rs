@@ -50,6 +50,7 @@ pub struct Settings {
     record: Option<PathBuf>,
     /// Variables every sandboxed process gets, such as the real `CARGO_HOME`.
     fixed: Vec<(String, String)>,
+    go_fixed: Vec<(String, String)>,
     /// Files copied into each sandbox: (real file, path under the sandbox).
     copies: Vec<(PathBuf, PathBuf)>,
     /// `[test-env]`, with the placeholder still in the values.
@@ -145,6 +146,10 @@ fn sandbox_vars(dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 impl Settings {
+    pub(crate) fn go_environment(&self) -> &[(String, String)] {
+        &self.go_fixed
+    }
+
     /// Settings with sandboxes under `parent` (none when off) and
     /// `[test-env]`.
     pub fn new(
@@ -189,6 +194,7 @@ impl Settings {
             root: OnceLock::new(),
             record: None,
             fixed,
+            go_fixed: Vec::new(),
             copies,
             test_env,
             next: AtomicU64::new(0),
@@ -227,6 +233,9 @@ impl Settings {
         cmd: &mut Command,
         full_sandbox: bool,
     ) -> Result<Option<Sandbox>> {
+        for (key, value) in &self.go_fixed {
+            cmd.env(key, value);
+        }
         if !full_sandbox && !self.test_env.values().any(|v| v.contains(PLACEHOLDER)) {
             for (key, value) in &self.test_env {
                 cmd.env(key, value);
@@ -481,8 +490,133 @@ pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
         None
     };
     let mut settings = Settings::new(parent, cfg.test_env.clone(), &RealDirs::from_env())?;
+    configure_go(&mut settings, cfg)?;
     settings.record = Some(records.join(std::process::id().to_string()));
     *SETTINGS.write().unwrap() = Some(Arc::new(settings));
+    Ok(())
+}
+
+fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
+    if cfg.language == crate::lang::Language::Go {
+        anyhow::ensure!(
+            !cfg.test_env.contains_key("GOWORK"),
+            "[test-env] cannot override GOWORK in Go mode"
+        );
+        let repo = crate::worktree::repo_of(&cfg.repo_root)?;
+        let work = cfg.repo_root.join("go.work");
+        let mode = if work.is_file() {
+            crate::lang::go::toolchain::WorkspaceMode::Work(work)
+        } else {
+            crate::lang::go::toolchain::WorkspaceMode::Module
+        };
+        let mut overrides: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = cfg
+            .build_env
+            .iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        overrides.insert("GOTOOLCHAIN".into(), "local".into());
+        overrides.insert("GOENV".into(), "off".into());
+        let resolved = crate::lang::go::toolchain::ResolvedGoEnv::resolve(
+            &repo.toplevel,
+            &cfg.repo_root,
+            mode,
+            &overrides,
+        )?;
+        let keep = |name: &str| {
+            matches!(
+                name,
+                "GOCACHE"
+                    | "GOMODCACHE"
+                    | "GOPATH"
+                    | "GOROOT"
+                    | "GOWORK"
+                    | "GOEXPERIMENT"
+                    | "GORACE"
+                    | "GOPROXY"
+                    | "GOPRIVATE"
+                    | "GONOPROXY"
+                    | "GONOSUMDB"
+                    | "GOSUMDB"
+                    | "CGO_ENABLED"
+                    | "CC"
+                    | "CXX"
+                    | "PKG_CONFIG"
+            ) || (name.starts_with("CGO_") && name.ends_with("FLAGS"))
+        };
+        let mut fixed = BTreeMap::new();
+        for (key, value) in &resolved.values {
+            if keep(key) {
+                fixed.insert(key.clone(), value.clone());
+            }
+        }
+        for (key, value) in &resolved.env {
+            if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+                if keep(key) {
+                    fixed.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+        fixed.insert("GOTOOLCHAIN".into(), "local".into());
+        fixed.insert("GOENV".into(), "off".into());
+        fixed.insert("GO111MODULE".into(), "on".into());
+        let inherited = resolved
+            .env
+            .get(std::ffi::OsStr::new("GOFLAGS"))
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut flags = shell_words::split(&inherited)?;
+        let mut filtered = Vec::new();
+        while !flags.is_empty() {
+            let flag = flags.remove(0);
+            if ["-tags", "-race", "-mod"]
+                .iter()
+                .any(|name| flag == *name || flag.starts_with(&format!("{name}=")))
+            {
+                if (flag == "-tags" || flag == "-mod") && !flags.is_empty() {
+                    flags.remove(0);
+                }
+            } else {
+                filtered.push(flag);
+            }
+        }
+        if !cfg.go.tags.is_empty() {
+            filtered.push(format!("-tags={}", cfg.go.tags.join(",")));
+        }
+        if cfg.go.race {
+            filtered.push("-race".into());
+        }
+        filtered.push(format!("-mod={}", resolved.mod_mode(&cfg.go)));
+        let flags = shell_words::join(filtered);
+        if let Some(override_flags) = cfg.test_env.get("GOFLAGS") {
+            anyhow::ensure!(
+                *override_flags == flags,
+                "[test-env] GOFLAGS conflicts with resolved Go build flags"
+            );
+        }
+        fixed.insert("GOFLAGS".into(), flags);
+        let bin = resolved
+            .go
+            .parent()
+            .context("Go executable has no bin directory")?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(
+            std::iter::once(bin.to_path_buf())
+                .chain(std::env::split_paths(&path).filter(|p| p != bin)),
+        )?;
+        fixed.insert("PATH".into(), joined.to_string_lossy().into_owned());
+        for (key, value) in &fixed {
+            if key == "PATH" {
+                continue;
+            }
+            if let Some(override_value) = cfg.test_env.get(key) {
+                anyhow::ensure!(
+                    override_value == value,
+                    "[test-env] {key} conflicts with the resolved Go environment"
+                );
+            }
+        }
+        settings.go_fixed = fixed.into_iter().collect();
+    }
     Ok(())
 }
 
@@ -635,6 +769,77 @@ mod tests {
             mbx_cache: Some(dir.join("mbx-cache")),
             home: Some(home),
         }
+    }
+
+    #[test]
+    fn go_environment_is_pinned_and_conflicts_are_refused() {
+        use clap::Parser;
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            tmp.path().join("go.mod"),
+            "module example.com/test\n\ngo 1.21\n",
+        )
+        .unwrap();
+        let cli = crate::cli::Cli::parse_from([
+            "qs",
+            "--go-tags",
+            "integration",
+            "--go-race",
+            "--go-mod",
+            "readonly",
+            "uncovered",
+        ]);
+        let mut cfg = crate::config::merge_config(
+            tmp.path().to_path_buf(),
+            Default::default(),
+            &cli.common,
+            Default::default(),
+        )
+        .unwrap();
+        let mut settings = Settings::new(
+            Some(tmp.path().join("sandboxes")),
+            Default::default(),
+            &RealDirs::from_env(),
+        )
+        .unwrap();
+        configure_go(&mut settings, &cfg).unwrap();
+        let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
+        for key in ["GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH", "GOWORK"] {
+            assert!(vars.contains_key(key), "{key}");
+        }
+        assert_eq!(vars["GOTOOLCHAIN"], "local");
+        assert_eq!(vars["GOENV"], "off");
+        assert_eq!(vars["GO111MODULE"], "on");
+        for flag in ["-tags=integration", "-race", "-mod=readonly"] {
+            assert!(vars["GOFLAGS"].contains(flag));
+        }
+        assert_eq!(
+            std::env::split_paths(&vars["PATH"]).next().unwrap(),
+            PathBuf::from(&vars["GOROOT"]).join("bin")
+        );
+        cfg.test_env.insert("GOWORK".into(), "off".into());
+        assert!(configure_go(&mut settings, &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("GOWORK"));
+        cfg.test_env.clear();
+        cfg.test_env.insert("GOFLAGS".into(), "-race=false".into());
+        assert!(configure_go(&mut settings, &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("GOFLAGS"));
+        assert!(Settings::new(
+            None,
+            [("QS_MUTANT".into(), "x".into())].into_iter().collect(),
+            &RealDirs::default()
+        )
+        .is_err());
     }
 
     #[test]

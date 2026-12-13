@@ -430,7 +430,7 @@ pub(crate) fn file_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
 /// Which functions a diff selects: per changed file, the lines of the
 /// checked-out version that `git diff -U0` touches. A function is selected
 /// when its line range overlaps one of them, as cargo-mutants does.
-struct DiffSelection(BTreeMap<String, Vec<Hunk>>);
+pub(crate) struct DiffSelection(BTreeMap<String, Vec<Hunk>>);
 
 /// One hunk of a `-U0` diff on the new side, in 1-based lines.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -455,14 +455,14 @@ impl DiffSelection {
         self.0.contains_key(rel.trim_start_matches("./"))
     }
 
-    fn selects(&self, rel: &str, start_line: usize, end_line: usize) -> bool {
+    pub(crate) fn selects(&self, rel: &str, start_line: usize, end_line: usize) -> bool {
         self.0
             .get(rel.trim_start_matches("./"))
             .is_some_and(|hunks| hunks.iter().any(|h| h.overlaps(start_line, end_line)))
     }
 }
 
-fn diff_lines(root: &Path, spec: &str) -> Result<DiffSelection> {
+pub(crate) fn diff_lines(root: &Path, spec: &str) -> Result<DiffSelection> {
     Ok(DiffSelection(git_diff_lines(root, spec)?))
 }
 

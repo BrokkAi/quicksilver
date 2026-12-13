@@ -32,6 +32,9 @@ fn site(id: u32, path: &str, name: &str, start: usize, end: usize) -> MapSite {
 
 fn map(repo: &Path, sites: Vec<MapSite>) -> SiteMap {
     SiteMap {
+        language: Default::default(),
+        go_provenance: None,
+        go_runtime_targets: Vec::new(),
         mutation_target: Default::default(),
         cargo_features: Default::default(),
         cargo_profile: Default::default(),

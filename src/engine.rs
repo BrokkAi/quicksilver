@@ -5,14 +5,17 @@ use crate::index;
 use crate::plan::{self, Plan};
 use crate::scratch;
 use crate::types::{BaselineReport, Mutant, Outcome, Paths, TestInfo};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub fn repo_root_from_cli(manifest: &Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = manifest {
-        if p.ends_with("Cargo.toml") {
+        if ["Cargo.toml", "go.mod", "go.work"]
+            .iter()
+            .any(|name| p.ends_with(name))
+        {
             let parent = p
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
@@ -25,6 +28,20 @@ pub fn repo_root_from_cli(manifest: &Option<PathBuf>) -> Result<PathBuf> {
 }
 
 pub fn config_from_cli(
+    common: &crate::cli::CommonOpts,
+    extras: ConfigExtras,
+) -> Result<(Config, FileConfig)> {
+    let (cfg, file) = config_from_cli_unconfigured(common, extras)?;
+    configure_execution(&cfg)?;
+    Ok((cfg, file))
+}
+
+pub(crate) fn configure_execution(cfg: &Config) -> Result<()> {
+    crate::exec::test::set_test_budgets(&cfg.test_budget);
+    crate::sandbox::configure(cfg, &cfg.paths())
+}
+
+pub(crate) fn config_from_cli_unconfigured(
     common: &crate::cli::CommonOpts,
     extras: ConfigExtras,
 ) -> Result<(Config, FileConfig)> {
@@ -45,8 +62,6 @@ pub fn config_from_cli(
     extras.timeout_floor_ms = common.timeout_floor_ms;
     extras.strict_source_isolation = common.strict_source_isolation;
     let cfg = merge_config(repo, file.clone(), common, extras)?;
-    crate::exec::test::set_test_budgets(&cfg.test_budget);
-    crate::sandbox::configure(&cfg, &cfg.paths())?;
     Ok((cfg, file))
 }
 
@@ -178,6 +193,39 @@ pub fn prepare(cfg: Config, skip_baseline: bool) -> Result<Prepared> {
     })
 }
 
+/// Inputs for a Go built-in run. The caller retains the workspace lock while
+/// these worker paths and the resulting binaries are in use.
+pub struct GoPrepared {
+    pub cfg: Config,
+    pub paths: Paths,
+    pub baseline: BaselineReport,
+    pub context: crate::lang::go::baseline::GoWorkspaceContext,
+    pub mutants: Vec<crate::lang::go::discover::GoDiscoveredMutant>,
+    pub selector: plan::PackageSelector,
+    pub plan: Plan,
+}
+
+pub fn prepare_go(cfg: Config, lock: &crate::worktree::GoWorkspaceLock) -> Result<GoPrepared> {
+    let paths = cfg.paths();
+    let (context, baseline) =
+        crate::lang::go::baseline::prepare_go_builtin_baseline(&cfg, &paths, lock)?;
+    scratch::check_free_space(&paths.session, cfg.max_scratch)?;
+    let mutants = crate::lang::go::discover::discover_locked(&cfg, lock)?;
+    let selector =
+        plan::PackageSelector::all_go_tests(&context.provenance.mutation_packages, &baseline.tests);
+    let standard: Vec<_> = mutants.iter().map(|m| m.mutant.clone()).collect();
+    let plan = plan::plan(&standard, &selector, &baseline, cfg.shard, cfg.build_jobs);
+    Ok(GoPrepared {
+        cfg,
+        paths,
+        baseline,
+        context,
+        mutants,
+        selector,
+        plan,
+    })
+}
+
 pub fn run_schema(
     prepared: &Prepared,
     limit: usize,
@@ -280,12 +328,26 @@ pub fn maybe_preflight(prepared: &Prepared) -> Result<Option<u64>> {
 pub fn write_outputs(cfg: &Config, outcomes: &[Outcome], cargo_invocations: u64) -> Result<()> {
     crate::report::print_outcomes(outcomes, cargo_invocations);
     if let Some(path) = &cfg.json {
-        crate::report::write_json_with_profile(
-            path,
-            outcomes,
-            cargo_invocations,
-            &cfg.cargo_profile,
-        )?;
+        if cfg.language == crate::lang::Language::Go {
+            let map =
+                crate::sitemap::SiteMap::load(&cfg.paths())?.context("Go report requires a map")?;
+            crate::report::write_json_with_metadata(
+                path,
+                outcomes,
+                cargo_invocations,
+                &cfg.cargo_profile,
+                Some(cfg.language),
+                map.go_provenance,
+                None,
+            )?;
+        } else {
+            crate::report::write_json_with_profile(
+                path,
+                outcomes,
+                cargo_invocations,
+                &cfg.cargo_profile,
+            )?;
+        }
     }
     Ok(())
 }

@@ -28,7 +28,11 @@ pub fn ensure_worker(paths: &Paths, slot: usize) -> Result<PathBuf> {
     let start = Instant::now();
     let tree = crate::worktree::ensure(&repo, &worker_name(slot), &commit)
         .with_context(|| format!("worker {slot}"))?;
-    let root = crate::worktree::under(&tree, &repo.prefix);
+    let prefix = paths
+        .baseline
+        .strip_prefix(&main)
+        .context("baseline outside main worktree")?;
+    let root = tree.join(prefix);
     info!(
         "worker {slot}: worktree {} at {} in {:.1}s",
         root.display(),

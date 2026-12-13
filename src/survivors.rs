@@ -140,6 +140,7 @@ impl AtStatus {
 
 type FileCache = BTreeMap<String, Option<(String, Vec<crate::locate::Located>)>>;
 
+#[cfg(test)]
 fn status_at(
     prefix: &str,
     root: &Path,
@@ -147,12 +148,32 @@ fn status_at(
     cache: &mut FileCache,
     edit: &crate::capture::BodyEdit,
 ) -> AtStatus {
+    status_at_for(
+        prefix,
+        root,
+        commit,
+        cache,
+        edit,
+        crate::lang::Language::Rust,
+        None,
+    )
+}
+
+fn status_at_for(
+    prefix: &str,
+    root: &Path,
+    commit: &str,
+    cache: &mut FileCache,
+    edit: &crate::capture::BodyEdit,
+    language: crate::lang::Language,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
+) -> AtStatus {
     let key = format!("{}{}", prefix, edit.path);
     let file = cache.entry(key.clone()).or_insert_with(|| {
         match crate::worktree::show(root, commit, &key) {
             Err(_) => Some((String::new(), vec![])),
             Ok(bytes) => String::from_utf8(bytes).ok().and_then(|src| {
-                crate::locate::functions(&src)
+                crate::locate::functions_for(&src, language, helper)
                     .ok()
                     .map(|functions| (src, functions))
             }),
@@ -161,7 +182,10 @@ fn status_at(
     let Some((source, functions)) = file else {
         return AtStatus::Unknown;
     };
-    let matches: Vec<_> = functions.iter().filter(|f| f.matches(&edit.fqn)).collect();
+    let matches: Vec<_> = functions
+        .iter()
+        .filter(|f| f.matches_for(&edit.fqn, language))
+        .collect();
     if matches.is_empty() {
         AtStatus::Gone
     } else if matches
@@ -181,6 +205,18 @@ pub fn collect(
     head: &str,
     packages: &[String],
     files: Option<&globset::GlobSet>,
+) -> Vec<Survivor> {
+    collect_for(map, state, root, head, packages, files, None)
+}
+
+fn collect_for(
+    map: &SiteMap,
+    state: &State,
+    root: &Path,
+    head: &str,
+    packages: &[String],
+    files: Option<&globset::GlobSet>,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
 ) -> Vec<Survivor> {
     let mut cache = BTreeMap::new();
     let mut out = Vec::new();
@@ -228,7 +264,15 @@ pub fn collect(
                 ),
             })
             .collect();
-        let at_status = status_at(&map.prefix, root, head, &mut cache, first);
+        let at_status = status_at_for(
+            &map.prefix,
+            root,
+            head,
+            &mut cache,
+            first,
+            map.language,
+            helper,
+        );
         let at_head = match at_status {
             AtStatus::Unchanged | AtStatus::Changed => Some(true),
             AtStatus::Gone => Some(false),
@@ -316,16 +360,39 @@ pub fn run(common: &CommonOpts, args: SurvivorsArgs) -> Result<i32> {
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
-    let mut state = State::load(&paths)?;
+    anyhow::ensure!(
+        map.language == cfg.language,
+        "map language differs from selected language"
+    );
+    if map.language == crate::lang::Language::Go {
+        crate::lang::go::baseline::verify_config_pins(
+            &cfg,
+            map.go_provenance
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Go map lacks provenance"))?,
+        )?;
+    }
+    let mut state = State::load_for(&paths, map.language)?;
+    anyhow::ensure!(
+        state.language == map.language
+            && (state.records.is_empty() || state.go_provenance == map.go_provenance),
+        "state language or Go provenance differs from map"
+    );
     state.reconcile(&map);
+    let helper = if map.language == crate::lang::Language::Go {
+        Some(crate::lang::go::helper::GoHelper::for_config(&cfg)?)
+    } else {
+        None
+    };
     let files = crate::discover::file_globset(&cfg.files)?;
-    let records = collect(
+    let records = collect_for(
         &map,
         &state,
         &cfg.repo_root,
         &head,
         &cfg.packages,
         files.as_ref(),
+        helper.as_ref(),
     );
     let gone = records
         .iter()

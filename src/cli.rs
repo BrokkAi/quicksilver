@@ -12,6 +12,20 @@ pub struct Cli {
 
 #[derive(Args, Debug, Clone)]
 pub struct CommonOpts {
+    /// Project language (otherwise detected from the project root).
+    #[arg(long, global = true, value_parser = ["rust", "go"])]
+    pub lang: Option<String>,
+    #[arg(long, global = true, value_delimiter = ',')]
+    pub go_tags: Vec<String>,
+    #[arg(long, global = true)]
+    pub go_race: bool,
+    #[arg(long, global = true)]
+    pub go_short: bool,
+    #[arg(long, global = true, value_parser = ["readonly", "vendor", "mod"])]
+    pub go_mod: Option<String>,
+    #[arg(long, global = true)]
+    pub go_include_generated: bool,
+
     /// Instrument the library source target; requires exactly one --package.
     #[arg(long, global = true, conflicts_with = "bin")]
     pub lib: bool,
@@ -88,7 +102,7 @@ pub struct CommonOpts {
     pub shard: Option<String>,
 
     /// Workspace root (directory containing Cargo.toml).
-    #[arg(long, global = true)]
+    #[arg(long, alias = "project-root", global = true)]
     pub manifest_path: Option<PathBuf>,
 
     /// RAM budget for the build pool, e.g. `70%`.

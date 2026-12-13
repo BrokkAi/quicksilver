@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 // Version 9 supports tracked shared production sources outside the workspace.
 // Version 8 pins Cargo features; version 7 predates feature selection and
 // remains usable under Cargo defaults. Older binaries refuse newer maps.
-pub const MAP_VERSION: u32 = 11;
+pub const MAP_VERSION: u32 = 12;
 
 /// (path, fqn, why) for a function without a site.
 pub type Dropped = (String, String, String);
@@ -48,6 +48,12 @@ pub struct MapSite {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteMap {
+    #[serde(default)]
+    pub language: crate::lang::Language,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_runtime_targets: Vec<crate::lang::GoRuntimeTarget>,
     #[serde(default)]
     pub mutation_target: crate::production::Selection,
     #[serde(default)]
@@ -131,10 +137,13 @@ impl SiteMap {
             return Ok(None);
         }
         let text = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let raw: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
         let map: SiteMap =
             serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
         anyhow::ensure!(
             map.version == MAP_VERSION
+                || map.version == 11
                 || (map.cargo_profile.is_default()
                     && (map.version == 10
                         || (map.mutation_target.is_default()
@@ -146,6 +155,37 @@ impl SiteMap {
             map.version,
             MAP_VERSION
         );
+        if map.version == MAP_VERSION {
+            anyhow::ensure!(
+                raw.get("language").is_some(),
+                "{}: map version 12 requires language",
+                p.display()
+            );
+        } else {
+            anyhow::ensure!(
+                map.language == crate::lang::Language::Rust
+                    && map.go_provenance.is_none()
+                    && map.go_runtime_targets.is_empty(),
+                "{}: legacy maps cannot claim Go provenance",
+                p.display()
+            );
+        }
+        anyhow::ensure!(
+            (map.language == crate::lang::Language::Go) == map.go_provenance.is_some(),
+            "{}: map language and Go provenance disagree",
+            p.display()
+        );
+        for target in &map.go_runtime_targets {
+            let path = std::path::Path::new(&target.generated_rel_path);
+            anyhow::ensure!(
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "invalid Go runtime target path: {}",
+                target.generated_rel_path
+            );
+        }
         for path in map
             .files
             .keys()
@@ -722,6 +762,9 @@ mod tests {
             cpu_secs: None,
         };
         let map = SiteMap {
+            language: Default::default(),
+            go_provenance: None,
+            go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
             cargo_profile: Default::default(),
@@ -788,6 +831,9 @@ mod tests {
             cpu_secs: None,
         };
         let mut map = SiteMap {
+            language: Default::default(),
+            go_provenance: None,
+            go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
             cargo_profile: Default::default(),
@@ -948,7 +994,7 @@ pub(crate) fn dependent_hint(
     format_ranked_dependents(&ranked)
 }
 
-fn format_ranked_dependents(ranked: &[(String, usize)]) -> String {
+pub(crate) fn format_ranked_dependents(ranked: &[(String, usize)]) -> String {
     let positive = ranked.iter().filter(|(_, n)| *n > 0).count();
     let mut packages = ranked
         .iter()
@@ -994,5 +1040,49 @@ mod dependent_hint_tests {
         );
         assert!(omitted_test_dependents(&root, &mapped, &[]).is_empty());
         assert!(omitted_test_dependents(&root.join("missing"), &mapped, &mapped).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod language_version_tests {
+    use super::*;
+    #[test]
+    fn load_preserves_legacy_and_requires_v12_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tree(dir.path(), "", dir.path());
+        std::fs::create_dir_all(&paths.index).unwrap();
+        let mut value = serde_json::json!({
+            "version": 12, "language": "rust", "map_id": "id", "commit": "c", "prefix": "",
+            "repo_root": ".", "files": {}, "sites": [], "dropped": [], "crate_roots": {},
+            "test_packages": [], "tests": [], "hits": {}, "not_green": [],
+            "worker": ".", "run_dir": ".", "map_secs": 0.0
+        });
+        let write = |value: &serde_json::Value| {
+            std::fs::write(SiteMap::path(&paths), serde_json::to_vec(value).unwrap()).unwrap()
+        };
+        for version in 7..=11 {
+            value["version"] = version.into();
+            value.as_object_mut().unwrap().remove("language");
+            write(&value);
+            assert!(SiteMap::load(&paths).unwrap().is_some(), "v{version}");
+        }
+        value["cargo_profile"] = serde_json::json!("release");
+        write(&value);
+        assert!(
+            SiteMap::load(&paths).unwrap().is_some(),
+            "v11 non-default profile"
+        );
+        value["version"] = 12.into();
+        write(&value);
+        assert!(SiteMap::load(&paths).is_err(), "v12 missing language");
+        value["language"] = "rust".into();
+        write(&value);
+        assert!(SiteMap::load(&paths).unwrap().is_some());
+        value["language"] = "go".into();
+        write(&value);
+        assert!(SiteMap::load(&paths).is_err(), "Go requires provenance");
+        value["version"] = 11.into();
+        write(&value);
+        assert!(SiteMap::load(&paths).is_err(), "legacy Go is refused");
     }
 }

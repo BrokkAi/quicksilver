@@ -13,6 +13,7 @@ pub mod engine;
 pub mod exec;
 pub mod features;
 pub mod index;
+pub mod lang;
 pub mod linediff;
 pub mod locate;
 pub mod mbx_env;
@@ -95,9 +96,19 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         identity_sample: args.identity_sample,
         ..ConfigExtras::default()
     };
-    let (cfg, _) = engine::config_from_cli(common, extras)?;
+    let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
+    let go_lock = lock_go_workspace(&cfg)?;
+    if go_lock.is_some() {
+        exec::test::set_test_budgets(&cfg.test_budget);
+    } else {
+        engine::configure_execution(&cfg)?;
+    }
     let paths = cfg.paths();
-    let map = exec::edited::build_map(&cfg, &paths)?;
+    let map = if let Some(lock) = go_lock.as_ref() {
+        lang::go::edited::build_map(&cfg, &paths, lock)?
+    } else {
+        exec::edited::build_map(&cfg, &paths)?
+    };
     let entered: std::collections::BTreeSet<u32> = map.hits.values().flatten().copied().collect();
     let green = map.hits.len();
     eprintln!(
@@ -138,9 +149,17 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         schema_max_rounds: args.schema_max_rounds,
         ..ConfigExtras::default()
     };
-    let (cfg, _) = engine::config_from_cli(common, extras)?;
+    let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
+    let go_lock = lock_go_workspace(&cfg)?;
+    if go_lock.is_some() {
+        exec::test::set_test_budgets(&cfg.test_budget);
+    } else {
+        engine::configure_execution(&cfg)?;
+    }
     let paths = cfg.paths();
-    paths.ensure()?;
+    if go_lock.is_none() {
+        paths.ensure()?;
+    }
     let sources = exec::edited::CaptureSources {
         checkout: (!args.no_capture
             && !args.rebuild
@@ -159,7 +178,11 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
             None => Default::default(),
         },
     };
-    let report = exec::edited::build(&cfg, &paths, &sources)?;
+    let report = if let Some(lock) = go_lock.as_ref() {
+        lang::go::edited::build(&cfg, &paths, &sources, lock)?
+    } else {
+        exec::edited::build(&cfg, &paths, &sources)?
+    };
     // The capture result and any rejection were printed by `build` before
     // it compiled anything.
     if !report.rejected.is_empty() {
@@ -204,12 +227,13 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         }
     }
     eprintln!(
-        "build: {} new, {} untested in total, {} unviable (generation {}, {} cargo invocation(s), {:.1}s)",
+        "build: {} new, {} untested in total, {} unviable (generation {}, {} {} invocation(s), {:.1}s)",
         new,
         untested,
         unviable,
         report.generation,
         report.builds,
+        if cfg.language == lang::Language::Go { "Go build" } else { "cargo" },
         report.secs
     );
     eprintln!("next: run `cargo quicksilver test`");
@@ -272,10 +296,25 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
         .copied()
         .filter(|s| args.scaffolding || s.scaffolding.is_none())
         .collect();
-    let no_callers = sitemap::without_callers(&map, &cfg.repo_root, &shown).unwrap_or_else(|err| {
-        tracing::warn!("cannot look for callers: {err:#}");
-        Default::default()
-    });
+    let mapped: Vec<String> = map
+        .sites
+        .iter()
+        .filter(|s| in_scope(s))
+        .map(|s| s.package.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (no_callers, go_ranked) = if map.language == lang::Language::Go {
+        lang::go::management::analyze(&cfg, &map, &shown, &mapped)?
+    } else {
+        (
+            sitemap::without_callers(&map, &cfg.repo_root, &shown).unwrap_or_else(|err| {
+                tracing::warn!("cannot look for callers: {err:#}");
+                Default::default()
+            }),
+            Vec::new(),
+        )
+    };
     // The list is the command's output, on stdout; the summary is on stderr.
     for s in &shown {
         let mut marks = Vec::new();
@@ -318,20 +357,19 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
             map.not_green.len()
         );
     }
-    let mapped: Vec<String> = map
-        .sites
-        .iter()
-        .filter(|s| in_scope(s))
-        .map(|s| s.package.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let omitted = sitemap::omitted_test_dependents(&cfg.repo_root, &mapped, &map.test_packages);
-    if !omitted.is_empty() {
+    if map.language == lang::Language::Go && !go_ranked.is_empty() {
         eprintln!(
             "{}",
-            sitemap::dependent_hint(&cfg.repo_root, &map, &shown, &omitted)
+            sitemap::format_ranked_dependents(&go_ranked).replace("Rust sources", "Go sources")
         );
+    } else if map.language == lang::Language::Rust {
+        let omitted = sitemap::omitted_test_dependents(&cfg.repo_root, &mapped, &map.test_packages);
+        if !omitted.is_empty() {
+            eprintln!(
+                "{}",
+                sitemap::dependent_hint(&cfg.repo_root, &map, &shown, &omitted)
+            );
+        }
     }
     if let Some(path) = &cfg.json {
         let rows: Vec<serde_json::Value> = shown
@@ -350,22 +388,41 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
 }
 
 fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
-    let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
+    let (cfg, _) = engine::config_from_cli_unconfigured(common, ConfigExtras::default())?;
+    let go_lock = lock_go_workspace(&cfg)?;
+    if go_lock.is_some() {
+        exec::test::set_test_budgets(&cfg.test_budget);
+    } else {
+        engine::configure_execution(&cfg)?;
+    }
     let paths = cfg.paths();
-    paths.ensure()?;
+    if go_lock.is_none() {
+        paths.ensure()?;
+    }
     if let Some(map) = sitemap::SiteMap::load(&paths)? {
         eprint!(
             "{}",
             types::baseline_failure_summary(&map.baseline_failures)
         );
     }
-    let results = exec::edited::test(
-        &cfg,
-        &paths,
-        &args.mutants,
-        args.proptest_cases,
-        &args.again,
-    )?;
+    let results = if let Some(lock) = go_lock.as_ref() {
+        lang::go::edited::test(
+            &cfg,
+            &paths,
+            &args.mutants,
+            args.proptest_cases,
+            &args.again,
+            lock,
+        )?
+    } else {
+        exec::edited::test(
+            &cfg,
+            &paths,
+            &args.mutants,
+            args.proptest_cases,
+            &args.again,
+        )?
+    };
     // Every verdict of this map, not only this run's: a run that continues
     // a stopped one still writes the whole set.
     let state = exec::edited::State::load(&paths)?;
@@ -406,6 +463,8 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
             })
             .collect();
         let report = serde_json::json!({
+            "language": state.language,
+            "go_provenance": state.go_provenance,
             "commit": map.as_ref().map(|m| m.commit.clone()),
             "target": map.as_ref().map(|m| m.target.clone()),
             "cargo_features": state.cargo_features,
@@ -419,9 +478,34 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     Ok(0)
 }
 
+fn lock_go_workspace(cfg: &config::Config) -> Result<Option<worktree::GoWorkspaceLock>> {
+    if cfg.language == lang::Language::Go {
+        let repo = worktree::repo_of(&cfg.repo_root)?;
+        Ok(Some(worktree::GoWorkspaceLock::acquire(
+            &repo,
+            &cfg.prefix,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
-    let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
+    let (cfg, _) = engine::config_from_cli_unconfigured(common, ConfigExtras::default())?;
+    let _go_lock = lock_go_workspace(&cfg)?;
     let repo = worktree::repo_of(&cfg.repo_root)?;
+    if cfg.language == lang::Language::Go {
+        let root = worktree::root_for(&repo, cfg.language, &cfg.prefix);
+        for tree in worktree::list_ours_in(&repo, &root)? {
+            worktree::remove_for(&repo, &tree, false);
+            eprintln!("removed {}", tree.display());
+        }
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        return Ok(0);
+    }
+    engine::configure_execution(&cfg)?;
     let ours = worktree::list_ours(&repo)?;
     if ours.is_empty() {
         eprintln!("no QS worktrees for {}", repo.toplevel.display());
@@ -455,7 +539,14 @@ fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
 
 fn cmd_list(common: &cli::CommonOpts) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
-    let mutants = discover(&cfg.repo_root, &engine::discover_filter(&cfg))?;
+    let mutants = if cfg.language == lang::Language::Go {
+        lang::go::discover::discover(&cfg)?
+            .into_iter()
+            .map(|m| m.mutant)
+            .collect()
+    } else {
+        discover(&cfg.repo_root, &engine::discover_filter(&cfg))?
+    };
     crate::report::print_list(&mutants, std::io::stdout())?;
     if let Some(path) = &cfg.json {
         crate::util::write_atomic(path, serde_json::to_vec_pretty(&mutants)?)?;
@@ -472,6 +563,59 @@ fn cmd_run(common: &cli::CommonOpts, args: cli::RunArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli(common, extras)?;
+    if cfg.language == lang::Language::Go {
+        let lock = lock_go_workspace(&cfg)?.expect("Go lock");
+        let prepared = engine::prepare_go(cfg, &lock)?;
+        let exec = exec::schema::execute_go(
+            &prepared,
+            prepared.plan.clone(),
+            engine::install_ctrlc(),
+            args.limit,
+        )?;
+        report::print_exhaustive(&exec.outcomes);
+        let differential = if let Some(path) = &prepared.cfg.diff_against {
+            let differences = crate::schema::gate_differential(path, &exec.outcomes)?;
+            for d in &differences {
+                eprintln!(
+                    "  {}  {}  reference={:?} this run={:?}",
+                    d.mutant_id, d.fqn, d.v1, d.v2
+                );
+            }
+            if differences.is_empty() {
+                eprintln!(
+                    "differential gate: {} reference verdicts matched",
+                    exec.outcomes.len()
+                );
+            } else {
+                eprintln!(
+                    "differential gate failed: {} disagreements",
+                    differences.len()
+                );
+            }
+            !differences.is_empty()
+        } else {
+            false
+        };
+        report::print_outcomes(&exec.outcomes, 0);
+        if let Some(path) = &prepared.cfg.json {
+            report::write_json_with_metadata(
+                path,
+                &exec.outcomes,
+                0,
+                &prepared.cfg.cargo_profile,
+                Some(lang::Language::Go),
+                Some(prepared.context.provenance.clone()),
+                Some(exec.cargo_invocations + prepared.baseline.build_invocations.unwrap_or(0)),
+            )?;
+        }
+        return Ok(if differential {
+            2
+        } else if exec.outcomes.iter().any(|o| o.kind == VerdictKind::Missed) {
+            1
+        } else {
+            0
+        });
+    }
     let prepared = engine::prepare(cfg, args.skip_baseline)?;
     let _ = engine::maybe_preflight(&prepared)?;
     let exec = engine::run_schema_detailed(&prepared, args.limit, None)?;
@@ -507,6 +651,47 @@ fn cmd_audit_selection(common: &cli::CommonOpts, args: cli::AuditSelectionArgs) 
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli(common, extras)?;
+    if cfg.language == lang::Language::Go {
+        let lock = lock_go_workspace(&cfg)?.expect("Go lock");
+        let mut prepared = engine::prepare_go(cfg, &lock)?;
+        prepared.cfg.resume = false;
+        let audit = prepared.paths.session.join("audit");
+        prepared.paths.state = audit.join("state");
+        prepared.paths.runs = audit.join("runs");
+        std::fs::create_dir_all(&prepared.paths.state)?;
+        let standard: Vec<_> = prepared.mutants.iter().map(|m| m.mutant.clone()).collect();
+        let sample = sample_mutants(&standard, args.sample, args.sample_seed);
+        let selected_plan = crate::plan::plan(
+            &sample,
+            &prepared.selector,
+            &prepared.baseline,
+            prepared.cfg.shard,
+            prepared.cfg.build_jobs,
+        );
+        let selected =
+            exec::schema::execute_go(&prepared, selected_plan, engine::install_ctrlc(), 0)?;
+        let full_plan = crate::plan::plan_full_suite(
+            &sample,
+            &prepared.selector,
+            &prepared.baseline,
+            prepared.cfg.shard,
+            prepared.cfg.build_jobs,
+        );
+        let full = exec::schema::execute_go(&prepared, full_plan, engine::install_ctrlc(), 0)?;
+        let mut result = report::audit_compare(&selected.outcomes, &full.outcomes);
+        result.language = Some(lang::Language::Go);
+        result.go_provenance = Some(prepared.context.provenance.clone());
+        result.build_invocations = Some(
+            prepared.baseline.build_invocations.unwrap_or(0)
+                + selected.cargo_invocations
+                + full.cargo_invocations,
+        );
+        report::print_audit(&result);
+        if let Some(path) = &prepared.cfg.json {
+            crate::util::write_atomic(path, serde_json::to_vec_pretty(&result)?)?;
+        }
+        return Ok(if result.lost_kills > 0 { 1 } else { 0 });
+    }
     let mut prepared = engine::prepare(cfg, args.skip_baseline)?;
     if !args.skip_baseline {
         let _ = engine::maybe_preflight(&prepared)?;
@@ -517,6 +702,10 @@ fn cmd_audit_selection(common: &cli::CommonOpts, args: cli::AuditSelectionArgs) 
         sample.len()
     );
     prepared.cfg.resume = false;
+    let audit = prepared.paths.session.join("audit");
+    prepared.paths.state = audit.join("state");
+    prepared.paths.runs = audit.join("runs");
+    std::fs::create_dir_all(&prepared.paths.state)?;
     let (selected, _) = engine::run_schema(&prepared, 0, Some(&sample))?;
     let jsonl = prepared.paths.state.join("outcomes.jsonl");
     if jsonl.is_file() {
@@ -542,4 +731,17 @@ fn cmd_audit_selection(common: &cli::CommonOpts, args: cli::AuditSelectionArgs) 
 
 pub fn counts(outcomes: &[types::Outcome]) -> OutcomeCounts {
     OutcomeCounts::from_outcomes(outcomes)
+}
+
+/// Shared entry point for the Cargo plugin and standalone executable.
+pub fn cli_main() {
+    let cli = cli::parse_cli();
+    match run_cli(cli) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            std::process::exit(2);
+        }
+    }
 }

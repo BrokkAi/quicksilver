@@ -119,6 +119,10 @@ pub struct Record {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct State {
     #[serde(default)]
+    pub language: crate::lang::Language,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default)]
     pub mutation_target: crate::production::Selection,
     #[serde(default)]
     pub cargo_features: crate::features::CargoFeatures,
@@ -173,6 +177,20 @@ impl StateLock {
 }
 
 impl State {
+    pub fn fresh_for(language: crate::lang::Language) -> Self {
+        Self {
+            language,
+            ..Self::default()
+        }
+    }
+
+    pub fn load_for(paths: &Paths, language: crate::lang::Language) -> Result<State> {
+        if !Self::path(paths).is_file() {
+            return Ok(Self::fresh_for(language));
+        }
+        Self::load(paths)
+    }
+
     pub fn path(paths: &Paths) -> PathBuf {
         paths.state.join("edited.json")
     }
@@ -219,6 +237,10 @@ impl State {
 
     /// Write the state; the journal's verdicts are in it now.
     pub fn save(&self, paths: &Paths) -> Result<()> {
+        anyhow::ensure!(
+            (self.language == crate::lang::Language::Go) == self.go_provenance.is_some(),
+            "edited state language and Go provenance disagree"
+        );
         crate::util::write_atomic(&Self::path(paths), serde_json::to_vec_pretty(self)?)?;
         match std::fs::remove_file(Self::journal_path(paths)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -243,7 +265,9 @@ impl State {
     /// tested against the new map's tests. A feature or compilation profile change resets
     /// every retained status, including kills and compile failures.
     pub(crate) fn reconcile(&mut self, map: &SiteMap) -> Reconciled {
-        if self.map_id == map.map_id
+        if self.language == map.language
+            && self.go_provenance == map.go_provenance
+            && self.map_id == map.map_id
             && self.cargo_features == map.cargo_features
             && self.cargo_profile == map.cargo_profile
             && self.mutation_target == map.mutation_target
@@ -256,6 +280,8 @@ impl State {
         {
             let dropped = self.records.len();
             *self = State {
+                language: map.language,
+                go_provenance: map.go_provenance.clone(),
                 map_id: map.map_id.clone(),
                 commit: map.commit.clone(),
                 test_packages: map.test_packages.clone(),
@@ -283,7 +309,11 @@ impl State {
             kept: self.records.len(),
             ..Reconciled::default()
         };
-        if self.cargo_features != map.cargo_features || self.cargo_profile != map.cargo_profile {
+        if self.language != map.language
+            || self.go_provenance != map.go_provenance
+            || self.cargo_features != map.cargo_features
+            || self.cargo_profile != map.cargo_profile
+        {
             for r in &mut self.records {
                 if !matches!(r.status, Status::Pending) {
                     done.recompile += 1;
@@ -303,6 +333,8 @@ impl State {
                 }
             }
         }
+        self.language = map.language;
+        self.go_provenance = map.go_provenance.clone();
         self.map_id = map.map_id.clone();
         self.test_packages = map.test_packages.clone();
         self.build_env = map.build_env.clone();
@@ -360,6 +392,17 @@ struct JournalEntry {
 /// Generation run directory: `runs/edited/gen-N`.
 fn generation_dir(paths: &Paths, generation: u32) -> PathBuf {
     paths.runs.join("edited").join(format!("gen-{generation}"))
+}
+fn language_generation_dir(
+    paths: &Paths,
+    generation: u32,
+    language: crate::lang::Language,
+) -> PathBuf {
+    if language == crate::lang::Language::Go {
+        paths.runs.join(format!("gen-{generation}"))
+    } else {
+        generation_dir(paths, generation)
+    }
 }
 
 /// Binaries of one directly built mutant: `runs/edited/gen-N/direct-<id>`.
@@ -715,6 +758,9 @@ fn all_tests_planned(map_tests: &[TestInfo]) -> PlannedMutant {
 /// Build the map: baseline, sites, one workspace build with identity-only
 /// prologues, staged binaries, gates, and the recording run.
 pub fn build_map(cfg: &Config, paths: &Paths) -> Result<SiteMap> {
+    if cfg.language == crate::lang::Language::Go {
+        bail!("Go map support is not yet wired");
+    }
     info!(
         "Cargo feature selection: {}",
         serde_json::to_string(&cfg.cargo_features)?
@@ -911,6 +957,9 @@ fn build_map_with_failures(
     }
 
     let map = SiteMap {
+        language: Default::default(),
+        go_provenance: None,
+        go_runtime_targets: Vec::new(),
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
         cargo_profile: cfg.cargo_profile.clone(),
@@ -1022,10 +1071,25 @@ pub struct BuildReport {
 fn load_for_build(cfg: &Config, paths: &Paths) -> Result<(SiteMap, State, BuildReport)> {
     let map = SiteMap::load(paths)?
         .context("no map for this repository; run `cargo quicksilver map` first")?;
+    anyhow::ensure!(
+        cfg.language == map.language,
+        "map language differs from the selected language; run `quicksilver map` again"
+    );
+    if map.language == crate::lang::Language::Go {
+        let provenance = map
+            .go_provenance
+            .as_ref()
+            .context("Go map has no provenance; run `quicksilver map` again")?;
+        crate::lang::go::baseline::verify_config_pins(cfg, provenance)?;
+        anyhow::ensure!(
+            crate::worktree::head(&cfg.repo_root)? == map.commit,
+            "Go map is not for HEAD; run `quicksilver map` again"
+        );
+    }
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
-    let mut state = State::load(paths)?;
+    let mut state = State::load_for(paths, map.language)?;
     let reconciled = state.reconcile(&map);
     reconciled.report();
     let discarded_records = reconciled.dropped;
@@ -1160,7 +1224,11 @@ fn report_single_token_changes(source: &str, outcome: &CaptureOutcome) {
 
 /// Print a capture's dropped edits and problems. Returns false when the
 /// capture was rejected.
-fn check_capture(source: &str, outcome: &CaptureOutcome, report: &mut BuildReport) -> bool {
+pub(crate) fn check_capture(
+    source: &str,
+    outcome: &CaptureOutcome,
+    report: &mut BuildReport,
+) -> bool {
     for d in &outcome.dropped {
         eprintln!("  dropped: {d}");
     }
@@ -1178,7 +1246,7 @@ fn check_capture(source: &str, outcome: &CaptureOutcome, report: &mut BuildRepor
 }
 
 /// Record one capture's mutants as pending, and print what happened.
-fn record_capture(
+pub(crate) fn record_capture(
     state: &mut State,
     source: &str,
     outcome: CaptureOutcome,
@@ -1242,6 +1310,9 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
     let started = Instant::now();
     let _lock = StateLock::acquire(paths)?;
     let (map, mut state, mut report) = load_for_build(cfg, paths)?;
+    if cfg.language == crate::lang::Language::Go {
+        bail!("Go build support is not yet wired");
+    }
     let _target_lease = crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?;
     if !sources.from.is_empty() || sources.rebuild {
         let head = crate::worktree::head(&cfg.repo_root)?;
@@ -1441,7 +1512,10 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
                 index,
                 mutant_id: m.id.clone(),
                 return_kind: "edited".into(),
-                return_stmt: format!("return {}", e.body),
+                payload: crate::schema::SiteVariantPayload::RustReturn(format!(
+                    "return {}",
+                    e.body
+                )),
             });
             site.identity_variant = site.variants.len() as u32;
             activation
@@ -1827,13 +1901,26 @@ fn time_left(elapsed: f64, decided_cost: f64, total_cost: f64) -> Option<f64> {
 }
 
 /// Restore selected verdicts only when their actual staged executables remain.
+pub(crate) fn again_matches(verdict: &Verdict, again: &[crate::cli::AgainKind]) -> bool {
+    use crate::cli::AgainKind;
+    again.iter().any(|kind| match kind {
+        AgainKind::Timeouts => {
+            verdict.kind == VerdictKind::Timeout
+                || (verdict.kind == VerdictKind::Caught
+                    && verdict
+                        .message
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with(crate::types::TIMEOUT_PREFIX)))
+        }
+        AgainKind::Errored => verdict.kind == VerdictKind::Errored,
+    })
+}
 fn prepare_again(
     state: &mut State,
     paths: &Paths,
     only: &[String],
     again: &[crate::cli::AgainKind],
 ) -> usize {
-    use crate::cli::AgainKind;
     let binaries_exist = |dir: &Path| {
         std::fs::read_to_string(dir.join("manifest.json"))
             .ok()
@@ -1853,24 +1940,17 @@ fn prepare_again(
         let Status::Tested { verdict, built } = &r.status else {
             continue;
         };
-        let selected = again.iter().any(|kind| match kind {
-            AgainKind::Timeouts => {
-                verdict.kind == VerdictKind::Timeout
-                    || (verdict.kind == VerdictKind::Caught
-                        && verdict
-                            .message
-                            .as_deref()
-                            .is_some_and(|m| m.starts_with(crate::types::TIMEOUT_PREFIX)))
-            }
-            AgainKind::Errored => verdict.kind == VerdictKind::Errored,
-        });
-        if !selected {
+        if !again_matches(verdict, again) {
             continue;
         }
         r.status = match built {
             Some(b)
                 if b.generation == state.generation
-                    && binaries_exist(&generation_dir(paths, b.generation))
+                    && binaries_exist(&language_generation_dir(
+                        paths,
+                        b.generation,
+                        state.language,
+                    ))
                     && (!b.direct
                         || binaries_exist(&direct_dir(paths, b.generation, &r.mutant.id))) =>
             {
@@ -1901,12 +1981,66 @@ pub fn test(
     let _lock = StateLock::acquire(paths)?;
     let map = SiteMap::load(paths)?
         .context("no map in this scratch session; run `cargo quicksilver map` first")?;
+    anyhow::ensure!(
+        cfg.language == map.language,
+        "map language differs from the selected language; run `quicksilver map` again"
+    );
+    if map.language == crate::lang::Language::Go {
+        let provenance = map
+            .go_provenance
+            .as_ref()
+            .context("Go map has no provenance; run `quicksilver map` again")?;
+        crate::lang::go::baseline::verify_config_pins(cfg, provenance)?;
+        anyhow::ensure!(
+            crate::worktree::head(&cfg.repo_root)? == map.commit,
+            "Go map is not for HEAD; run `quicksilver map` again"
+        );
+    }
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
-    let mut state = State::load(paths)?;
+    let mut state = State::load_for(paths, map.language)?;
+    if map.language == crate::lang::Language::Go {
+        let provenance = map
+            .go_provenance
+            .as_ref()
+            .context("Go map has no provenance; run `quicksilver map` again")?;
+        anyhow::ensure!(
+            !State::path(paths).exists() || state.go_provenance.as_ref() == Some(provenance),
+            "Go state provenance differs from the map; run `quicksilver build --rebuild`"
+        );
+        let generations: BTreeSet<u32> = state
+            .records
+            .iter()
+            .filter(|r| only.is_empty() || only.iter().any(|id| r.mutant.id.starts_with(id)))
+            .filter_map(|r| match &r.status {
+                Status::Built { generation, .. } => Some(*generation),
+                Status::Tested {
+                    verdict,
+                    built: Some(built),
+                } if again_matches(verdict, again) => Some(built.generation),
+                _ => None,
+            })
+            .collect();
+        for generation in generations {
+            crate::lang::go::build::verify_generation_source(
+                &language_generation_dir(paths, generation, map.language),
+                &paths.main_tree(),
+                &map.prefix,
+                &map.commit,
+                &map.map_id,
+                generation,
+                provenance,
+                &map.go_runtime_targets,
+            )?;
+        }
+    }
     let reconciled = state.reconcile(&map);
-    let _target_lease = crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?;
+    let _target_lease = if map.language == crate::lang::Language::Go {
+        None
+    } else {
+        crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?
+    };
     let again_changed = prepare_again(&mut state, paths, only, again);
     if state
         .records
@@ -1914,7 +2048,7 @@ pub fn test(
         .any(|r| matches!(r.status, Status::Built { .. }))
     {
         crate::exec::test::validate_children(
-            &generation_dir(paths, state.generation),
+            &language_generation_dir(paths, state.generation, map.language),
             &map.worker.join("target"),
             _target_lease.is_some(),
         )?;
@@ -1943,7 +2077,7 @@ pub fn test(
         eprintln!("{pending} captured mutant(s) are not compiled yet; run `cargo quicksilver build` to test them");
     }
     let generation = state.generation;
-    let run_dir = generation_dir(paths, generation);
+    let run_dir = language_generation_dir(paths, generation, map.language);
     let set: Vec<BuiltMutant> = state
         .records
         .iter()
@@ -2355,6 +2489,9 @@ mod tests {
 
     fn map_of(map_id: &str, commit: &str, test_packages: &[&str]) -> SiteMap {
         SiteMap {
+            language: Default::default(),
+            go_provenance: None,
+            go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
             cargo_profile: Default::default(),
@@ -2428,6 +2565,8 @@ mod tests {
 
     fn state_for(map: &SiteMap) -> State {
         State {
+            language: map.language,
+            go_provenance: map.go_provenance.clone(),
             map_id: map.map_id.clone(),
             commit: map.commit.clone(),
             test_packages: map.test_packages.clone(),
@@ -2488,6 +2627,23 @@ mod tests {
                 (r.mutant.id.clone(), s)
             })
             .collect()
+    }
+
+    #[test]
+    fn go_provenance_drift_resets_retained_statuses() {
+        let mut map = map_of("same-map", "c1", &["p"]);
+        map.language = crate::lang::Language::Go;
+        map.go_provenance = Some(crate::lang::GoProvenance::default());
+        let fresh = State::fresh_for(crate::lang::Language::Go);
+        assert_eq!(fresh.language, crate::lang::Language::Go);
+        let mut state = state_for(&map);
+        map.go_provenance.as_mut().unwrap().go_version = "go1.changed".into();
+        state.reconcile(&map);
+        assert!(state
+            .records
+            .iter()
+            .all(|r| matches!(r.status, Status::Pending)));
+        assert_eq!(state.go_provenance, map.go_provenance);
     }
 
     #[test]

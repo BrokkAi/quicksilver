@@ -542,6 +542,10 @@ pub fn prepare_baseline(cfg: &Config, paths: &Paths, skip: bool) -> Result<Basel
             return Ok(existing);
         }
         return Ok(BaselineReport {
+            skipped_tests: Vec::new(),
+            language: None,
+            go_provenance: None,
+            build_invocations: None,
             mutation_target: cfg.mutation_target.clone(),
             cargo_features: cfg.cargo_features.clone(),
             cargo_profile: cfg.cargo_profile.clone(),
@@ -556,6 +560,10 @@ pub fn prepare_baseline(cfg: &Config, paths: &Paths, skip: bool) -> Result<Basel
     build_baseline(cfg, paths)?;
     let (suite_secs, tests, failures) = run_green_suite(cfg, paths)?;
     let report = BaselineReport {
+        skipped_tests: Vec::new(),
+        language: None,
+        go_provenance: None,
+        build_invocations: None,
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
         cargo_profile: cfg.cargo_profile.clone(),

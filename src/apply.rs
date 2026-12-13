@@ -64,6 +64,26 @@ pub fn apply(
     commit: &str,
     revert: bool,
 ) -> Result<Vec<String>> {
+    apply_for(
+        root,
+        worktree_root,
+        mutant,
+        commit,
+        revert,
+        crate::lang::Language::Rust,
+        None,
+    )
+}
+
+fn apply_for(
+    root: &Path,
+    worktree_root: &Path,
+    mutant: &EditedMutant,
+    commit: &str,
+    revert: bool,
+    language: crate::lang::Language,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
+) -> Result<Vec<String>> {
     require_checkout(root, worktree_root)?;
     ensure!(
         !mutant.edits.is_empty(),
@@ -86,8 +106,9 @@ pub fn apply(
             );
         }
         let file = files.get_mut(&path).unwrap();
-        let functions = crate::locate::functions_named(&file.original, &edit.fqn)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let functions =
+            crate::locate::functions_named_for(&file.original, &edit.fqn, language, helper)
+                .with_context(|| format!("parse {}", path.display()))?;
         ensure!(
             !functions.is_empty(),
             "{}: no function named {}",
@@ -182,10 +203,20 @@ struct RevertGuard<'a> {
     mutant: &'a EditedMutant,
     commit: &'a str,
     armed: bool,
+    language: crate::lang::Language,
+    helper: Option<&'a crate::lang::go::helper::GoHelper>,
 }
 impl RevertGuard<'_> {
     fn restore(&mut self) -> Result<()> {
-        let messages = apply(self.root, self.managed, self.mutant, self.commit, true)?;
+        let messages = apply_for(
+            self.root,
+            self.managed,
+            self.mutant,
+            self.commit,
+            true,
+            self.language,
+            self.helper,
+        )?;
         self.armed = false;
         for message in messages {
             println!("{message}");
@@ -225,15 +256,37 @@ pub fn prove(
     commit: &str,
     argv: &[String],
 ) -> Result<(i32, String)> {
+    prove_for(
+        root,
+        managed,
+        mutant,
+        commit,
+        argv,
+        crate::lang::Language::Rust,
+        None,
+    )
+}
+
+fn prove_for(
+    root: &Path,
+    managed: &Path,
+    mutant: &EditedMutant,
+    commit: &str,
+    argv: &[String],
+    language: crate::lang::Language,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
+) -> Result<(i32, String)> {
     ensure!(!argv.is_empty(), "prove requires a command after --");
     let stop = crate::engine::install_ctrlc();
-    let messages = apply(root, managed, mutant, commit, false)?;
+    let messages = apply_for(root, managed, mutant, commit, false, language, helper)?;
     let mut guard = RevertGuard {
         root,
         managed,
         mutant,
         commit,
         armed: true,
+        language,
+        helper,
     };
     for message in messages {
         println!("{message}");
@@ -281,16 +334,27 @@ pub fn prove(
 pub fn run_apply(common: &CommonOpts, args: ApplyArgs) -> Result<i32> {
     let (cfg, _) = crate::engine::config_from_cli(common, ConfigExtras::default())?;
     require_checkout(&cfg.repo_root, &cfg.worktree_root)?;
-    let state = State::load(&cfg.paths())?;
+    let state = State::load_for(&cfg.paths(), cfg.language)?;
+    ensure!(
+        state.language == cfg.language,
+        "state language differs from selected language"
+    );
     state.mutation_target.require_match(&cfg.mutation_target)?;
     let mutant = resolve_mutant(&state, &args.id)?;
-    crate::production::require_physical_target(&cfg, mutant)?;
-    for message in apply(
+    let helper = if cfg.language == crate::lang::Language::Go {
+        Some(crate::lang::go::helper::GoHelper::for_config(&cfg)?)
+    } else {
+        crate::production::require_physical_target(&cfg, mutant)?;
+        None
+    };
+    for message in apply_for(
         &cfg.repo_root,
         &cfg.worktree_root,
         mutant,
         &state.commit,
         args.revert,
+        cfg.language,
+        helper.as_ref(),
     )? {
         println!("{message}");
     }
@@ -302,18 +366,29 @@ pub fn run_prove(common: &CommonOpts, args: ProveArgs) -> Result<i32> {
     let result = (|| {
         let (cfg, _) = crate::engine::config_from_cli(common, ConfigExtras::default())?;
         require_checkout(&cfg.repo_root, &cfg.worktree_root)?;
-        let state = State::load(&cfg.paths())?;
+        let state = State::load_for(&cfg.paths(), cfg.language)?;
+        ensure!(
+            state.language == cfg.language,
+            "state language differs from selected language"
+        );
         state.cargo_features.require_match(&cfg.cargo_features)?;
         state.cargo_profile.require_match(&cfg.cargo_profile)?;
         state.mutation_target.require_match(&cfg.mutation_target)?;
         let mutant = resolve_mutant(&state, &args.id)?;
-        crate::production::require_physical_target(&cfg, mutant)?;
-        prove(
+        let helper = if cfg.language == crate::lang::Language::Go {
+            Some(crate::lang::go::helper::GoHelper::for_config(&cfg)?)
+        } else {
+            crate::production::require_physical_target(&cfg, mutant)?;
+            None
+        };
+        prove_for(
             &cfg.repo_root,
             &cfg.worktree_root,
             mutant,
             &state.commit,
             &args.command,
+            cfg.language,
+            helper.as_ref(),
         )
     })();
     match result {
@@ -575,6 +650,8 @@ mod tests {
                 mutant: &m,
                 commit: "abc",
                 armed: true,
+                language: crate::lang::Language::Rust,
+                helper: None,
             };
             panic!("command setup panicked");
         });

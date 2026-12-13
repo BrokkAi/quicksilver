@@ -14,6 +14,43 @@ impl Located {
     pub(crate) fn matches(&self, fqn: &str) -> bool {
         fqn == self.name || fqn.ends_with(&format!(".{}", self.name))
     }
+    pub(crate) fn matches_for(&self, fqn: &str, language: crate::lang::Language) -> bool {
+        if language == crate::lang::Language::Go {
+            fqn == self.name
+                || fqn
+                    .strip_suffix(&self.name)
+                    .is_some_and(|p| p.ends_with("::"))
+        } else {
+            self.matches(fqn)
+        }
+    }
+}
+
+pub(crate) fn functions_for(
+    source: &str,
+    language: crate::lang::Language,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
+) -> Result<Vec<Located>> {
+    match language {
+        crate::lang::Language::Rust => functions(source),
+        crate::lang::Language::Go => helper
+            .ok_or_else(|| anyhow::anyhow!("missing Go helper"))?
+            .locate_all(source),
+    }
+}
+
+pub(crate) fn functions_named_for(
+    source: &str,
+    fqn: &str,
+    language: crate::lang::Language,
+    helper: Option<&crate::lang::go::helper::GoHelper>,
+) -> Result<Vec<Located>> {
+    match language {
+        crate::lang::Language::Rust => functions_named(source, fqn),
+        crate::lang::Language::Go => helper
+            .ok_or_else(|| anyhow::anyhow!("missing Go helper"))?
+            .locate(source, fqn),
+    }
 }
 
 pub fn functions_named(source: &str, fqn: &str) -> Result<Vec<Located>> {

@@ -1,4 +1,7 @@
-use crate::exec::process::{run_exact_capture_output_with_env, run_exact_with_env, RunStatus};
+use crate::exec::process::{
+    run_exact_capture_output_with_env, run_exact_with_env, run_go_exact_with_env, RunStatus,
+    TestExecKind,
+};
 use crate::types::{Outcome, PlannedMutant, TestObservation, TestVerdict};
 use crate::util::duration_from_secs;
 use anyhow::Result;
@@ -11,6 +14,12 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BinariesManifest {
+    #[serde(default)]
+    pub language: crate::lang::Language,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
     #[serde(default)]
     pub cargo_profile: crate::cargo_profile::CargoProfile,
     /// Version 1 records ordinary child outputs as well as test harnesses.
@@ -45,13 +54,24 @@ pub(crate) fn validate_children(run_dir: &Path, target: &Path, required: bool) -
     anyhow::ensure!(!required || manifest.artifact_schema >= 1,
         "this generation predates child executable identity tracking; run `cargo quicksilver build --rebuild` before testing");
     for child in &manifest.children {
-        let in_view = target
+        let child_path =
+            if manifest.language == crate::lang::Language::Go && child.path.is_relative() {
+                run_dir.join(&child.path)
+            } else {
+                child.path.clone()
+            };
+        let root = if manifest.language == crate::lang::Language::Go {
+            run_dir
+        } else {
+            target
+        };
+        let in_view = root
             .canonicalize()
             .ok()
-            .zip(child.path.canonicalize().ok())
+            .zip(child_path.canonicalize().ok())
             .is_some_and(|(view, path)| path.starts_with(view));
         let actual = in_view
-            .then(|| crate::util::sha256_file(&child.path).ok())
+            .then(|| crate::util::sha256_file(&child_path).ok())
             .flatten();
         anyhow::ensure!(actual.as_deref() == Some(child.sha256.as_str()),
             "child executable from this generation is missing or changed: {}; run `cargo quicksilver build --rebuild` before testing (direct CLI variants require `prove` when their child differs from the shared generation)", child.path.display());
@@ -118,11 +138,13 @@ pub struct RunSpec {
     pub timeout: Duration,
     pub env: Vec<(String, String)>,
     pub capture: bool,
+    pub kind: TestExecKind,
 }
 
 /// A manifest test joined with the green duration from the plan.
 #[derive(Debug, Clone)]
 struct ResolvedTest {
+    kind: TestExecKind,
     id: String,
     name: String,
     binary: PathBuf,
@@ -350,6 +372,26 @@ pub fn run_mutant_tests_against(
         let spec = &spec;
         // libtest prints a failing test's panic and output on stdout, so a
         // confirmation run keeps stdout as well as stderr.
+        if let TestExecKind::GoTest { short, .. } = spec.kind {
+            let (outcome, wall, cpu, output) = run_go_exact_with_env(
+                &spec.binary,
+                &spec.test_name,
+                &spec.cwd,
+                spec.timeout,
+                &spec.env,
+                short,
+            )?;
+            use crate::lang::go::test_run::GoTestOutcome;
+            let status = match outcome {
+                GoTestOutcome::Passed => RunStatus::Passed,
+                GoTestOutcome::Failed => RunStatus::Failed,
+                GoTestOutcome::Crash { code, signal } => RunStatus::Error { code, signal },
+                GoTestOutcome::Timeout => RunStatus::Timeout,
+                GoTestOutcome::Skipped => RunStatus::Skipped,
+                GoTestOutcome::HarnessFault { .. } => RunStatus::HarnessFault,
+            };
+            return Ok((status, wall, cpu, output));
+        }
         if spec.capture {
             run_exact_capture_output_with_env(
                 &spec.binary,
@@ -436,7 +478,7 @@ pub fn record_site_hits(
     let dir = run_dir.join("site-hits");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
-    Ok(record_all(&tests, &dir, policy, jobs, progress))
+    record_all(&tests, &dir, policy, jobs, progress)
 }
 
 /// A recording run that times out gets one more run with this many times
@@ -452,7 +494,7 @@ fn record_all(
     policy: &TestRunPolicy,
     jobs: usize,
     progress: Option<&crate::progress::Progress>,
-) -> SiteRecording {
+) -> Result<SiteRecording> {
     let started = Instant::now();
     let budget = |t: &ResolvedTest| {
         with_minimum(
@@ -504,6 +546,9 @@ fn record_all(
                 recording.secs_by_test.insert(key.clone(), secs);
                 recording.sites_by_test.insert(key, sites);
             }
+            Err((RecordFailure::Fatal(why), output)) => {
+                anyhow::bail!("Go site recording {}: {why}: {output}", t.name)
+            }
             Err((why, output)) => {
                 if !output.trim().is_empty() {
                     recording
@@ -515,7 +560,7 @@ fn record_all(
         }
     }
     recording.not_green.sort();
-    recording
+    Ok(recording)
 }
 
 /// Lines of a not-green test's output kept in the map, and bytes at most.
@@ -595,13 +640,14 @@ fn record_pass(
 enum RecordFailure {
     TimedOut(Duration),
     Other(String),
+    Fatal(String),
 }
 
 impl std::fmt::Display for RecordFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RecordFailure::TimedOut(after) => f.write_str(&RunStatus::Timeout.describe(*after)),
-            RecordFailure::Other(why) => f.write_str(why),
+            RecordFailure::Other(why) | RecordFailure::Fatal(why) => f.write_str(why),
         }
     }
 }
@@ -621,9 +667,31 @@ fn record_one(t: &ResolvedTest, index: usize, dir: &Path, timeout: Duration) -> 
             path.to_string_lossy().into_owned(),
         )],
     );
-    let (status, elapsed, cpu, output) =
-        run_exact_capture_output_with_env(&t.binary, &t.name, &t.cwd, timeout, &env)
-            .map_err(|err| other(format!("{err:#}")))?;
+    let (status, elapsed, cpu, output) = match t.kind {
+        TestExecKind::RustLibtest => {
+            run_exact_capture_output_with_env(&t.binary, &t.name, &t.cwd, timeout, &env)
+                .map_err(|err| other(format!("{err:#}")))?
+        }
+        TestExecKind::GoTest { short, .. } => {
+            let (result, elapsed, cpu, output) =
+                run_go_exact_with_env(&t.binary, &t.name, &t.cwd, timeout, &env, short)
+                    .map_err(|err| (RecordFailure::Fatal(format!("{err:#}")), String::new()))?;
+            use crate::lang::go::test_run::GoTestOutcome;
+            let status = match result {
+                GoTestOutcome::Passed => RunStatus::Passed,
+                GoTestOutcome::Failed => RunStatus::Failed,
+                GoTestOutcome::Crash { code, signal } => RunStatus::Error { code, signal },
+                GoTestOutcome::Timeout => RunStatus::Timeout,
+                GoTestOutcome::Skipped => {
+                    return Err((RecordFailure::Fatal("skipped".into()), output))
+                }
+                GoTestOutcome::HarnessFault { reason } => {
+                    return Err((RecordFailure::Fatal(reason), output))
+                }
+            };
+            (status, elapsed, cpu, output)
+        }
+    };
     let secs = elapsed.as_secs_f64();
     let failed = |why: RecordFailure| Err((why, output.clone()));
     match status {
@@ -638,14 +706,45 @@ fn record_one(t: &ResolvedTest, index: usize, dir: &Path, timeout: Duration) -> 
             )))
         }
         RunStatus::Timeout => return failed(RecordFailure::TimedOut(timeout)),
+        RunStatus::Skipped | RunStatus::HarnessFault => {
+            return failed(RecordFailure::Fatal(status.describe(elapsed)))
+        }
     }
-    let text = fs::read_to_string(&path)
-        .map_err(|err| other(format!("read {}: {err}", path.display())))?;
-    Ok((
-        text.lines().filter_map(|l| l.trim().parse().ok()).collect(),
-        secs,
-        cpu,
-    ))
+    let text = fs::read_to_string(&path).map_err(|err| {
+        let message = format!("read {}: {err}", path.display());
+        if matches!(t.kind, TestExecKind::GoTest { .. }) {
+            (RecordFailure::Fatal(message), String::new())
+        } else {
+            other(message)
+        }
+    })?;
+    let sites = if matches!(t.kind, TestExecKind::GoTest { .. }) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err((
+                RecordFailure::Fatal("truncated site recording".into()),
+                String::new(),
+            ));
+        }
+        text.lines()
+            .map(|line| {
+                if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((
+                        RecordFailure::Fatal(format!("malformed site recording: {line:?}")),
+                        String::new(),
+                    ));
+                }
+                line.parse::<u32>().map_err(|err| {
+                    (
+                        RecordFailure::Fatal(format!("invalid site recording {line:?}: {err}")),
+                        String::new(),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        text.lines().filter_map(|l| l.trim().parse().ok()).collect()
+    };
+    Ok((sites, secs, cpu))
 }
 
 fn resolve_tests(
@@ -660,6 +759,12 @@ fn resolve_tests(
     // name (`test_parse` in tests/test_version.rs and tests/test_identifier.rs);
     // a name match must never shadow a later exact id match.
     let find = |want: &crate::types::TestInfo| -> Option<&ManifestTest> {
+        if manifest.language == crate::lang::Language::Go {
+            return manifest
+                .tests
+                .iter()
+                .find(|t| t.id == want.id && t.package == want.package);
+        }
         (!want.id.is_empty())
             .then(|| manifest.tests.iter().find(|t| t.id == want.id))
             .flatten()
@@ -672,17 +777,30 @@ fn resolve_tests(
             .or_else(|| manifest.tests.iter().find(|t| t.name == want.name))
     };
     let tests: Vec<&ManifestTest> = if planned.tests.is_empty() {
-        manifest.tests.iter().collect()
+        if manifest.language == crate::lang::Language::Go {
+            Vec::new()
+        } else {
+            manifest.tests.iter().collect()
+        }
     } else {
         let mut picked: Vec<&ManifestTest> = Vec::new();
-        for t in planned.tests.iter().filter_map(find) {
+        for wanted in &planned.tests {
+            let Some(t) = find(wanted) else {
+                anyhow::ensure!(
+                    manifest.language != crate::lang::Language::Go,
+                    "Go manifest is missing test {} in package {}",
+                    wanted.id,
+                    wanted.package
+                );
+                continue;
+            };
             if !picked.iter().any(|p| std::ptr::eq(*p, t)) {
                 picked.push(t);
             }
         }
         picked
     };
-    let tests = if tests.is_empty() {
+    let tests = if tests.is_empty() && manifest.language != crate::lang::Language::Go {
         manifest.tests.iter().collect::<Vec<_>>()
     } else {
         tests
@@ -702,13 +820,25 @@ fn resolve_tests(
                 tree_root.join(&t.cwd_rel)
             };
             ResolvedTest {
+                kind: if manifest.language == crate::lang::Language::Go {
+                    TestExecKind::GoTest {
+                        short: manifest.go_provenance.as_ref().is_some_and(|p| p.short),
+                        race: manifest.go_provenance.as_ref().is_some_and(|p| p.race),
+                    }
+                } else {
+                    TestExecKind::RustLibtest
+                },
                 cpu_secs: baseline
                     .map(|p| p.cpu_secs.unwrap_or(p.duration_secs))
                     .unwrap_or(0.001),
                 id: t.id.clone(),
                 name: t.name.clone(),
                 binary: run_dir.join(&t.binary),
-                env: nextest_like_env(&manifest, &t.package, &cwd),
+                env: if manifest.language == crate::lang::Language::Go {
+                    Vec::new()
+                } else {
+                    nextest_like_env(&manifest, &t.package, &cwd)
+                },
                 cwd,
                 duration_secs: planned
                     .tests
@@ -787,9 +917,26 @@ where
             observations.push(observation(t, TestVerdict::Passed, first_secs));
             continue;
         }
+        if matches!(first, RunStatus::Skipped | RunStatus::HarnessFault) {
+            let outcome = Outcome::errored(
+                planned.mutant.clone(),
+                t.name.clone(),
+                first.describe(first_secs),
+            );
+            observations.push(observation(t, TestVerdict::Infrastructure, first_secs));
+            if !complete_vector {
+                return Ok(ObservedRun {
+                    outcome,
+                    observations,
+                    complete: false,
+                });
+            }
+            decisive.get_or_insert(outcome);
+            continue;
+        }
         if !policy.confirm {
             let outcome = match first {
-                RunStatus::Passed => unreachable!(),
+                RunStatus::Passed | RunStatus::Skipped | RunStatus::HarnessFault => unreachable!(),
                 RunStatus::Failed => Outcome::caught(planned.mutant.clone(), t.name.clone()),
                 RunStatus::Error { .. } => Outcome::errored(
                     planned.mutant.clone(),
@@ -953,6 +1100,13 @@ where
         retry_secs.as_secs_f64(),
         tail(&retry_err, MESSAGE_TAIL)
     );
+    if matches!(retry, RunStatus::Skipped | RunStatus::HarnessFault) {
+        return Ok(Step::Done(Outcome::errored(
+            planned.mutant.clone(),
+            t.name.clone(),
+            retry.describe(retry_secs),
+        )));
+    }
     if retry == RunStatus::Passed {
         tracing::info!(
             "confirm {}: flake (first {:?}, retry passed with mutant active); next test",
@@ -969,6 +1123,25 @@ where
         null_secs.as_secs_f64(),
         tail(&null_err, MESSAGE_TAIL)
     );
+    if null == RunStatus::HarnessFault {
+        return Ok(Step::Done(Outcome::errored(
+            planned.mutant.clone(),
+            t.name.clone(),
+            format!(
+                "{}: {}",
+                null.describe(null_secs),
+                tail(&null_err, MESSAGE_TAIL)
+            ),
+        )));
+    }
+    if null == RunStatus::Skipped {
+        return Ok(Step::Skip(InfraSkip {
+            test: t.name.clone(),
+            id: t.id.clone(),
+            reason: null.describe(null_secs),
+            output: tail(&null_err, MESSAGE_TAIL),
+        }));
+    }
     // Every selected test was green when recorded. A single null failure
     // under load is not enough to discard that evidence.
     if null != RunStatus::Passed {
@@ -982,16 +1155,30 @@ where
             null.describe(null_secs)
         );
     }
+    if null == RunStatus::HarnessFault {
+        return Ok(Step::Done(Outcome::errored(
+            planned.mutant.clone(),
+            t.name.clone(),
+            format!(
+                "{}: {}",
+                null.describe(null_secs),
+                tail(&null_err, MESSAGE_TAIL)
+            ),
+        )));
+    }
     if null == RunStatus::Passed {
         if first == RunStatus::Failed || retry == RunStatus::Failed {
             tracing::info!(
                 "confirm {}: CAUGHT (fails with mutant, passes without)",
                 t.name
             );
-            return Ok(Step::Done(Outcome::caught(
-                planned.mutant.clone(),
-                t.name.clone(),
-            )));
+            let mut outcome = Outcome::caught(planned.mutant.clone(), t.name.clone());
+            if matches!(t.kind, TestExecKind::GoTest { race: true, .. })
+                && !retry_err.trim().is_empty()
+            {
+                outcome.message = Some(tail(&retry_err, MESSAGE_TAIL));
+            }
+            return Ok(Step::Done(outcome));
         }
         let crash = if matches!(first, RunStatus::Error { .. }) {
             first
@@ -1070,6 +1257,7 @@ where
     let (again, wall, cpu, _) = run(&spec_for(t, retry_budget, extra_env, true))?;
     match again {
         RunStatus::Passed => Ok(Step::Next),
+        RunStatus::Skipped | RunStatus::HarnessFault => Ok(Step::Done(Outcome::errored(planned.mutant.clone(), t.name.clone(), again.describe(wall)))),
         RunStatus::Failed | RunStatus::Error { .. } =>
             confirm_failure(planned, t, again, retry_budget, extra_env, run),
         RunStatus::Timeout if cpu >= threshold => Ok(runaway(cpu)),
@@ -1107,6 +1295,7 @@ fn spec_for(
         timeout,
         env: test_env(t, env),
         capture,
+        kind: t.kind,
     }
 }
 
@@ -1155,6 +1344,185 @@ pub fn test_timeout_scaled(duration_secs: f64, floor: Duration, slowdown: f64) -
 mod tests {
     use super::*;
     use crate::types::{Mutant, VerdictKind};
+
+    #[cfg(unix)]
+    fn retry_script_busy<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        for _ in 0..20 {
+            match operation() {
+                Err(err) if format!("{err:#}").contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        operation()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_recording_skip_aborts_instead_of_marking_not_green() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("testbin");
+        let mut file = fs::File::create(&binary).unwrap();
+        file.write_all(
+            b"#!/bin/sh\nprintf '\\026=== RUN   TestX\\n\\026--- SKIP: TestX (0.00s)\\n'\n",
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let test = ResolvedTest {
+            id: "pkg::TestX".into(),
+            name: "TestX".into(),
+            kind: TestExecKind::GoTest {
+                short: false,
+                race: false,
+            },
+            binary,
+            cwd: dir.path().to_path_buf(),
+            duration_secs: 1.0,
+            cpu_secs: 0.1,
+            env: Vec::new(),
+        };
+        let policy = TestRunPolicy {
+            floor: Duration::from_secs(2),
+            slowdown: 1.0,
+            confirm: true,
+            unusable: Default::default(),
+        };
+        let error = retry_script_busy(|| {
+            record_all(std::slice::from_ref(&test), dir.path(), &policy, 1, None)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("skipped"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_recording_rejects_corrupt_site_data() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("testbin");
+        let mut file = fs::File::create(&binary).unwrap();
+        file.write_all(b"#!/bin/sh\nprintf '123\\ncorrupt\\n' > \"$QS_RECORD_SITES\"\nprintf '\\026=== RUN   TestX\\n\\026--- PASS: TestX (0.00s)\\n'\n").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let test = ResolvedTest {
+            id: "pkg::TestX".into(),
+            name: "TestX".into(),
+            kind: TestExecKind::GoTest {
+                short: false,
+                race: false,
+            },
+            binary,
+            cwd: dir.path().to_path_buf(),
+            duration_secs: 1.0,
+            cpu_secs: 0.1,
+            env: Vec::new(),
+        };
+        let policy = TestRunPolicy {
+            floor: Duration::from_secs(2),
+            slowdown: 1.0,
+            confirm: true,
+            unusable: Default::default(),
+        };
+        let error = retry_script_busy(|| {
+            record_all(std::slice::from_ref(&test), dir.path(), &policy, 1, None)
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("malformed site recording"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn go_nonconfirmable_results_do_not_kill_or_memo_mutant_skips() {
+        let tests = fake_tests(&["TestX"]);
+        for status in [RunStatus::Skipped, RunStatus::HarnessFault] {
+            let (first, calls) = drive(true, &tests, &[(status, 0.1, "")]);
+            assert_eq!(first.kind, VerdictKind::Errored);
+            assert_eq!(calls.len(), 1);
+            let (retry, calls) = drive(
+                true,
+                &tests,
+                &[(RunStatus::Failed, 0.1, ""), (status, 0.1, "")],
+            );
+            assert_eq!(retry.kind, VerdictKind::Errored);
+            assert_eq!(calls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn go_null_skip_is_memoized_but_null_harness_fault_is_not() {
+        let tests = fake_tests(&["TestX"]);
+        for status in [RunStatus::Skipped, RunStatus::HarnessFault] {
+            let policy = TestRunPolicy {
+                floor: Duration::from_secs(1),
+                slowdown: 1.0,
+                confirm: true,
+                unusable: Default::default(),
+            };
+            let (outcome, calls) = drive_with(
+                &policy,
+                &tests,
+                &[
+                    (RunStatus::Failed, 0.1, 0.0, ""),
+                    (RunStatus::Failed, 0.1, 0.0, ""),
+                    (status, 0.1, 0.0, ""),
+                ],
+            );
+            assert_eq!(outcome.kind, VerdictKind::Errored);
+            assert_eq!(calls.len(), 3);
+            assert_eq!(
+                policy.unusable.get(&tests[0]).is_some(),
+                status == RunStatus::Skipped
+            );
+        }
+    }
+
+    #[test]
+    fn go_manifest_requires_id_and_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = BinariesManifest {
+            language: crate::lang::Language::Go,
+            tests: vec![ManifestTest {
+                id: "pkg::TestX".into(),
+                package: "different".into(),
+                name: "TestX".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let planned = PlannedMutant {
+            mutant: fake_mutant(),
+            tests: vec![crate::types::TestInfo {
+                id: "pkg::TestX".into(),
+                name: "TestX".into(),
+                package: "pkg".into(),
+                binary_id: String::new(),
+                binary_name: String::new(),
+                binary_rel: String::new(),
+                cwd_rel: String::new(),
+                duration_secs: 0.1,
+                cpu_secs: None,
+            }],
+            estimated_cost_secs: 0.0,
+        };
+        assert!(resolve_tests(&planned, dir.path(), dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("missing test"));
+    }
 
     #[test]
     fn timeout_uses_this_test_not_the_selection_sum() {
@@ -1297,6 +1665,7 @@ mod tests {
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             ResolvedTest {
+                kind: TestExecKind::RustLibtest,
                 id: format!("bin::{name}"),
                 name: name.into(),
                 binary: path,
@@ -1321,7 +1690,7 @@ mod tests {
             confirm: false,
             unusable: Default::default(),
         };
-        let recording = record_all(&tests, &hits, &policy, 2, None);
+        let recording = retry_script_busy(|| record_all(&tests, &hits, &policy, 2, None)).unwrap();
         assert!(
             recording.sites_by_test.contains_key("bin::slow_once"),
             "{recording:?}"
@@ -1355,6 +1724,7 @@ mod tests {
         names
             .iter()
             .map(|n| ResolvedTest {
+                kind: TestExecKind::RustLibtest,
                 id: format!("id-{n}"),
                 name: (*n).into(),
                 binary: PathBuf::from("/bin/true"),

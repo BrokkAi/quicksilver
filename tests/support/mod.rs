@@ -88,6 +88,8 @@ pub fn cfg_for(repo: &Path) -> cargo_quicksilver::config::Config {
     use std::collections::BTreeMap;
     let git = cargo_quicksilver::worktree::repo_of(repo).expect("fixture is a git repository");
     Config {
+        language: cargo_quicksilver::lang::Language::Rust,
+        go: Default::default(),
         mutation_target: Default::default(),
         cargo_features: Default::default(),
         cargo_profile: Default::default(),

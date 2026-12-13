@@ -51,6 +51,15 @@ pub(crate) fn prepare_outcomes(
     resume: bool,
 ) -> Result<Vec<Outcome>> {
     let provenance = path.with_extension("profile.json");
+    let go_sidecar = path.with_extension("go.json");
+    if resume && path.is_file() {
+        anyhow::ensure!(
+            !go_sidecar.is_file(),
+            "saved outcomes belong to Go; start a new run without --resume"
+        );
+    } else if go_sidecar.is_file() {
+        fs::remove_file(&go_sidecar)?;
+    }
     let outcomes = if resume && path.is_file() {
         let prior: crate::cargo_profile::CargoProfile = if provenance.is_file() {
             serde_json::from_slice(&fs::read(&provenance)?)?
@@ -70,9 +79,71 @@ pub(crate) fn prepare_outcomes(
     Ok(outcomes)
 }
 
+/// Bind Go built-in outcomes to their canonical provenance in a separate sidecar.
+pub(crate) fn prepare_go_outcomes(
+    path: &std::path::Path,
+    provenance: &crate::lang::GoProvenance,
+    commit: &str,
+    candidate_digest: &str,
+    resume: bool,
+) -> Result<Vec<Outcome>> {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+    struct GoRunIdentity {
+        commit: String,
+        provenance: crate::lang::GoProvenance,
+        candidate_digest: String,
+    }
+    let current = GoRunIdentity {
+        commit: commit.to_owned(),
+        provenance: provenance.clone(),
+        candidate_digest: candidate_digest.to_owned(),
+    };
+    let sidecar = path.with_extension("go.json");
+    let outcomes = if resume && (path.is_file() || sidecar.is_file()) {
+        anyhow::ensure!(
+            sidecar.is_file(),
+            "Go outcomes have no provenance; start a new run without --resume"
+        );
+        let bytes = fs::read(&sidecar)?;
+        let prior: GoRunIdentity = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            prior == current,
+            "Go commit, provenance, or candidate set differs from saved outcomes; start a new run without --resume"
+        );
+        load_resume(path)?
+    } else {
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+        Vec::new()
+    };
+    crate::util::write_atomic(&sidecar, serde_json::to_vec(&current)?)?;
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_resume_pins_commit_provenance_and_candidate_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("outcomes.jsonl");
+        let provenance = crate::lang::GoProvenance::default();
+        prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-a", false).unwrap();
+        assert!(prepare_go_outcomes(&path, &provenance, "commit-b", "candidates-a", true).is_err());
+        fs::write(&path, "").unwrap();
+        assert!(prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-a", true).is_ok());
+        let prior = fs::read(path.with_extension("go.json")).unwrap();
+        assert!(prepare_go_outcomes(&path, &provenance, "commit-b", "candidates-a", true).is_err());
+        assert!(prepare_go_outcomes(&path, &provenance, "commit-a", "candidates-b", true).is_err());
+        let changed = crate::lang::GoProvenance {
+            short: true,
+            ..provenance
+        };
+        assert!(prepare_go_outcomes(&path, &changed, "commit-a", "candidates-a", true).is_err());
+        assert_eq!(prior, fs::read(path.with_extension("go.json")).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+    }
     #[test]
     fn run_resume_refuses_profile_drift_without_relabeling_old_verdicts() {
         let tmp = tempfile::tempdir().unwrap();

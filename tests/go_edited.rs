@@ -1,0 +1,1277 @@
+use std::process::Command;
+
+#[test]
+fn clean_removes_only_go_workspace_without_mbx() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("go.mod"), "module example.com/test\n\ngo 1.20\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "go.mod"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let managed = root.join(".git/quicksilver-go/root");
+    std::fs::create_dir_all(&managed).unwrap();
+    let worker = managed.join("main");
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        worker.to_str().unwrap(),
+        "HEAD",
+    ]);
+    std::fs::write(managed.join("orphan"), "stale").unwrap();
+    let rust = root.join(".git/quicksilver");
+    std::fs::create_dir_all(&rust).unwrap();
+    std::fs::write(rust.join("keep"), "rust").unwrap();
+    let sentinels = root.join("sentinels");
+    std::fs::create_dir(&sentinels).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = sentinels.join("mbx");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexit 1\n",
+                root.join("mbx-called").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(sentinels).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .arg("clean")
+        .current_dir(root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!managed.exists());
+    assert!(root.join(".git/quicksilver-go/.locks/root.lock").is_file());
+    assert!(rust.join("keep").is_file());
+    assert!(!root.join("mbx-called").exists());
+    let listing = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&listing.stdout).contains(worker.to_str().unwrap()));
+}
+
+#[allow(dead_code)]
+mod support;
+
+#[test]
+fn go_baseline_cache_and_attempt_publication() {
+    use cargo_quicksilver::{
+        lang::{
+            go::{
+                baseline::{prepare_go_baseline, verify_config_pins},
+                build::{compile_test_attempt, compute_source_digest, verify_generation_source},
+            },
+            Language,
+        },
+        worktree,
+    };
+    use std::collections::BTreeMap;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/sample\n\ngo 1.20\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sample.go"),
+        "package sample\nfunc Value() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("sample_test.go"), "package sample\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"wrong\") } }\nfunc TestSkip(t *testing.T) { t.Skip(\"skip\") }\n").unwrap();
+    for dir in ["foo", "foo/v2"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(
+            root.join(dir).join("foo.go"),
+            "package foo\nfunc Value() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(dir).join("foo_test.go"),
+            "package foo\nimport \"testing\"\nfunc TestFoo(t *testing.T) {}\n",
+        )
+        .unwrap();
+    }
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let repo = worktree::repo_of(root).unwrap();
+    let mut cfg = support::cfg_for(root);
+    cfg.language = Language::Go;
+    cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
+    let paths = cfg.paths();
+    let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
+    let (ctx, mut report) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert_eq!(report.tests.len(), 3);
+    assert_eq!(report.skipped_tests.len(), 1);
+    assert!(report.tests[0].duration_secs > 0.0);
+    assert!(report.tests[0].cpu_secs.is_some());
+    report.suite_secs = 12345.0;
+    cargo_quicksilver::baseline::write_baseline_report(&paths, &report).unwrap();
+    let (_, cached) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert_eq!(cached.suite_secs, 12345.0);
+    cfg.go.short = true;
+    let (_, rebuilt) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert_ne!(rebuilt.suite_secs, 12345.0);
+    cfg.go.tags.push("example".into());
+    let (ctx2, _) = prepare_go_baseline(&cfg, &paths, &lock).unwrap();
+    assert_ne!(ctx.provenance, ctx2.provenance);
+    verify_config_pins(&cfg, &ctx2.provenance).unwrap();
+    let mut drifted = cfg.clone();
+    drifted.go.short = false;
+    assert!(verify_config_pins(&drifted, &ctx2.provenance)
+        .unwrap_err()
+        .to_string()
+        .contains("quicksilver map"));
+    let names = BTreeMap::from([(
+        "example.com/sample".to_string(),
+        vec!["TestValue".to_string()],
+    )]);
+    let worker = paths.main_tree();
+    let attempt = compile_test_attempt(
+        &paths.session,
+        &worker,
+        &cfg.prefix,
+        &ctx2.env,
+        &cfg.go,
+        &ctx2.packages,
+        &names,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    assert!(attempt.manifest.tests[0].binary.starts_with("bins/"));
+    assert_eq!(
+        std::fs::read_dir(attempt.attempt_dir.join("bins"))
+            .unwrap()
+            .count(),
+        3
+    );
+    let disk: cargo_quicksilver::exec::test::BinariesManifest =
+        serde_json::from_slice(&std::fs::read(attempt.attempt_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(disk.tests[0].binary, attempt.manifest.tests[0].binary);
+    let digest = compute_source_digest(
+        &worker,
+        &cfg.prefix,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(Some(&digest), disk.source_digest.as_ref());
+    assert_ne!(
+        digest,
+        compute_source_digest(
+            &worker,
+            &cfg.prefix,
+            &ctx2.provenance.commit,
+            "map",
+            8,
+            &ctx2.provenance,
+            &[]
+        )
+        .unwrap()
+    );
+    let embedded = worker.join("testdata");
+    std::fs::create_dir(&embedded).unwrap();
+    std::fs::write(embedded.join("fixture.txt"), "one").unwrap();
+    let with_data = compute_source_digest(
+        &worker,
+        &cfg.prefix,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    std::fs::write(embedded.join("fixture.txt"), "two").unwrap();
+    assert_ne!(
+        with_data,
+        compute_source_digest(
+            &worker,
+            &cfg.prefix,
+            &ctx2.provenance.commit,
+            "map",
+            7,
+            &ctx2.provenance,
+            &[],
+        )
+        .unwrap()
+    );
+    std::fs::remove_dir_all(embedded).unwrap();
+    let abandoned = attempt.attempt_dir.clone();
+    drop(attempt);
+    assert!(!abandoned.exists());
+    let attempt = compile_test_attempt(
+        &paths.session,
+        &worker,
+        &cfg.prefix,
+        &ctx2.env,
+        &cfg.go,
+        &ctx2.packages,
+        &names,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    let final_dir = paths.runs.join("published");
+    attempt.publish(&final_dir).unwrap();
+    assert!(final_dir.join("manifest.json").is_file());
+    verify_generation_source(
+        &final_dir,
+        &worker,
+        &cfg.prefix,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    let source = worker.join("sample.go");
+    let original = std::fs::read(&source).unwrap();
+    std::fs::write(&source, b"package sample\nfunc Value() int { return 2 }\n").unwrap();
+    assert!(verify_generation_source(
+        &final_dir,
+        &worker,
+        &cfg.prefix,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[]
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("build --rebuild"));
+    std::fs::write(&source, original).unwrap();
+    let collision = compile_test_attempt(
+        &paths.session,
+        &worker,
+        &cfg.prefix,
+        &ctx2.env,
+        &cfg.go,
+        &ctx2.packages,
+        &names,
+        &ctx2.provenance.commit,
+        "map",
+        7,
+        &ctx2.provenance,
+        &[],
+    )
+    .unwrap();
+    let collision_dir = collision.attempt_dir.clone();
+    assert!(collision.publish(&final_dir).is_err());
+    assert!(!collision_dir.exists());
+    assert!(final_dir.join("manifest.json").is_file());
+
+    std::fs::write(root.join("go.work"), "go 1.20\n\nuse /tmp\n").unwrap();
+    git(&["add", "go.work"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "workspace",
+    ]);
+    let err = match prepare_go_baseline(&cfg, &paths, &lock) {
+        Ok(_) => panic!("escaping go.work unexpectedly accepted"),
+        Err(err) => err,
+    };
+    assert!(err
+        .to_string()
+        .contains("workspace use escapes managed root"));
+    std::fs::remove_file(root.join("go.work")).unwrap();
+    std::fs::write(root.join("sample_test.go"), "package sample\n").unwrap();
+    std::fs::write(root.join("foo/foo_test.go"), "package foo\n").unwrap();
+    std::fs::write(root.join("foo/v2/foo_test.go"), "package foo\n").unwrap();
+    git(&["add", "-u"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "no tests",
+    ]);
+    let err = match prepare_go_baseline(&cfg, &paths, &lock) {
+        Ok(_) => panic!("empty test catalog unexpectedly accepted"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("no eligible Go tests"), "{err:#}");
+}
+
+#[test]
+fn cli_maps_go_without_cargo_tools_and_restores_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("go.mod"), "module example.com/smoke\n\ngo 1.20\n").unwrap();
+    let source = "package smoke\nfunc Value() int { return 42 }\n";
+    std::fs::write(root.join("value.go"), source).unwrap();
+    std::fs::write(root.join("value_test.go"), "package smoke\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=42 { t.Fatal(\"bad\") } }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let sentinel = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["mbx", "cargo-nextest"] {
+            let path = sentinel.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\necho sentinel invoked >&2\nexit 88\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(
+        std::iter::once(sentinel.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .args(["--manifest-path", root.to_str().unwrap(), "map"])
+        .current_dir(root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let main = root.join(".git/quicksilver-go/root/main");
+    let mut map: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(main.join(".quicksilver/index/sitemap.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(map["version"], 12);
+    assert_eq!(map["language"], "go");
+    assert!(map["go_provenance"].is_object());
+    assert!(
+        map["go_runtime_targets"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "map: {map}"
+    );
+    assert!(!map["tests"].as_array().unwrap().is_empty());
+    let site = map["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["fqn"].as_str().unwrap().ends_with("::Value"))
+        .unwrap();
+    assert!(map["hits"].as_object().unwrap().values().any(|ids| ids
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == &site["site_id"])));
+    assert!(!main.join("zz_qs_rt_quicksilver.go").exists());
+    assert_eq!(
+        std::fs::read_to_string(main.join("value.go")).unwrap(),
+        source
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.go")).unwrap(),
+        source
+    );
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty());
+    let state_path = main.join(".quicksilver/state/edited.json");
+    std::fs::write(&state_path, serde_json::to_vec(&serde_json::json!({
+        "language":"go", "go_provenance":map["go_provenance"], "map_id":map["map_id"],
+        "commit":map["commit"], "test_packages":map["test_packages"], "generation":1,
+        "records":[{"mutant":{"id":"prior", "edits":[{"site_id":site["site_id"], "package":site["package"], "path":site["path"], "fqn":site["fqn"], "body":"{ return 0 }"}]}, "status":{"status":"built", "generation":1, "activation":[], "direct":false}, "captured_at":"now"}]
+    })).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .args(["--manifest-path", root.to_str().unwrap(), "map"])
+        .current_dir(root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(state["records"][0]["status"]["status"], "pending");
+    map = serde_json::from_slice(
+        &std::fs::read(main.join(".quicksilver/index/sitemap.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["map_id"], map["map_id"]);
+    let instrumented = "package smoke\nfunc Value() int { return 99 }\n";
+    let runtime = "// Code generated by quicksilver; DO NOT EDIT.\npackage smoke\n";
+    std::fs::write(main.join("value.go"), instrumented).unwrap();
+    std::fs::write(main.join("zz_qs_rt_quicksilver.go"), runtime).unwrap();
+    std::fs::write(root.join("go.work"), "go 1.20\nuse /tmp\n").unwrap();
+    git(&["add", "go.work"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "workspace",
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .args(["--manifest-path", root.to_str().unwrap(), "map"])
+        .current_dir(root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace use escapes managed root"));
+    assert_eq!(
+        std::fs::read_to_string(main.join("value.go")).unwrap(),
+        instrumented
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.join("zz_qs_rt_quicksilver.go")).unwrap(),
+        runtime
+    );
+    let preserved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(main.join(".quicksilver/index/sitemap.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(preserved["map_id"], map["map_id"]);
+}
+
+#[test]
+fn cli_go_edited_workflow_caught_missed_uncovered_and_unviable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/workflow\n\ngo 1.20\n",
+    )
+    .unwrap();
+    let source = "package workflow\nimport \"fmt\"\nfunc Caught() int { return 1 }\nfunc Clamp(v int) int { if v > 10 { return 10 }; return v }\nfunc Uncovered() int { return 2 }\nfunc Invalid() int { return 3 }\nfunc Sole() string { return fmt.Sprint(1) }\n";
+    std::fs::write(root.join("value.go"), source).unwrap();
+    std::fs::write(root.join("value_test.go"), "package workflow\nimport \"testing\"\nfunc TestValues(t *testing.T) { if Caught()!=1 || Clamp(5)!=5 || Invalid()!=3 { t.Fatal(\"wrong\") } }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let sentinels = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["mbx", "cargo-nextest"] {
+            let path = sentinels.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 88\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(
+        std::iter::once(sentinels.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(root)
+            .args(args)
+            .current_dir(root)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["map"]);
+    assert!(
+        out.status.success(),
+        "map: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (before, after, ok) in [
+        (
+            "func Caught() int { return 1 }",
+            "func Caught() int { return 0 }",
+            true,
+        ),
+        (
+            "func Clamp(v int) int { if v > 10 { return 10 }; return v }",
+            "func Clamp(v int) int { return 5 }",
+            true,
+        ),
+        (
+            "func Uncovered() int { return 2 }",
+            "func Uncovered() int { return 9 }",
+            true,
+        ),
+        (
+            "func Invalid() int { return 3 }",
+            "func Invalid() int { return missingName }",
+            false,
+        ),
+        (
+            "func Sole() string { return fmt.Sprint(1) }",
+            "func Sole() string { return \"x\" }",
+            false,
+        ),
+    ] {
+        std::fs::write(root.join("value.go"), source.replace(before, after)).unwrap();
+        let out = run(&["build"]);
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "build: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        git(&["checkout", "--", "value.go"]);
+    }
+    let report = root.join("result.json");
+    let out = run(&["--json", report.to_str().unwrap(), "test"]);
+    assert!(
+        out.status.success(),
+        "test: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(json["language"], "go");
+    assert!(json["go_provenance"].is_object());
+    let verdicts: Vec<_> = json["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["verdict"]["kind"].as_str().unwrap())
+        .collect();
+    assert!(verdicts.contains(&"caught"), "{json}");
+    assert!(verdicts.contains(&"missed"), "{json}");
+    assert!(verdicts.contains(&"not_covered"), "{json}");
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        state["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"]["status"] == "unviable")
+            .count(),
+        2,
+        "{state}"
+    );
+    assert!(
+        state["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"]["status"] == "unviable"),
+        "{state}"
+    );
+    let out = run(&["--go-short", "test"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quicksilver map"));
+    let still: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state, still);
+    let mut timeout_state = state.clone();
+    let tested = timeout_state["records"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["status"]["status"] == "tested")
+        .unwrap();
+    tested["status"]["verdict"]["kind"] = "timeout".into();
+    tested["status"]["verdict"]["message"] = serde_json::Value::Null;
+    let state_path = root.join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json");
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&timeout_state).unwrap(),
+    )
+    .unwrap();
+    let worker_source = root.join(".git/quicksilver-go/root/main/value.go");
+    std::fs::write(&worker_source, "this is not valid Go").unwrap();
+    let out = run(&["test", "--again", "errored"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["test", "--again", "timeouts"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quicksilver build --rebuild"));
+    let unchanged: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(timeout_state, unchanged);
+    let out = run(&["build", "--rebuild"]);
+    assert!(
+        !out.status.success(),
+        "unviable mutant should still be reported"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("UNVIABLE"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["clean"]);
+    assert!(
+        out.status.success(),
+        "clean: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.go")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn interacting_go_edits_remain_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/interaction\n\ngo 1.20\n",
+    )
+    .unwrap();
+    let source = "package interaction\nvar A = f()\nvar B = g()\nfunc f() int { return 1 }\nfunc g() int { return 2 }\n";
+    std::fs::write(root.join("value.go"), source).unwrap();
+    std::fs::write(
+        root.join("value_test.go"),
+        "package interaction\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let sentinels = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["mbx", "cargo-nextest"] {
+            let script = sentinels.path().join(name);
+            std::fs::write(&script, "#!/bin/sh\nexit 88\n").unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(
+        std::iter::once(sentinels.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |cmd: &str| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(root)
+            .arg(cmd)
+            .current_dir(root)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    let out = run("map");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(
+        root.join("value.go"),
+        source
+            .replace("return 1", "return B")
+            .replace("return 2", "return A"),
+    )
+    .unwrap();
+    let out = run("build");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("interact"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let records = state["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "{state}");
+    assert!(
+        records.iter().all(|r| r["status"]["status"] == "pending"),
+        "{state}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/quicksilver-go/root/main/value.go")).unwrap(),
+        source
+    );
+}
+
+struct GoFixture {
+    root: tempfile::TempDir,
+    _sentinels: tempfile::TempDir,
+    path: std::ffi::OsString,
+}
+impl GoFixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("go.mod"),
+            "module example.com/fixture\n\ngo 1.20\n",
+        )
+        .unwrap();
+        for (path, contents) in files {
+            let dest = root.path().join(path);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, contents).unwrap();
+        }
+        let fixture = Self::git_init(root);
+        fixture.git(&["add", "."]);
+        fixture.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        fixture
+    }
+    fn git_init(root: tempfile::TempDir) -> Self {
+        let sentinels = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["mbx", "cargo-nextest"] {
+                let script = sentinels.path().join(name);
+                std::fs::write(&script, "#!/bin/sh\necho forbidden >&2\nexit 88\n").unwrap();
+                std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path = std::env::join_paths(
+            std::iter::once(sentinels.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let fixture = Self {
+            root,
+            _sentinels: sentinels,
+            path,
+        };
+        fixture.git(&["init", "-q"]);
+        fixture
+    }
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(self.root.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fn command(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(self.root.path())
+            .args(args)
+            .current_dir(self.root.path())
+            .env("PATH", &self.path)
+            .output()
+            .unwrap()
+    }
+    fn must(&self, args: &[&str]) -> std::process::Output {
+        let out = self.command(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+    fn replace(&self, path: &str, old: &str, new: &str) {
+        let path = self.root.path().join(path);
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(source.contains(old));
+        std::fs::write(path, source.replacen(old, new, 1)).unwrap();
+    }
+    fn verdicts(&self) -> serde_json::Value {
+        let json = self.root.path().join("out.json");
+        self.must(&["--json", json.to_str().unwrap(), "test"]);
+        serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn go_panic_and_pre_test_init_panic_are_caught() {
+    let source = "package fixture\nvar Initial = Boot()\nfunc Boot() int { return 1 }\nfunc Normal() int { return 2 }\n";
+    let f = GoFixture::new(&[("value.go", source), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValues(t *testing.T) { if Initial != 1 || Normal() != 2 { t.Fatal(\"wrong\") } }\n")]);
+    f.must(&["map"]);
+    f.replace(
+        "value.go",
+        "func Boot() int { return 1 }",
+        "func Boot() int { panic(\"early init\") }",
+    );
+    f.replace(
+        "value.go",
+        "func Normal() int { return 2 }",
+        "func Normal() int { panic(\"test body\") }",
+    );
+    f.must(&["build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let report = f.verdicts();
+    let rows = report["mutants"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{report}");
+    for row in rows {
+        assert_eq!(row["verdict"]["kind"], "caught", "{row}");
+        assert!(
+            row["verdict"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("crashed under the mutant"),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn go_testdata_and_runtime_caller_are_preserved() {
+    let source = "package fixture\nimport \"runtime\"\nfunc Location() (string, int) { _, f, n, _ := runtime.Caller(0); return f, n }\nfunc Value() int { return 1 }\n";
+    let test = "package fixture\nimport (\"testing\"; \"os\"; \"path/filepath\")\nfunc TestPaths(t *testing.T) { data,err:=os.ReadFile(\"testdata/fixture.txt\"); if err!=nil || string(data)!=\"fixture\" { t.Fatalf(\"data %q %v\",data,err) }; file,line:=Location(); cwd,_:=os.Getwd(); if file!=filepath.Join(cwd,\"value.go\") || line!=3 { t.Fatalf(\"caller %s:%d\",file,line) }; if Value()!=1 { t.Fatal(\"value\") } }\n";
+    let f = GoFixture::new(&[
+        ("value.go", source),
+        ("value_test.go", test),
+        ("testdata/fixture.txt", "fixture"),
+    ]);
+    f.must(&["map"]);
+    f.replace("value.go", "return 1", "return 2");
+    f.must(&["build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let report = f.verdicts();
+    assert_eq!(
+        report["mutants"][0]["verdict"]["kind"], "caught",
+        "{report}"
+    );
+}
+
+#[test]
+fn go_offline_tagged_child_run_records_and_kills() {
+    let source = "//go:build special\n\npackage fixture\nfunc Value() int { return 1 }\n";
+    let test = "package fixture\nimport (\"testing\"; \"os/exec\")\nfunc TestChild(t *testing.T) { out,err:=exec.Command(\"go\",\"run\",\"./cmd/app\").CombinedOutput(); if err!=nil || string(out)!=\"1\\n\" { t.Fatalf(\"%s %v\",out,err) } }\n";
+    let main = "package main\nimport (\"fmt\"; \"example.com/fixture\")\nfunc main(){ fmt.Println(fixture.Value()) }\n";
+    let f = GoFixture::new(&[
+        ("value.go", source),
+        ("value_test.go", test),
+        ("cmd/app/main.go", main),
+    ]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(f.root.path())
+            .args(["--go-tags", "special"])
+            .args(args)
+            .current_dir(f.root.path())
+            .env("PATH", &f.path)
+            .env("GOPROXY", "off")
+            .output()
+            .unwrap()
+    };
+    for args in [&["map"][..], &["build"][..]] {
+        if args[0] == "build" {
+            f.replace("value.go", "return 1", "return 9");
+        }
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    f.git(&["checkout", "--", "value.go"]);
+    let path = f.root.path().join("out.json");
+    let out = run(&["--json", path.to_str().unwrap(), "test"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        report["mutants"][0]["verdict"]["kind"], "caught",
+        "{report}"
+    );
+}
+
+#[test]
+fn go_race_mutant_is_caught_with_diagnostic() {
+    let source = "package fixture\nfunc Value() int { return 0 }\n";
+    let f = GoFixture::new(&[("value.go", source), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=0 { t.Fatal(\"wrong\") } }\n")]);
+    f.must(&["--go-race", "map"]);
+    f.replace("value.go", "{ return 0 }", "{ var x int; done:=make(chan bool,2); go func(){ x++; done<-true }(); go func(){ x++; done<-true }(); <-done; <-done; return 0 }");
+    f.must(&["--go-race", "build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let path = f.root.path().join("race.json");
+    f.must(&["--go-race", "--json", path.to_str().unwrap(), "test"]);
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        report["mutants"][0]["verdict"]["kind"], "caught",
+        "{report}"
+    );
+    assert!(
+        report["mutants"][0]["verdict"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("DATA RACE"),
+        "{report}"
+    );
+}
+
+#[test]
+fn go_runaway_cpu_and_inconclusive_timeout_are_distinct() {
+    let source = "package fixture\nimport \"time\"\nfunc Spin() int { time.Sleep(0); return 1 }\nfunc Load() int { time.Sleep(0); return 1 }\n";
+    let test = "package fixture\nimport (\"testing\"; \"time\")\nfunc TestBoth(t *testing.T) { time.Sleep(10*time.Millisecond); if Spin()!=1 || Load()!=1 { t.Fatal(\"wrong\") } }\n";
+    let f = GoFixture::new(&[("value.go", source), ("value_test.go", test)]);
+    f.must(&["map"]);
+    f.replace(
+        "value.go",
+        "func Spin() int { time.Sleep(0); return 1 }",
+        "func Spin() int { for {} }",
+    );
+    f.replace("value.go", "func Load() int { time.Sleep(0); return 1 }", "func Load() int { for { start:=time.Now(); for time.Since(start)<20*time.Millisecond {}; time.Sleep(80*time.Millisecond) } }");
+    f.must(&["build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            f.root
+                .path()
+                .join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let records = state["records"].as_array().unwrap();
+    let id = |name: &str| {
+        records
+            .iter()
+            .find(|r| {
+                r["mutant"]["edits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["fqn"].as_str().unwrap().ends_with(name))
+            })
+            .unwrap()["mutant"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let spin = id("::Spin");
+    let load = id("::Load");
+    f.must(&["--timeout-floor-ms", "2000", "test", "--mutant", &spin]);
+    f.must(&["--timeout-floor-ms", "100", "test", "--mutant", &load]);
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            f.root
+                .path()
+                .join(".git/quicksilver-go/root/main/.quicksilver/state/edited.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let row = |id: &str| {
+        state["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["mutant"]["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(row(&spin)["status"]["verdict"]["kind"], "caught", "{state}");
+    assert!(
+        row(&spin)["status"]["verdict"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("timed out under the mutant"),
+        "{state}"
+    );
+    assert_eq!(
+        row(&load)["status"]["verdict"]["kind"],
+        "timeout",
+        "{state}"
+    );
+}
+
+#[test]
+fn go_hostile_gowork_is_ignored_and_external_replace_is_rejected() {
+    let source = "package fixture\nfunc Value() int { return 1 }\n";
+    let test = "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n";
+    let f = GoFixture::new(&[("value.go", source), ("value_test.go", test)]);
+    let hostile = tempfile::tempdir().unwrap();
+    let work = hostile.path().join("go.work");
+    std::fs::write(&work, "go 1.20\nuse ./nonexistent\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .arg("--manifest-path")
+        .arg(f.root.path())
+        .arg("map")
+        .current_dir(f.root.path())
+        .env("PATH", &f.path)
+        .env("GOWORK", &work)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let external = tempfile::tempdir().unwrap();
+    std::fs::write(
+        external.path().join("go.mod"),
+        "module example.com/external\n\ngo 1.20\n",
+    )
+    .unwrap();
+    let module = format!(
+        "module example.com/fixture\n\ngo 1.20\n\nreplace example.com/external => {}\n",
+        external.path().display()
+    );
+    std::fs::write(f.root.path().join("go.mod"), module).unwrap();
+    f.git(&["add", "go.mod"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "replace",
+    ]);
+    let out = f.command(&["map"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("local replace escapes managed root"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn go_orphan_generation_new_head_and_concurrent_clean() {
+    use std::os::fd::AsRawFd;
+    let source = "package fixture\nfunc Value() int { return 1 }\n";
+    let test = "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n";
+    let f = GoFixture::new(&[("value.go", source), ("value_test.go", test)]);
+    f.must(&["map"]);
+    let main = f.root.path().join(".git/quicksilver-go/root/main");
+    let orphan = main.join(".quicksilver/runs/gen-1");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("manifest.json"), "orphan").unwrap();
+    f.replace("value.go", "return 1", "return 2");
+    f.must(&["build"]);
+    f.git(&["checkout", "--", "value.go"]);
+    let state_path = main.join(".quicksilver/state/edited.json");
+    let state = std::fs::read(&state_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(parsed["generation"], 2);
+    assert_eq!(
+        std::fs::read_to_string(orphan.join("manifest.json")).unwrap(),
+        "orphan"
+    );
+    std::fs::write(f.root.path().join("new.txt"), "new commit").unwrap();
+    f.git(&["add", "new.txt"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "new",
+    ]);
+    let out = f.command(&["test"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("map"));
+    assert_eq!(std::fs::read(&state_path).unwrap(), state);
+    let lock_path = f.root.path().join(".git/quicksilver-go/.locks/root.lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut waiting = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .arg("--manifest-path")
+        .arg(f.root.path())
+        .arg("test")
+        .current_dir(f.root.path())
+        .env("PATH", &f.path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(waiting.try_wait().unwrap().is_none());
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    let waited = waiting.wait_with_output().unwrap();
+    assert!(!waited.status.success());
+    assert!(String::from_utf8_lossy(&waited.stderr).contains("map"));
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let spawn = || {
+        Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .arg("--manifest-path")
+            .arg(f.root.path())
+            .arg("clean")
+            .current_dir(f.root.path())
+            .env("PATH", &f.path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = spawn();
+    let mut second = spawn();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(first.try_wait().unwrap().is_none());
+    assert!(second.try_wait().unwrap().is_none());
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    let a = first.wait_with_output().unwrap();
+    let b = second.wait_with_output().unwrap();
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    assert!(lock_path.is_file());
+    assert!(!main.exists());
+}

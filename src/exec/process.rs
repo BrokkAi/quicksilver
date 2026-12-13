@@ -4,6 +4,16 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TestExecKind {
+    #[default]
+    RustLibtest,
+    GoTest {
+        short: bool,
+        race: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Passed,
@@ -15,12 +25,16 @@ pub enum RunStatus {
         signal: Option<i32>,
     },
     Timeout,
+    Skipped,
+    HarnessFault,
 }
 
 impl RunStatus {
     pub fn describe(self, wall: Duration) -> String {
         match self {
             Self::Passed => "exit 0".into(),
+            Self::Skipped => "Go test skipped".into(),
+            Self::HarnessFault => "Go test harness fault".into(),
             Self::Failed => format!("exit {LIBTEST_FAILURE_CODE}"),
             Self::Error { code, signal } => crate::types::describe_exit(code, signal),
             Self::Timeout => format!(
@@ -287,6 +301,184 @@ fn run_capturing(
     Ok((status, elapsed, cpu, stdout, stderr))
 }
 
+/// Run a single Go test with framed output and bounded diagnostics.
+pub fn run_go_exact_with_env(
+    binary: &Path,
+    test_name: &str,
+    cwd: &Path,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+    short: bool,
+) -> Result<(
+    crate::lang::go::test_run::GoTestOutcome,
+    Duration,
+    f64,
+    String,
+)> {
+    use crate::lang::go::test_run::{classify_go_attempt, GoFrameParser, GoTestOutcome};
+    let escaped: String = test_name
+        .chars()
+        .flat_map(|c| {
+            if ".+*?()|[]{}^$\\".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(cwd)
+        .arg(format!("-test.run=^{escaped}$"))
+        .args(["-test.count=1", "-test.paniconexit0", "-test.v=test2json"])
+        .arg(format!(
+            "-test.timeout={}s",
+            timeout.as_secs().saturating_add(5)
+        ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if short {
+        cmd.arg("-test.short");
+    }
+    cmd.env_remove("QS_MUTANT")
+        .env_remove("QS_RECORD_SITES")
+        .env_remove("CARGO_TARGET_DIR");
+    let _sandbox = sandbox(&mut cmd)?;
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    // Go test binaries live in <generation>/bins. Apply the staged child
+    // environment after the sandbox and test overrides have set PATH.
+    if let Some(generation) = binary.parent().and_then(Path::parent) {
+        let manifest_path = generation.join("manifest.json");
+        if manifest_path.is_file() {
+            let manifest: crate::exec::test::BinariesManifest =
+                serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+            if manifest.language == crate::lang::Language::Go && !manifest.children.is_empty() {
+                let bin = generation.join("bin");
+                let path = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == "PATH")
+                    .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+                    .or_else(|| std::env::var_os("PATH"));
+                cmd.env(
+                    "PATH",
+                    std::env::join_paths(
+                        std::iter::once(bin.clone()).chain(
+                            path.as_deref()
+                                .into_iter()
+                                .flat_map(std::env::split_paths)
+                                .filter(|p| p != &bin),
+                        ),
+                    )?,
+                );
+                for child in &manifest.children {
+                    let name = child
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .context("invalid Go child executable name")?;
+                    let name = if cfg!(windows) {
+                        name.strip_suffix(".exe").unwrap_or(name)
+                    } else {
+                        name
+                    };
+                    let normalized: String = name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
+                                c.to_ascii_uppercase()
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    cmd.env(
+                        format!("QUICKSILVER_BIN_EXE_{normalized}"),
+                        generation.join(&child.path),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn {}", binary.display()))?;
+    let stdout = child.stdout.take().context("Go test stdout")?;
+    let stderr = child.stderr.take().context("Go test stderr")?;
+    let name = test_name.to_owned();
+    let out = std::thread::spawn(move || {
+        let mut parser = GoFrameParser::new(name);
+        let (tail, fatal) = drain_go(stdout, |chunk| parser.push(chunk));
+        (tail, fatal, parser.finish())
+    });
+    let err = std::thread::spawn(move || drain_go(stderr, |_| {}));
+    let (wait, cpu) = wait_measured(&mut child, timeout)?;
+    let elapsed = start.elapsed();
+    let (stdout, fatal_out, mut evidence) = out
+        .join()
+        .map_err(|_| anyhow::anyhow!("Go stdout reader panicked"))?;
+    let (stderr, fatal_err) = err
+        .join()
+        .map_err(|_| anyhow::anyhow!("Go stderr reader panicked"))?;
+    evidence.saw_qs_fatal = fatal_out || fatal_err;
+    let outcome = match wait {
+        WaitResult::Exited(status) => classify_go_attempt(status, &evidence),
+        WaitResult::Timeout if evidence.saw_qs_fatal => GoTestOutcome::HarnessFault {
+            reason: "recording failure or malformed Go test frame".into(),
+        },
+        WaitResult::Timeout => GoTestOutcome::Timeout,
+    };
+    let mut output = stdout;
+    output.extend_from_slice(&stderr);
+    if output.len() > STDERR_CAP {
+        output.drain(..output.len() - STDERR_CAP);
+    }
+    Ok((
+        outcome,
+        elapsed,
+        cpu,
+        String::from_utf8_lossy(&output).into_owned(),
+    ))
+}
+
+fn drain_go(mut pipe: impl Read, mut feed: impl FnMut(&[u8])) -> (Vec<u8>, bool) {
+    const MARKER: &[u8] = b"__qs_rt_fatal:";
+    let mut tail = Vec::new();
+    let mut overlap = Vec::new();
+    let mut fatal = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let bytes = &chunk[..n];
+                feed(bytes);
+                overlap.extend_from_slice(bytes);
+                fatal |= overlap.windows(MARKER.len()).any(|w| w == MARKER);
+                if overlap.len() >= MARKER.len() {
+                    overlap.drain(..overlap.len() - MARKER.len() + 1);
+                }
+                tail.extend_from_slice(bytes);
+                if tail.len() > STDERR_CAP * 2 {
+                    tail.drain(..tail.len() - STDERR_CAP);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if tail.len() > STDERR_CAP {
+        tail.drain(..tail.len() - STDERR_CAP);
+    }
+    (tail, fatal)
+}
+
 /// Read `pipe` to its end on a new thread, keeping the last [`STDERR_CAP`]
 /// bytes.
 fn drain_tail(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -343,6 +535,97 @@ fn kill_tree(child: &std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn go_frames_and_fatal_stderr_are_distinct() {
+        use crate::lang::go::test_run::GoTestOutcome;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &str, body: &str| {
+            let script = dir.path().join(name);
+            let mut file = std::fs::File::create(&script).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut retries = 0;
+            loop {
+                match run_go_exact_with_env(
+                    &script,
+                    "TestA",
+                    dir.path(),
+                    Duration::from_secs(2),
+                    &[],
+                    false,
+                ) {
+                    Ok((status, ..)) => break status,
+                    Err(err)
+                        if retries < 20
+                            && err.chain().any(|e| {
+                                e.downcast_ref::<std::io::Error>()
+                                    .is_some_and(|e| e.raw_os_error() == Some(libc::ETXTBSY))
+                            }) =>
+                    {
+                        retries += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("{err:#}"),
+                }
+            }
+        };
+        assert_eq!(
+            run(
+                "pass",
+                "#!/bin/sh\nprintf '\\026=== RUN   TestA\\n\\026--- PASS: TestA (0.00s)\\n'\n"
+            ),
+            GoTestOutcome::Passed
+        );
+        assert_eq!(
+            run(
+                "skip",
+                "#!/bin/sh\nprintf '\\026=== RUN   TestA\\n\\026--- SKIP: TestA (0.00s)\\n'\n"
+            ),
+            GoTestOutcome::Skipped
+        );
+        assert!(matches!(run("fatal", "#!/bin/sh\nprintf '__qs_rt_fatal: broken' >&2\nprintf '\\026=== RUN   TestA\\n\\026--- PASS: TestA (0.00s)\\n'\n"), GoTestOutcome::HarnessFault { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_partial_go_frame_remains_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("timeout");
+        std::fs::write(&script, "#!/bin/sh\nprintf '\\026=== RUN'\nsleep 3\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut retries = 0;
+        let (status, _, _, _) = loop {
+            match run_go_exact_with_env(
+                &script,
+                "TestA",
+                dir.path(),
+                Duration::from_millis(200),
+                &[],
+                false,
+            ) {
+                Ok(result) => break result,
+                Err(err)
+                    if retries < 20
+                        && err.chain().any(|e| {
+                            e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.raw_os_error() == Some(libc::ETXTBSY))
+                        }) =>
+                {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("{err:#}"),
+            }
+        };
+        assert_eq!(status, crate::lang::go::test_run::GoTestOutcome::Timeout);
+    }
 
     #[test]
     fn exit_1_is_error_not_failed() {
@@ -534,19 +817,38 @@ mod tests {
 
     #[test]
     fn deadline_kill_is_a_timeout_stopped_by_quicksilver() {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let script = dir.path().join("sleeps.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut file = std::fs::File::create(&script).unwrap();
+        file.write_all(b"#!/bin/sh\nsleep 30\n").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (status, wall, _) = run_exact_with_env(
-            &script,
-            "ignored",
-            Path::new("/"),
-            Duration::from_millis(100),
-            &[],
-        )
-        .unwrap();
+        let mut retries = 0;
+        let (status, wall, _) = loop {
+            match run_exact_with_env(
+                &script,
+                "ignored",
+                Path::new("/"),
+                Duration::from_millis(100),
+                &[],
+            ) {
+                Ok(result) => break result,
+                Err(err)
+                    if retries < 20
+                        && err.chain().any(|e| {
+                            e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.raw_os_error() == Some(libc::ETXTBSY))
+                        }) =>
+                {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("{err:#}"),
+            }
+        };
         assert_eq!(status, RunStatus::Timeout);
         assert!(status.describe(wall).contains("(stopped by quicksilver)"));
         assert_eq!(

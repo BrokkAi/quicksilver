@@ -9,6 +9,10 @@ use std::time::Duration;
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub language: Option<crate::lang::Language>,
+    #[serde(default)]
+    pub go: GoFile,
+
     #[serde(default)]
     pub mutation: crate::production::Selection,
     #[serde(default)]
@@ -36,6 +40,17 @@ pub struct FileConfig {
     pub sandbox: SandboxFile,
     #[serde(default)]
     pub map: MapFile,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GoFile {
+    pub tags: Vec<String>,
+    pub race: bool,
+    pub short: bool,
+    pub include_generated: bool,
+    pub mod_mode: Option<String>,
+    pub bin_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -81,6 +96,8 @@ pub struct SandboxFile {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub language: crate::lang::Language,
+    pub go: crate::lang::GoConfig,
     pub mutation_target: crate::production::Selection,
     pub cargo_features: crate::features::CargoFeatures,
     pub cargo_profile: crate::cargo_profile::CargoProfile,
@@ -164,6 +181,50 @@ pub fn merge_config(
     extras: ConfigExtras,
 ) -> Result<Config> {
     let repo = crate::worktree::repo_of(&repo_root)?;
+    let cli_language = cli.lang.as_deref().map(|lang| match lang {
+        "go" => crate::lang::Language::Go,
+        _ => crate::lang::Language::Rust,
+    });
+    let language = crate::lang::detect_language(&repo_root, cli_language, file.language)?;
+    if language == crate::lang::Language::Go {
+        anyhow::ensure!(cli.features.is_empty() && !cli.all_features && !cli.no_default_features && cli.cargo_profile.is_none() && !cli.lib,
+            "Cargo-only flags --features, --all-features, --no-default-features, --cargo-profile and --lib cannot be used in Go mode");
+    } else {
+        anyhow::ensure!(
+            cli.go_tags.is_empty()
+                && !cli.go_race
+                && !cli.go_short
+                && cli.go_mod.is_none()
+                && !cli.go_include_generated,
+            "Go-only --go-* flags cannot be used in Rust mode"
+        );
+    }
+    let go = crate::lang::GoConfig {
+        tags: if cli.go_tags.is_empty() {
+            file.go.tags.clone()
+        } else {
+            cli.go_tags.clone()
+        },
+        race: cli.go_race || file.go.race,
+        short: cli.go_short || file.go.short,
+        include_generated: cli.go_include_generated || file.go.include_generated,
+        mod_mode: cli.go_mod.clone().or(file.go.mod_mode.clone()),
+        bin_target: cli.bin.clone().or(file.go.bin_target.clone()),
+    };
+    if language == crate::lang::Language::Go
+        && go.mod_mode.as_deref() == Some("mod")
+        && repo_root.join("go.work").is_file()
+    {
+        anyhow::bail!(
+            "--go-mod mod is not supported in a go.work workspace; use readonly or vendor"
+        );
+    }
+    anyhow::ensure!(
+        go.mod_mode
+            .as_deref()
+            .is_none_or(|m| m == "readonly" || m == "vendor"),
+        "Go mod-mode must be readonly or vendor"
+    );
 
     let max_build_memory_frac = cli
         .max_build_memory
@@ -205,7 +266,9 @@ pub fn merge_config(
     } else {
         file.mutation.clone()
     };
-    mutation_target.validate(&extras.packages)?;
+    if language == crate::lang::Language::Rust {
+        mutation_target.validate(&extras.packages)?;
+    }
 
     let mut extra_tests = Vec::new();
     for binary in cli.extra_tests.iter().chain(&file.extra_tests).chain(
@@ -221,11 +284,13 @@ pub fn merge_config(
     }
 
     Ok(Config {
+        language,
+        go,
         mutation_target,
         cargo_features,
         cargo_profile,
         repo_root,
-        worktree_root: crate::worktree::root(&repo),
+        worktree_root: crate::worktree::root_for(&repo, language, &repo.prefix),
         prefix: repo.prefix,
         build_jobs: build_jobs.max(1),
         test_jobs: test_jobs.max(1),

@@ -364,6 +364,14 @@ pub fn baseline_failure_summary(failures: &[BaselineFailure]) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<crate::lang::Language>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_invocations: Option<u64>,
     #[serde(default)]
     pub mutation_target: crate::production::Selection,
     #[serde(default)]

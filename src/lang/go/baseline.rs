@@ -1,0 +1,498 @@
+//! Preparation of a clean single-module Go baseline.
+use super::{
+    build,
+    helper::{CatalogTestsRequest, GoHelper, GoHelperPackage},
+    test_run::GoTestOutcome,
+    toolchain::{GoPackage, ResolvedGoEnv, WorkspaceMode},
+};
+use crate::{
+    config::Config,
+    lang::{GoProvenance, GoWorkspaceMode, Language, GO_SCHEMA_EPOCH},
+    types::{BaselineFailure, BaselineFailureKind, BaselineReport, Paths, TestInfo},
+    worktree::{self, GoWorkspaceLock},
+};
+use anyhow::{bail, Context, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+pub type GoListPackage = GoPackage;
+pub type GoSandboxEnv = BTreeMap<OsString, OsString>;
+pub struct GoWorkspaceContext {
+    pub env: ResolvedGoEnv,
+    pub helper: GoHelper,
+    pub packages: Vec<GoListPackage>,
+    pub provenance: GoProvenance,
+    pub go_sandbox_env: GoSandboxEnv,
+}
+
+fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
+    Ok(Some(crate::util::sha256_bytes(&serde_json::to_vec(value)?)))
+}
+
+/// Check the explicit, secret-free settings pinned by the map before state changes.
+pub fn verify_config_pins(cfg: &Config, pinned: &GoProvenance) -> Result<()> {
+    let raw_flags = cfg
+        .build_env
+        .get("GOFLAGS")
+        .cloned()
+        .or_else(|| std::env::var("GOFLAGS").ok())
+        .unwrap_or_default();
+    let matches = cfg.go.tags == pinned.tags
+        && cfg.go.race == pinned.race
+        && cfg.go.short == pinned.short
+        && cfg.go.mod_mode == pinned.mod_mode
+        && cfg.go.include_generated == pinned.include_generated
+        && cfg.go.bin_target == pinned.bin_target
+        && digest(&cfg.build_env)? == pinned.build_env_digest
+        && digest(&cfg.test_env)? == pinned.test_env_digest
+        && digest(&raw_flags)? == pinned.goflags_digest;
+    anyhow::ensure!(
+        matches,
+        "Go configuration differs from the map; run `quicksilver map` again"
+    );
+    Ok(())
+}
+
+/// Resolve the currently selected toolchain and package scope without checking
+/// out, cleaning, or otherwise changing the live managed worktree.
+pub fn verify_map_provenance(
+    cfg: &Config,
+    paths: &Paths,
+    map: &crate::sitemap::SiteMap,
+) -> Result<ResolvedGoEnv> {
+    anyhow::ensure!(
+        cfg.language == Language::Go && map.language == Language::Go,
+        "expected a Go map; run `quicksilver map` again"
+    );
+    let pinned = map
+        .go_provenance
+        .as_ref()
+        .context("Go map has no provenance; run `quicksilver map` again")?;
+    verify_config_pins(cfg, pinned)?;
+    anyhow::ensure!(
+        worktree::head(&cfg.repo_root)? == map.commit,
+        "Go map is not for HEAD; run `quicksilver map` again"
+    );
+    struct TemporaryTree {
+        repo: worktree::Repo,
+        path: PathBuf,
+    }
+    impl Drop for TemporaryTree {
+        fn drop(&mut self) {
+            worktree::remove_for(&self.repo, &self.path, false);
+        }
+    }
+    let repo = worktree::repo_of(&cfg.repo_root)?;
+    let name = format!(
+        "provenance-{}{}",
+        std::process::id(),
+        crate::sitemap::random_id()
+    );
+    let tree = worktree::ensure_in(&repo, &cfg.worktree_root, &name, &map.commit)?;
+    let temporary = TemporaryTree { repo, path: tree };
+    let worker = &temporary.path;
+    let module = worktree::under(worker, &cfg.prefix);
+    let mut overrides: BTreeMap<OsString, OsString> = cfg
+        .build_env
+        .iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    overrides.insert("GOTOOLCHAIN".into(), "local".into());
+    overrides.insert("GOENV".into(), "off".into());
+    let mut env =
+        ResolvedGoEnv::resolve(worker, &module, WorkspaceMode::detect(&module), &overrides)
+            .context("resolve Go toolchain for mapped workspace")?;
+    let mut packages: Vec<_> = env
+        .load_packages(
+            &module,
+            &["./...".into()],
+            &cfg.go.tags,
+            cfg.go.race,
+            env.mod_mode(&cfg.go) == "vendor",
+        )?
+        .into_iter()
+        .filter(|p| super::toolchain::is_workspace_package(p, &module))
+        .collect();
+    packages.sort_by(|a, b| a.import_path.cmp(&b.import_path));
+    let mut effective = cfg.clone();
+    if effective.packages.is_empty() {
+        effective.packages = pinned.mutation_packages.clone();
+    }
+    if effective.extra_tests.is_empty() {
+        effective.extra_tests = pinned.extra_tests.clone();
+    }
+    let current = resolve_go_provenance(&effective, worker, &map.commit, &env, &packages)?;
+    anyhow::ensure!(
+        &current == pinned,
+        "Go toolchain or package scope differs from the map; run `quicksilver map` again"
+    );
+    if let Some(work) = env.env.get_mut(std::ffi::OsStr::new("GOWORK")) {
+        if work != "off" {
+            *work = paths.baseline.join("go.work").into_os_string();
+        }
+    }
+    env.root = paths.main_tree().canonicalize()?;
+    Ok(env)
+}
+fn select(packages: &[GoPackage], patterns: &[String]) -> Result<Vec<String>> {
+    if patterns.is_empty() {
+        return Ok(packages.iter().map(|p| p.import_path.clone()).collect());
+    }
+    let mut result = BTreeSet::new();
+    for pattern in patterns {
+        let found: Vec<_> = packages
+            .iter()
+            .filter(|p| {
+                p.import_path == *pattern
+                    || p.name == *pattern
+                    || p.import_path.rsplit('/').next() == Some(pattern.as_str())
+                    || pattern == "./..."
+                    || (pattern.starts_with("./") && Path::new(&p.dir).ends_with(&pattern[2..]))
+            })
+            .collect();
+        if found.is_empty() {
+            bail!("no workspace Go package matches {pattern}");
+        }
+        result.extend(found.into_iter().map(|p| p.import_path.clone()));
+    }
+    Ok(result.into_iter().collect())
+}
+
+pub fn resolve_go_provenance(
+    cfg: &Config,
+    worker: &Path,
+    commit: &str,
+    env: &ResolvedGoEnv,
+    packages: &[GoListPackage],
+) -> Result<GoProvenance> {
+    if let Some(target) = &cfg.go.bin_target {
+        super::toolchain::resolve_binary(target, packages, &worktree::under(worker, &cfg.prefix))?;
+    }
+    let mutations = select(packages, &cfg.packages)?;
+    let mut test_packages = mutations.clone();
+    if !cfg.extra_tests.is_empty() {
+        test_packages.extend(select(packages, &cfg.extra_tests)?);
+        test_packages.sort();
+        test_packages.dedup();
+    }
+    let get = |key: &str| env.values.get(key).cloned().unwrap_or_default();
+    let val = |key: &str| {
+        env.env
+            .get(std::ffi::OsStr::new(key))
+            .map(|v| v.to_string_lossy().into_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let raw_flags = cfg
+        .build_env
+        .get("GOFLAGS")
+        .cloned()
+        .or_else(|| std::env::var("GOFLAGS").ok())
+        .unwrap_or_default();
+    Ok(GoProvenance {
+        schema_epoch: GO_SCHEMA_EPOCH,
+        workspace_mode: if env
+            .env
+            .get(std::ffi::OsStr::new("GOWORK"))
+            .is_some_and(|v| v != "off")
+        {
+            GoWorkspaceMode::Work
+        } else {
+            GoWorkspaceMode::Module
+        },
+        workspace_key: crate::lang::workspace_key(&cfg.prefix),
+        prefix: cfg.prefix.clone(),
+        commit: commit.into(),
+        go_version: get("GOVERSION"),
+        goos: get("GOOS"),
+        goarch: get("GOARCH"),
+        cgo_enabled: get("CGO_ENABLED"),
+        tags: cfg.go.tags.clone(),
+        race: cfg.go.race,
+        short: cfg.go.short,
+        mod_mode: cfg.go.mod_mode.clone(),
+        include_generated: cfg.go.include_generated,
+        bin_target: cfg.go.bin_target.clone(),
+        goexperiment: val("GOEXPERIMENT"),
+        gorace: val("GORACE"),
+        goflags_digest: digest(&raw_flags)?,
+        build_env_digest: digest(&cfg.build_env)?,
+        test_env_digest: digest(&cfg.test_env)?,
+        mutation_packages: mutations,
+        test_packages,
+        extra_tests: cfg.extra_tests.clone(),
+        skip_tests: cfg.skip_tests.clone(),
+    })
+}
+
+pub(crate) fn sweep(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".git" || name == ".quicksilver" {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() && name == "zz_qs_rt_quicksilver.go" {
+                let bytes = std::fs::read(entry.path())?;
+                if bytes.starts_with(b"// Code generated by quicksilver; DO NOT EDIT.\n") {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_go_baseline(
+    cfg: &Config,
+    paths: &Paths,
+    _lock: &GoWorkspaceLock,
+) -> Result<(GoWorkspaceContext, BaselineReport)> {
+    prepare_go_baseline_in(cfg, paths, false)
+}
+
+/// Prepare built-in runs without touching a live edited generation in main.
+/// The caller holds the Go workspace lock for the complete run.
+pub fn prepare_go_builtin_baseline(
+    cfg: &Config,
+    paths: &Paths,
+    _lock: &GoWorkspaceLock,
+) -> Result<(GoWorkspaceContext, BaselineReport)> {
+    prepare_go_baseline_in(cfg, paths, true)
+}
+
+fn prepare_go_baseline_in(
+    cfg: &Config,
+    paths: &Paths,
+    builtin: bool,
+) -> Result<(GoWorkspaceContext, BaselineReport)> {
+    anyhow::ensure!(cfg.language == Language::Go, "expected Go configuration");
+    let commit = worktree::require_committed(&cfg.repo_root)?;
+    let repo = worktree::repo_of(&cfg.repo_root)?;
+    let worker = if builtin {
+        if !paths.main_tree().exists() {
+            worktree::ensure_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?;
+        }
+        worktree::ensure_in(&repo, &cfg.worktree_root, "w01", &commit)?
+    } else {
+        worktree::ensure_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?
+    };
+    paths.ensure()?;
+    sweep(&worker)?;
+    let module = worktree::under(&worker, &cfg.prefix);
+    let mut overrides: BTreeMap<OsString, OsString> = cfg
+        .build_env
+        .iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    overrides.insert("GOTOOLCHAIN".into(), "local".into());
+    overrides.insert("GOENV".into(), "off".into());
+    let env = ResolvedGoEnv::resolve(&worker, &module, WorkspaceMode::detect(&module), &overrides)?;
+    let helper = GoHelper::ensure(&paths.session, &env)?;
+    let mut packages: Vec<_> = env
+        .load_packages(
+            &module,
+            &["./...".into()],
+            &cfg.go.tags,
+            cfg.go.race,
+            env.mod_mode(&cfg.go) == "vendor",
+        )?
+        .into_iter()
+        .filter(|p| super::toolchain::is_workspace_package(p, &module))
+        .collect();
+    packages.sort_by(|a, b| a.import_path.cmp(&b.import_path));
+    let mut provenance = resolve_go_provenance(cfg, &worker, &commit, &env, &packages)?;
+    if builtin {
+        // A test may execute a selected package through `go run` without an
+        // import edge, so all workspace test packages are recording candidates.
+        provenance.test_packages = packages.iter().map(|p| p.import_path.clone()).collect();
+        provenance.test_packages.sort();
+        provenance.test_packages.dedup();
+    }
+    let mut sandbox_cfg = cfg.clone();
+    sandbox_cfg.repo_root = module.clone();
+    crate::sandbox::configure(&sandbox_cfg, paths)?;
+    let go_sandbox_env = crate::sandbox::current()
+        .context("missing Go sandbox configuration")?
+        .go_environment()
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    let context = GoWorkspaceContext {
+        env,
+        helper,
+        packages,
+        provenance,
+        go_sandbox_env,
+    };
+    if let Some(report) = crate::baseline::load_baseline_report(paths)? {
+        if report.language == Some(Language::Go)
+            && report.go_provenance.as_ref() == Some(&context.provenance)
+            && !report.tests.is_empty()
+        {
+            let mut report = report;
+            if builtin {
+                report.build_invocations = Some(context.helper.build_invocations());
+            }
+            return Ok((context, report));
+        }
+    }
+    let test_pkgs: Vec<_> = context
+        .packages
+        .iter()
+        .filter(|p| context.provenance.test_packages.contains(&p.import_path))
+        .cloned()
+        .collect();
+    let helper_packages = test_pkgs
+        .iter()
+        .map(|p| GoHelperPackage {
+            import_path: p.import_path.clone(),
+            dir: PathBuf::from(&p.dir),
+            go_files: p.go_files.clone(),
+            cgo_files: p.cgo_files.clone(),
+            test_go_files: p.test_go_files.clone(),
+            x_test_go_files: p.x_test_go_files.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let catalog = context.helper.catalog_tests(&CatalogTestsRequest {
+        packages: helper_packages,
+    })?;
+    if catalog.tests.values().all(Vec::is_empty) {
+        bail!("no eligible Go tests found");
+    }
+    let attempt = build::compile_test_attempt(
+        &paths.session,
+        &worker,
+        &cfg.prefix,
+        &context.env,
+        &cfg.go,
+        &test_pkgs,
+        &catalog.tests,
+        &commit,
+        "baseline",
+        0,
+        &context.provenance,
+        &[],
+    )?;
+    let builds = build::compile_production_packages(
+        &context.env,
+        &cfg.go,
+        &context.packages,
+        &attempt.attempt_dir,
+    )? + attempt.build_invocations
+        + if builtin {
+            context.helper.build_invocations()
+        } else {
+            0
+        };
+    let skip = crate::index::skip_globs(&cfg.skip_tests)?;
+    let selected: Vec<_> = attempt
+        .manifest
+        .tests
+        .iter()
+        .filter(|test| !skip.as_ref().is_some_and(|g| g.is_match(&test.id)))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        bail!("no eligible Go tests remain after exclusions");
+    }
+    let started = Instant::now();
+    let index = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..cfg.test_jobs.max(1).min(selected.len()) {
+            scope.spawn(|| loop {
+                let i = index.fetch_add(1, Ordering::Relaxed);
+                let Some(test) = selected.get(i) else {
+                    break;
+                };
+                let binary = attempt.attempt_dir.join(&test.binary);
+                let cwd = module.join(&test.cwd_rel);
+                let result = crate::exec::process::run_go_exact_with_env(
+                    &binary,
+                    &test.name,
+                    &cwd,
+                    cfg.timeout_floor.max(Duration::from_secs(60)),
+                    &[],
+                    cfg.go.short,
+                );
+                results.lock().unwrap().push((i, result));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(i, _)| *i);
+    let mut green = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failures = Vec::new();
+    for (i, result) in results {
+        let test = &selected[i];
+        let (outcome, wall, cpu, output) = result?;
+        match outcome {
+            GoTestOutcome::Passed => green.push(TestInfo {
+                id: test.id.clone(),
+                name: test.name.clone(),
+                package: test.package.clone(),
+                binary_id: test.package.clone(),
+                binary_name: test.binary.clone(),
+                binary_rel: test.binary.clone(),
+                cwd_rel: test.cwd_rel.clone(),
+                duration_secs: wall.as_secs_f64(),
+                cpu_secs: Some(cpu),
+            }),
+            GoTestOutcome::Skipped => skipped.push(test.id.clone()),
+            GoTestOutcome::HarnessFault { reason } => {
+                bail!("Go test harness fault in {}: {reason}\n{output}", test.id)
+            }
+            other => {
+                let kind = if other == GoTestOutcome::Timeout {
+                    BaselineFailureKind::Timeout
+                } else {
+                    BaselineFailureKind::Fail
+                };
+                if cfg.fail_on_extra_baseline
+                    || context.provenance.mutation_packages.contains(&test.package)
+                {
+                    bail!("red baseline: {}: {other:?}\n{output}", test.id);
+                }
+                failures.push(BaselineFailure {
+                    id: test.id.clone(),
+                    kind,
+                });
+            }
+        }
+    }
+    if green.is_empty() {
+        bail!("no green Go tests remain after exclusions");
+    }
+    let report = BaselineReport {
+        language: Some(Language::Go),
+        go_provenance: Some(context.provenance.clone()),
+        build_invocations: Some(builds),
+        mutation_target: cfg.mutation_target.clone(),
+        cargo_features: cfg.cargo_features.clone(),
+        cargo_profile: cfg.cargo_profile.clone(),
+        suite_secs: started.elapsed().as_secs_f64(),
+        tests: green,
+        package_costs: Vec::new(),
+        preflight_recompiled: None,
+        failed_test_ids: failures.iter().map(|f| f.id.clone()).collect(),
+        failures,
+        skipped_tests: skipped,
+    };
+    crate::baseline::write_baseline_report(paths, &report).context("save Go baseline")?;
+    Ok((context, report))
+}

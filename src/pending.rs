@@ -98,7 +98,24 @@ pub fn run(common: &CommonOpts, args: PendingArgs) -> Result<i32> {
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
-    let mut state = State::load(&paths)?;
+    anyhow::ensure!(
+        map.language == cfg.language,
+        "map language differs from selected language"
+    );
+    if map.language == crate::lang::Language::Go {
+        crate::lang::go::baseline::verify_config_pins(
+            &cfg,
+            map.go_provenance
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Go map lacks provenance"))?,
+        )?;
+    }
+    let mut state = State::load_for(&paths, map.language)?;
+    anyhow::ensure!(
+        state.language == map.language
+            && (state.records.is_empty() || state.go_provenance == map.go_provenance),
+        "state language or Go provenance differs from map"
+    );
     state.reconcile(&map);
     let files = crate::discover::file_globset(&cfg.files)?;
     let rows: Vec<_> = inventory(&map, &state, args.min_lines)

@@ -19,6 +19,19 @@ pub struct PackageSelector {
 }
 
 impl PackageSelector {
+    /// Go children may execute code via `go run` without importing it. Every
+    /// green test in the configured scope must be recorded for every package.
+    pub fn all_go_tests(packages: &[String], tests: &[TestInfo]) -> Self {
+        let candidates = packages
+            .iter()
+            .map(|p| (p.clone(), (0..tests.len()).collect()))
+            .collect();
+        Self {
+            tests: tests.to_vec(),
+            candidates,
+        }
+    }
+
     pub fn new(meta: &cargo_metadata::Metadata, tests: &[TestInfo]) -> Self {
         let mut candidates = HashMap::new();
         for pkg in meta.workspace_packages() {

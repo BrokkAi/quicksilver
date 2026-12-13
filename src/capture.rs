@@ -70,6 +70,15 @@ pub fn split_bodies(
     edited: &str,
     bodies: &[BodyRange],
 ) -> Result<Vec<(u32, String)>, Rejection> {
+    split_bodies_for(original, edited, bodies, crate::lang::Language::Rust)
+}
+
+pub fn split_bodies_for(
+    original: &str,
+    edited: &str,
+    bodies: &[BodyRange],
+    language: crate::lang::Language,
+) -> Result<Vec<(u32, String)>, Rejection> {
     let mut bodies: Vec<&BodyRange> = bodies.iter().collect();
     bodies.sort_by_key(|b| b.start);
     let mut prev_end = 0usize;
@@ -122,7 +131,7 @@ pub fn split_bodies(
         };
         if i > 0 {
             let prev = bodies[i - 1];
-            push_if_changed(&mut out, prev, original, &edited[pos..pos + off])?;
+            push_if_changed(&mut out, prev, original, &edited[pos..pos + off], language)?;
         }
         pos += off + seg.len();
         prev_end = b.end;
@@ -146,7 +155,7 @@ pub fn split_bodies(
     }
     if let Some(last) = bodies.last() {
         let body = &edited[pos..edited.len() - seg.len()];
-        push_if_changed(&mut out, last, original, body)?;
+        push_if_changed(&mut out, last, original, body, language)?;
     }
     Ok(out)
 }
@@ -161,6 +170,15 @@ pub fn split_nested(
     edited: &str,
     bodies: &[BodyRange],
 ) -> Result<Vec<(u32, String)>, Rejection> {
+    split_nested_for(original, edited, bodies, crate::lang::Language::Rust)
+}
+
+pub fn split_nested_for(
+    original: &str,
+    edited: &str,
+    bodies: &[BodyRange],
+    language: crate::lang::Language,
+) -> Result<Vec<(u32, String)>, Rejection> {
     let mut sorted: Vec<&BodyRange> = bodies.iter().collect();
     sorted.sort_by_key(|b| (b.start, std::cmp::Reverse(b.end)));
     let mut tops: Vec<BodyRange> = Vec::new();
@@ -174,7 +192,7 @@ pub fn split_nested(
         tops.push(b.clone());
     }
     let mut out = Vec::new();
-    for (site_id, new_body) in split_bodies(original, edited, &tops)? {
+    for (site_id, new_body) in split_bodies_for(original, edited, &tops, language)? {
         let top = tops
             .iter()
             .find(|t| t.site_id == site_id)
@@ -190,7 +208,9 @@ pub fn split_nested(
             })
             .collect();
         if !inner.is_empty() {
-            if let Ok(sub) = split_nested(&original[top.start..top.end], &new_body, &inner) {
+            if let Ok(sub) =
+                split_nested_for(&original[top.start..top.end], &new_body, &inner, language)
+            {
                 if !sub.is_empty() {
                     out.extend(sub);
                     continue;
@@ -207,11 +227,12 @@ fn push_if_changed(
     b: &BodyRange,
     original: &str,
     body: &str,
+    language: crate::lang::Language,
 ) -> Result<(), Rejection> {
     if body == &original[b.start..b.end] {
         return Ok(());
     }
-    if !braces_balanced(body) {
+    if !braces_balanced_for(body, language) {
         return Err(Rejection::Unbalanced { fqn: b.fqn.clone() });
     }
     out.push((b.site_id, body.to_string()));
@@ -304,6 +325,67 @@ pub fn braces_balanced(body: &str) -> bool {
                         i += 1;
                     }
                 }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
+/// Check braces using the lexical rules of the selected language.
+pub fn braces_balanced_for(body: &str, language: crate::lang::Language) -> bool {
+    if language == crate::lang::Language::Rust {
+        return braces_balanced(body);
+    }
+    let bytes = body.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 && i + 1 != bytes.len() {
+                    return false;
+                }
+            }
+            b'`' | b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if quote != b'`' && bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return false;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
+                    i += 1;
+                }
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                i += 2;
                 continue;
             }
             _ => {}
@@ -727,7 +809,7 @@ fn capture_files(
             &format!("{}{rel}", map.prefix),
         )?)
         .with_context(|| format!("{rel} at {} is not UTF-8", map.commit))?;
-        let bodies = match split_nested(&original, &edited, ranges) {
+        let bodies = match split_nested_for(&original, &edited, ranges, map.language) {
             Ok(bodies) => bodies,
             Err(Rejection::BadRanges(why)) => {
                 problems.push(format!("`{rel}`: {}", Rejection::BadRanges(why)));
@@ -738,7 +820,8 @@ fn capture_files(
                 continue;
             }
             Err(_) => {
-                let (kept, lines_dropped) = keep_body_hunks(&original, &edited, ranges);
+                let (kept, lines_dropped) =
+                    keep_body_hunks_for(&original, &edited, ranges, map.language);
                 dropped.push(format!(
                     "`{rel}`: dropped the edits outside function bodies at line(s) {} of the edited file",
                     lines_dropped
@@ -747,7 +830,7 @@ fn capture_files(
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
-                match split_nested(&original, &kept, ranges) {
+                match split_nested_for(&original, &kept, ranges, map.language) {
                     Ok(bodies) => bodies,
                     Err(why) => {
                         problems.push(format!("`{rel}`: {why}"));
@@ -902,6 +985,15 @@ pub fn attach_intents_detailed(
 /// itself. Returns the result and the first edited line of each dropped
 /// hunk (1-based).
 pub fn keep_body_hunks(original: &str, edited: &str, ranges: &[BodyRange]) -> (String, Vec<usize>) {
+    keep_body_hunks_for(original, edited, ranges, crate::lang::Language::Rust)
+}
+
+fn keep_body_hunks_for(
+    original: &str,
+    edited: &str,
+    ranges: &[BodyRange],
+    language: crate::lang::Language,
+) -> (String, Vec<usize>) {
     let hunks = crate::linediff::diff(
         &crate::linediff::lines(original),
         &crate::linediff::lines(edited),
@@ -910,7 +1002,7 @@ pub fn keep_body_hunks(original: &str, edited: &str, ranges: &[BodyRange]) -> (S
     let mut dropped = Vec::new();
     for i in 0..hunks.len() {
         let alone = crate::linediff::apply(original, edited, &hunks, &[i]);
-        if split_nested(original, &alone, ranges).is_ok() {
+        if split_nested_for(original, &alone, ranges, language).is_ok() {
             kept.push(i);
         } else {
             dropped.push(hunks[i].b.start + 1);
@@ -946,6 +1038,31 @@ mod tests {
     fn t() { assert_eq!(super::add(1, 2), 3); }
 }
 ";
+
+    #[test]
+    fn go_split_accepts_raw_strings_and_runes() {
+        let original = "func f() { return }";
+        let range = BodyRange {
+            site_id: 1,
+            fqn: "f".into(),
+            start: 9,
+            end: original.len(),
+        };
+        let edited = "func f() { println(`}`, '{') }";
+        let result =
+            split_bodies_for(original, edited, &[range], crate::lang::Language::Go).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, "{ println(`}`, '{') }");
+    }
+
+    #[test]
+    fn go_braces_follow_go_lexical_rules() {
+        use crate::lang::Language;
+        for body in ["{ `}` }", "{ '{' }", "{ /* /* */ }", r#"{ "\"}" }"#] {
+            assert!(super::braces_balanced_for(body, Language::Go), "{body}");
+        }
+        assert!(!super::braces_balanced_for("{ /* /* */ } }", Language::Go));
+    }
 
     fn ranges() -> Vec<BodyRange> {
         let body = |fqn: &str, open: &str, close: &str| {

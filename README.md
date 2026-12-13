@@ -1,6 +1,6 @@
 # cargo-quicksilver
 
-**Agentic mutation testing for Rust.**
+**Agentic mutation testing for Rust and Go.**
 
 Quicksilver changes your code on purpose, runs your tests, and reports the
 changes your tests did not notice. Each change is a *mutant*. A mutant that
@@ -51,7 +51,7 @@ your real ones.
 
 ## Dependencies
 
-Quicksilver builds on two existing Rust tools:
+For Rust projects, quicksilver builds on two existing tools:
 
 - **[cargo-nextest](https://nexte.st)** discovers the workspace's test
   binaries and individual tests, and runs the unmodified suite to check
@@ -71,6 +71,11 @@ Both must be on `PATH`. They are executable dependencies:
 [`cargo install`](https://doc.rust-lang.org/cargo/commands/cargo-install.html)
 does not install them automatically with quicksilver, but you can install
 all three in one command below. Existing installations can be reused.
+
+For a pure Go project, the installed standalone `quicksilver` binary needs
+git and Go 1.21 or newer on `PATH`; it does not need mbx or cargo-nextest.
+`--go-race` and CGo also need a host C toolchain. Installing quicksilver
+from source with Cargo requires Rust; a prebuilt binary does not.
 
 
 ## Results on real projects
@@ -95,8 +100,9 @@ shared 96-CPU host; Bifrost ran on a 64-vCPU EC2 host.
 
 ## Quick tutorial
 
-You need Linux or another Unix system, Rust 1.99 or newer and git. Install
-quicksilver and its [dependencies](#dependencies) together:
+For this Rust tutorial, you need Linux or another Unix system, Rust 1.99 or
+newer and git. Install quicksilver and its [dependencies](#dependencies)
+together:
 
 ```
 cargo install --locked cargo-quicksilver cargo-nextest mbx
@@ -205,6 +211,30 @@ test reaches at all, `pending` lists the ones that have no mutant yet, and
 `survivors` collects every missed mutant for review. `cargo quicksilver
 clean` removes everything quicksilver keeps for a repository.
 
+
+## Go projects
+
+Use the standalone `quicksilver` binary in a committed Go module or
+`go.work` workspace. It detects Go from `go.mod` or `go.work` and Rust from
+`Cargo.toml`; a repository containing both must select `--lang go` or
+`--lang rust`, or set `language` in `quicksilver.toml`.
+
+```sh
+quicksilver map
+# Edit a function body in your checkout.
+quicksilver build
+quicksilver test
+quicksilver uncovered
+quicksilver survivors
+quicksilver clean
+```
+
+`quicksilver list` lists built-in mutants and `quicksilver run` tests them;
+`--in-diff origin/main...HEAD` limits a run to changed lines. Go keeps its
+managed worktrees under `.git/quicksilver-go/<workspace-key>/`, separately
+from Rust's `.git/quicksilver/`. See
+[Go projects in RUNNING.md](RUNNING.md#go-projects) for configuration,
+binary integration tests, workspace rules and Go-specific limits.
 
 ## Using quicksilver with a coding agent
 

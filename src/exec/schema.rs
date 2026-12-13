@@ -48,12 +48,63 @@ pub fn execute(
     cancel: Arc<AtomicBool>,
     limit: usize,
 ) -> Result<ExecResult> {
+    execute_inner(cfg, paths, plan, cancel, limit, None)
+}
+
+pub fn execute_go(
+    prepared: &crate::engine::GoPrepared,
+    plan: Plan,
+    cancel: Arc<AtomicBool>,
+    limit: usize,
+) -> Result<ExecResult> {
+    execute_inner(
+        &prepared.cfg,
+        &prepared.paths,
+        plan,
+        cancel,
+        limit,
+        Some(prepared),
+    )
+}
+
+fn execute_inner(
+    cfg: &Config,
+    paths: &Paths,
+    plan: Plan,
+    cancel: Arc<AtomicBool>,
+    limit: usize,
+    go: Option<&crate::engine::GoPrepared>,
+) -> Result<ExecResult> {
     let mut outcomes = Vec::new();
-    let decided = prepare_outcomes(
-        &paths.state.join("outcomes.jsonl"),
-        &cfg.cargo_profile,
-        cfg.resume,
-    )?;
+    let outcomes_path = paths.state.join("outcomes.jsonl");
+    let decided = if cfg.language == crate::lang::Language::Go {
+        let baseline =
+            crate::baseline::load_baseline_report(paths)?.context("Go run requires a baseline")?;
+        let provenance = baseline
+            .go_provenance
+            .context("Go baseline lacks provenance")?;
+        let mut ids: Vec<_> = plan
+            .not_covered
+            .iter()
+            .map(|m| m.id.as_str())
+            .chain(
+                plan.batches
+                    .iter()
+                    .flat_map(|b| b.mutants.iter().map(|p| p.mutant.id.as_str())),
+            )
+            .collect();
+        ids.sort_unstable();
+        let digest = crate::util::sha256_bytes(&serde_json::to_vec(&ids)?);
+        crate::exec::prepare_go_outcomes(
+            &outcomes_path,
+            &provenance,
+            &provenance.commit,
+            &digest,
+            cfg.resume,
+        )?
+    } else {
+        prepare_outcomes(&outcomes_path, &cfg.cargo_profile, cfg.resume)?
+    };
     let decided_ids: std::collections::HashSet<String> =
         decided.iter().map(|o| o.mutant.id.clone()).collect();
     outcomes.extend(decided);
@@ -109,8 +160,14 @@ pub fn execute(
     let paths = Arc::new(paths.clone());
     let progress = crate::progress::Progress::new("run", Some(n_mutants as u64), cfg.quiet);
 
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let failed = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
-        for slot in 0..cfg.build_jobs.max(1) {
+        for slot in 0..if go.is_some() {
+            1
+        } else {
+            cfg.build_jobs.max(1)
+        } {
             let job_rx = job_rx.clone();
             let ready_tx = ready_tx.clone();
             let out_tx = out_tx.clone();
@@ -118,38 +175,65 @@ pub fn execute(
             let paths = Arc::clone(&paths);
             let cancel = Arc::clone(&cancel);
             let cargo_invocations = Arc::clone(&cargo_invocations);
+            let errors = Arc::clone(&errors);
+            let failed = Arc::clone(&failed);
             scope.spawn(move || {
                 let mut worker: Option<PathBuf> = None;
                 while let Ok((package, planned)) = job_rx.recv() {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
                         break;
                     }
                     let w = match &worker {
                         Some(w) => w.clone(),
-                        None => match ensure_worker(&paths, slot) {
+                        None => match if go.is_some() {
+                            Ok(crate::worktree::under(
+                                &paths.workers.join("w01"),
+                                &cfg.prefix,
+                            ))
+                        } else {
+                            ensure_worker(&paths, slot)
+                        } {
                             Ok(w) => {
                                 worker = Some(w.clone());
                                 w
                             }
                             Err(err) => {
-                                tracing::error!("schema worker {slot} clone failed: {err:#}");
+                                failed.store(true, Ordering::Relaxed);
+                                errors
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("schema worker {slot} clone failed: {err:#}"));
                                 return;
                             }
                         },
                     };
-                    let planned_for_err = planned.clone();
                     let dispatch = |r: SchemaReady| -> bool { ready_tx.send(r).is_ok() };
-                    match run_crate(
-                        &cfg,
-                        &paths,
-                        full_suite,
-                        &w,
-                        &package,
-                        planned,
-                        &cargo_invocations,
-                        &cancel,
-                        &dispatch,
-                    ) {
+                    let result = if let Some(go) = go {
+                        run_go_crate(
+                            go,
+                            full_suite,
+                            &w,
+                            &package,
+                            planned,
+                            &cargo_invocations,
+                            &cancel,
+                            &failed,
+                            &dispatch,
+                        )
+                    } else {
+                        run_crate(
+                            &cfg,
+                            &paths,
+                            full_suite,
+                            &w,
+                            &package,
+                            planned,
+                            &cargo_invocations,
+                            &cancel,
+                            &dispatch,
+                        )
+                    };
+                    match result {
                         Ok(CrateDone { unviable, keep }) => {
                             for o in unviable {
                                 if out_tx.send(o).is_err() {
@@ -159,13 +243,12 @@ pub fn execute(
                             let _ = keep;
                         }
                         Err(err) => {
-                            tracing::error!("schema crate {package}: {err:#}");
-                            for p in planned_for_err {
-                                let _ = out_tx.send(Outcome::unviable(
-                                    p.mutant,
-                                    format!("schema crate {package}: {err:#}"),
-                                ));
-                            }
+                            failed.store(true, Ordering::Relaxed);
+                            errors
+                                .lock()
+                                .unwrap()
+                                .push(format!("schema crate {package}: {err:#}"));
+                            return;
                         }
                     }
                 }
@@ -178,6 +261,8 @@ pub fn execute(
             let cfg = Arc::clone(&cfg);
             let cancel = Arc::clone(&cancel);
             let selected_test_ids = Arc::clone(&selected_test_ids);
+            let errors = Arc::clone(&errors);
+            let failed = Arc::clone(&failed);
             scope.spawn(move || {
                 while let Ok(ready) = ready_rx.recv() {
                     if cancel.load(Ordering::Relaxed) {
@@ -194,6 +279,23 @@ pub fn execute(
                     );
                     match observed {
                         Ok(run) => {
+                            if cfg.language == crate::lang::Language::Go
+                                && (run.observations.is_empty()
+                                    || run.observations.iter().any(|o| {
+                                        o.verdict == crate::types::TestVerdict::Infrastructure
+                                    }))
+                            {
+                                failed.store(true, Ordering::Relaxed);
+                                errors.lock().unwrap().push(format!(
+                                    "Go test infrastructure failure for {}: {}",
+                                    ready.planned.mutant.id,
+                                    run.outcome
+                                        .message
+                                        .as_deref()
+                                        .unwrap_or("no usable test evidence")
+                                ));
+                                continue;
+                            }
                             selected_test_ids.lock().unwrap().insert(
                                 ready.planned.mutant.id.clone(),
                                 ready
@@ -212,10 +314,11 @@ pub fn execute(
                             let _ = out_tx.send(run.outcome);
                         }
                         Err(err) => {
-                            let _ = out_tx.send(Outcome::unviable(
-                                ready.planned.mutant.clone(),
-                                err.to_string(),
-                            ));
+                            failed.store(true, Ordering::Relaxed);
+                            errors
+                                .lock()
+                                .unwrap()
+                                .push(format!("schema test execution: {err:#}"));
                         }
                     }
                 }
@@ -228,7 +331,12 @@ pub fn execute(
 
         let collected = Arc::new(Mutex::new(Vec::<Outcome>::new()));
         while let Ok(o) = out_rx.recv() {
-            let _ = append_outcome(&jsonl, &o);
+            if let Err(err) = append_outcome(&jsonl, &o) {
+                errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("cannot record schema outcome: {err:#}"));
+            }
             progress.inc(1);
             collected.lock().unwrap().push(o);
         }
@@ -240,10 +348,17 @@ pub fn execute(
         progress.done(),
         progress.elapsed_secs()
     ));
-    remove_extra_workers(&paths);
+    if go.is_none() {
+        remove_extra_workers(&paths);
+    }
     // QS_KEEP_RUNS=1 keeps staged schema binaries for debugging.
     if std::env::var_os("QS_KEEP_RUNS").is_none() {
         let _ = fs::remove_dir_all(paths.runs.join("schema"));
+    }
+
+    let errors = errors.lock().unwrap();
+    if !errors.is_empty() {
+        bail!("schema infrastructure failure: {}", errors.join("; "));
     }
 
     let selected_test_ids = selected_test_ids.lock().unwrap().clone();
@@ -251,6 +366,298 @@ pub fn execute(
         cargo_invocations: cargo_invocations.load(Ordering::SeqCst),
         outcomes,
         selected_test_ids,
+    })
+}
+
+/// Compile and split interacting Go batches in the shared scheduler.
+#[allow(clippy::too_many_arguments)]
+fn run_go_crate(
+    prepared: &crate::engine::GoPrepared,
+    full_suite: bool,
+    worker: &Path,
+    _package: &str,
+    planned: Vec<PlannedMutant>,
+    builds: &AtomicU64,
+    cancel: &AtomicBool,
+    failed: &AtomicBool,
+    dispatch: &dyn Fn(SchemaReady) -> bool,
+) -> Result<CrateDone> {
+    use crate::lang::go::{
+        build,
+        helper::{GoHelperPackage, ScanRequest},
+        schema::{self as go_schema, IsolationSite, IsolationVariant},
+    };
+    use std::collections::BTreeMap;
+    let cfg = &prepared.cfg;
+    let ctx = &prepared.context;
+    let root = prepared.paths.workers.join("w01");
+    let scan = ctx.helper.scan(&ScanRequest {
+        workspace_root: worker.to_path_buf(),
+        include_generated: cfg.go.include_generated,
+        packages: ctx
+            .packages
+            .iter()
+            .map(|p| GoHelperPackage {
+                import_path: p.import_path.clone(),
+                dir: p.dir.clone().into(),
+                go_files: p.go_files.clone(),
+                cgo_files: p.cgo_files.clone(),
+                test_go_files: p.test_go_files.clone(),
+                x_test_go_files: p.x_test_go_files.clone(),
+                ..Default::default()
+            })
+            .collect(),
+    })?;
+    let mut by_test = BTreeMap::<String, Vec<String>>::new();
+    for t in &prepared.baseline.tests {
+        by_test
+            .entry(t.package.clone())
+            .or_default()
+            .push(t.name.clone());
+    }
+    let test_packages: Vec<_> = ctx
+        .packages
+        .iter()
+        .filter(|p| ctx.provenance.test_packages.contains(&p.import_path))
+        .cloned()
+        .collect();
+    let mut go_cfg = cfg.go.clone();
+    go_cfg.mod_mode = ctx.provenance.mod_mode.clone();
+    let mut unviable = Vec::new();
+    let payloads = planned
+        .iter()
+        .map(|p| {
+            prepared
+                .mutants
+                .iter()
+                .find(|m| m.mutant.id == p.mutant.id)
+                .cloned()
+                .context("missing Go variant payload")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let chunks = chunk_sites(
+        crate::schema::build_go_sites(&payloads)?,
+        cfg.schema_batch_size,
+    );
+    let mut pending = std::collections::VecDeque::new();
+    for chunk in chunks {
+        let ids: BTreeSet<_> = chunk
+            .iter()
+            .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.as_str()))
+            .collect();
+        pending.push_back(
+            planned
+                .iter()
+                .filter(|p| ids.contains(p.mutant.id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    while let Some(batch) = pending.pop_front() {
+        if cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+            break;
+        }
+        let payloads = batch
+            .iter()
+            .map(|p| {
+                prepared
+                    .mutants
+                    .iter()
+                    .find(|m| m.mutant.id == p.mutant.id)
+                    .cloned()
+                    .context("missing Go variant payload")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sites = crate::schema::build_go_sites(&payloads)?;
+        let mut package_counts = BTreeMap::<String, usize>::new();
+        for site in &sites {
+            *package_counts.entry(site.package.clone()).or_default() += 1;
+        }
+        let generated = package_counts
+            .iter()
+            .map(|(name, count)| {
+                let package = ctx
+                    .packages
+                    .iter()
+                    .find(|p| &p.import_path == name)
+                    .context("missing Go package for embed probe")?;
+                Ok((
+                    PathBuf::from(&package.dir).join("zz_qs_rt_quicksilver.go"),
+                    package.name.clone(),
+                    *count,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let generated_refs: Vec<_> = generated
+            .iter()
+            .map(|(path, name, count)| (path.as_path(), name.as_str(), *count))
+            .collect();
+        let mutated: Vec<_> = sites.iter().map(|s| worker.join(&s.path)).collect();
+        go_schema::verify_embed_compatibility(
+            &ctx.env,
+            &go_schema::EmbedProbe {
+                dir: worker,
+                patterns: &["./...".into()],
+                tags: &go_cfg.tags,
+                race: go_cfg.race,
+                vendor: ctx.env.mod_mode(&go_cfg) == "vendor",
+                generated: &generated_refs,
+                mutated: &mutated,
+            },
+        )?;
+        let inputs: Vec<_> = sites
+            .iter()
+            .enumerate()
+            .map(|(slot, s)| IsolationSite {
+                site_id: s.site_id,
+                package: s.package.clone(),
+                path: s.path.clone().into(),
+                slot,
+                variants: s
+                    .variants
+                    .iter()
+                    .map(|v| IsolationVariant {
+                        mutant_id: v.mutant_id.clone(),
+                        call: 0..0,
+                        helper: 0..0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let materialize = |selected: &[IsolationSite]| -> Vec<Site> {
+            sites
+                .iter()
+                .filter_map(|site| {
+                    let input = selected.iter().find(|s| s.site_id == site.site_id)?;
+                    let ids: BTreeSet<_> = input
+                        .variants
+                        .iter()
+                        .map(|v| v.mutant_id.as_str())
+                        .collect();
+                    let mut s = site.clone();
+                    s.variants.retain(|v| ids.contains(v.mutant_id.as_str()));
+                    Some(s)
+                })
+                .collect()
+        };
+        let compile = |selected: &[IsolationSite]| -> Result<(go_schema::BuiltinSchema, build::AttemptBuild)> {
+            let rendered = go_schema::render_builtin_schema(&root, worker, &ctx.helper, &ctx.packages, &scan, &materialize(selected))?;
+            let counter = std::cell::Cell::new(0);
+            let attempt = build::compile_test_attempt_counted(&prepared.paths.session, &root, &cfg.prefix, &ctx.env, &go_cfg, &test_packages, &by_test, &ctx.provenance.commit, "builtin", 0, &ctx.provenance, &rendered.runtime_targets, Some(&counter));
+            builds.fetch_add(counter.get(), Ordering::Relaxed);
+            let attempt = attempt?;
+            let counter = std::cell::Cell::new(0);
+            let production = build::compile_production_counted(&ctx.env, &go_cfg, &ctx.packages, &attempt.attempt_dir, Some(&counter));
+            builds.fetch_add(counter.get(), Ordering::Relaxed);
+            production?;
+            Ok((rendered, attempt))
+        };
+        let isolation = go_schema::isolate_go_schema_with_null_gate(
+            &inputs,
+            |selected| match compile(selected) {
+                Ok(_) => Ok(true),
+                Err(err) => {
+                    let diagnostic = format!("{err:#}");
+                    if diagnostic.contains("Go variant rejected")
+                        || !go_schema::parse_go_compiler_errors(worker, &diagnostic)?.is_empty()
+                    {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
+            },
+            |selected| {
+                let (_schema, attempt) = compile(selected)?;
+                crate::lang::go::edited::gate(
+                    cfg,
+                    &attempt,
+                    worker,
+                    &prepared.baseline.tests,
+                    None,
+                )?;
+                Ok(true)
+            },
+        )?;
+        if !isolation.interactions.is_empty() {
+            if batch.len() < 2 {
+                bail!("Go schema interaction cannot be split further");
+            }
+            let midpoint = batch.len() / 2;
+            pending.push_front(batch[midpoint..].to_vec());
+            pending.push_front(batch[..midpoint].to_vec());
+            continue;
+        }
+        let active_sites = materialize(&isolation.sites);
+        let active_ids: BTreeSet<_> = active_sites
+            .iter()
+            .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.as_str()))
+            .collect();
+        for p in &batch {
+            if !active_ids.contains(p.mutant.id.as_str()) {
+                unviable.push(Outcome::unviable(
+                    p.mutant.clone(),
+                    "Go schema variant does not compile".into(),
+                ));
+            }
+        }
+        if active_ids.is_empty() {
+            continue;
+        }
+        let (mut rendered, attempt) = compile(&isolation.sites)?;
+        null_schema_gate(cfg, &attempt.attempt_dir, worker, &batch)?;
+        let by_id: HashMap<_, _> = batch
+            .iter()
+            .map(|p| (p.mutant.id.clone(), p.clone()))
+            .collect();
+        identity_gate(cfg, &attempt.attempt_dir, worker, &active_sites, &by_id)?;
+        let recording = if !full_suite {
+            let recording = record_sites(cfg, &attempt.attempt_dir, worker, &batch, &active_sites)?;
+            anyhow::ensure!(
+                recording.not_green.is_empty(),
+                "Go recording has non-green baseline tests: {:?}",
+                recording.not_green
+            );
+            Some(recording)
+        } else {
+            None
+        };
+        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+        for p in &batch {
+            if failed.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some((site, variant)) = lookup_variant(&active_sites, &p.mutant.id) else {
+                continue;
+            };
+            let mut selected = p.clone();
+            if let Some(recording) = &recording {
+                selected
+                    .tests
+                    .retain(|t| recording.entered(t, site.site_id));
+                if selected.tests.is_empty() {
+                    unviable.push(Outcome::not_covered(p.mutant.clone()));
+                    continue;
+                }
+            }
+            let ready = SchemaReady {
+                planned: selected,
+                run_dir: attempt.attempt_dir.clone(),
+                tree: worker.to_path_buf(),
+                env: vec![qs_mutant_env(site.site_id, variant)],
+                _batch: batch_tx.clone(),
+            };
+            if !dispatch(ready) {
+                bail!("Go schema dispatch failed");
+            }
+        }
+        drop(batch_tx);
+        while batch_rx.recv().is_ok() {}
+        rendered.snapshot.restore()?;
+    }
+    Ok(CrateDone {
+        unviable,
+        keep: Vec::new(),
     })
 }
 
@@ -368,7 +775,11 @@ fn run_crate(
             restore_files(worker, &snap)?;
             continue;
         }
-        let run_dir = paths.runs.join("schema").join(format!("{package}-{bi}"));
+        let hash = crate::util::sha256_bytes(package.as_bytes());
+        let run_dir = paths
+            .runs
+            .join("schema")
+            .join(format!("{}-{bi}", &hash[..16]));
         stage_binaries(
             cfg,
             &target,
@@ -1123,6 +1534,9 @@ fn stage_tests_inner(
         .collect::<Result<Vec<_>>>()?;
     crate::production::require_selected_binary(cfg, tree, executables)?;
     let manifest = BinariesManifest {
+        language: Default::default(),
+        go_provenance: None,
+        source_digest: None,
         cargo_profile: cfg.cargo_profile.clone(),
         artifact_schema: 1,
         children,

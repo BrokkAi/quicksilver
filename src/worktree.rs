@@ -108,13 +108,62 @@ pub fn root(repo: &Repo) -> PathBuf {
     repo.common_dir.join("quicksilver")
 }
 
+/// Managed tree root for the selected language and workspace.
+pub fn root_for(repo: &Repo, language: crate::lang::Language, prefix: &str) -> PathBuf {
+    match language {
+        crate::lang::Language::Rust => root(repo),
+        crate::lang::Language::Go => repo
+            .common_dir
+            .join("quicksilver-go")
+            .join(crate::lang::workspace_key(prefix)),
+    }
+}
+
+/// An exclusive workspace lock stored outside the trees removed by clean.
+pub struct GoWorkspaceLock(std::fs::File);
+
+impl GoWorkspaceLock {
+    pub fn acquire(repo: &Repo, prefix: &str) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let dir = repo.common_dir.join("quicksilver-go").join(".locks");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.lock", crate::lang::workspace_key(prefix)));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open workspace lock {}", path.display()))?;
+        // SAFETY: file owns a valid descriptor for the lifetime of the guard.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("lock Go workspace");
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for GoWorkspaceLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is still owned by the guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 /// The worktree `name` under [`root`], checked out (detached) at `commit`.
 /// An existing one is moved to `commit` with `--force`, which also undoes
 /// any schema source a crashed run left behind; ignored files such as the
 /// `target` link and the state directory stay.
 pub fn ensure(repo: &Repo, name: &str, commit: &str) -> Result<PathBuf> {
-    let path = root(repo).join(name);
-    let registered = list_ours(repo)?.contains(&path);
+    ensure_in(repo, &root(repo), name, commit)
+}
+
+pub fn ensure_in(repo: &Repo, root: &Path, name: &str, commit: &str) -> Result<PathBuf> {
+    let path = root.join(name);
+    let registered = list_ours_in(repo, root)?.contains(&path);
     if registered && path.join(".git").exists() {
         git(
             &path,
@@ -134,7 +183,7 @@ pub fn ensure(repo: &Repo, name: &str, commit: &str) -> Result<PathBuf> {
                 .with_context(|| format!("remove stale {}", path.display()))?;
         }
     }
-    std::fs::create_dir_all(root(repo))?;
+    std::fs::create_dir_all(root)?;
     git(
         &repo.toplevel,
         &[
@@ -157,14 +206,20 @@ fn path_str(path: &Path) -> Result<&str> {
 /// Tell mbx the worktree's build state is no longer needed, then remove the
 /// worktree. Failures are warnings: cleanup must not fail a run.
 pub fn remove(repo: &Repo, path: &Path) {
-    match Command::new("mbx").arg("clean").arg(path).output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => tracing::warn!(
-            "mbx clean {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(err) => tracing::warn!("mbx clean {}: {err}", path.display()),
+    remove_for(repo, path, true);
+}
+
+pub fn remove_for(repo: &Repo, path: &Path, uses_mbx: bool) {
+    if uses_mbx {
+        match Command::new("mbx").arg("clean").arg(path).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => tracing::warn!(
+                "mbx clean {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(err) => tracing::warn!("mbx clean {}: {err}", path.display()),
+        }
     }
     let Ok(p) = path_str(path) else { return };
     if let Err(err) = git(&repo.toplevel, &["worktree", "remove", "--force", p]) {
@@ -176,13 +231,16 @@ pub fn remove(repo: &Repo, path: &Path) {
 
 /// QS's registered worktrees of this repository.
 pub fn list_ours(repo: &Repo) -> Result<Vec<PathBuf>> {
-    let ours = root(repo);
+    list_ours_in(repo, &root(repo))
+}
+
+pub fn list_ours_in(repo: &Repo, ours: &Path) -> Result<Vec<PathBuf>> {
     let listing = git(&repo.toplevel, &["worktree", "list", "--porcelain"])?;
     Ok(listing
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(PathBuf::from)
-        .filter(|p| p.starts_with(&ours))
+        .filter(|p| p.starts_with(ours))
         .collect())
 }
 
@@ -317,6 +375,37 @@ pub fn require_mbx() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_lock_serializes_and_survives_workspace_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            toplevel: dir.path().to_path_buf(),
+            common_dir: dir.path().to_path_buf(),
+            prefix: String::new(),
+        };
+        let first = GoWorkspaceLock::acquire(&repo, "pkg/").unwrap();
+        let root = root_for(&repo, crate::lang::Language::Go, "pkg/");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = repo
+            .common_dir
+            .join("quicksilver-go/.locks")
+            .join(format!("{}.lock", crate::lang::workspace_key("pkg/")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _second = GoWorkspaceLock::acquire(&repo, "pkg/").unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(path.is_file());
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        thread.join().unwrap();
+        assert!(path.is_file());
+    }
 
     #[test]
     fn shared_paths_normalize_without_escaping_the_git_root() {

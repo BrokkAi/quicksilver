@@ -115,11 +115,18 @@ pub mod __qs_rt {
 "#;
 
 #[derive(Debug, Clone)]
+pub enum SiteVariantPayload {
+    RustReturn(String),
+    GoBuiltinResult(Vec<String>),
+    GoEdited(String),
+}
+
+#[derive(Debug, Clone)]
 pub struct SiteVariant {
     pub index: u32,
     pub mutant_id: String,
     pub return_kind: String,
-    pub return_stmt: String,
+    pub payload: SiteVariantPayload,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +203,15 @@ pub fn replacement_to_return(repl: &str) -> String {
 /// Group mutants into sites. Pre-filtered kinds (`ref`, `impl_trait`, `dyn`)
 /// are returned separately and never injected.
 pub fn build_sites(mutants: &[Mutant]) -> Result<(Vec<Site>, Vec<Mutant>)> {
+    build_sites_with(mutants, |m| {
+        SiteVariantPayload::RustReturn(replacement_to_return(&m.replacement))
+    })
+}
+
+fn build_sites_with(
+    mutants: &[Mutant],
+    mut payload: impl FnMut(&Mutant) -> SiteVariantPayload,
+) -> Result<(Vec<Site>, Vec<Mutant>)> {
     let mut groups: BTreeMap<(String, String, String, usize), Vec<&Mutant>> = BTreeMap::new();
     let mut prefiltered = Vec::new();
     for m in mutants {
@@ -221,7 +237,7 @@ pub fn build_sites(mutants: &[Mutant]) -> Result<(Vec<Site>, Vec<Mutant>)> {
                 index: i as u32,
                 mutant_id: m.id.clone(),
                 return_kind: m.return_kind.clone(),
-                return_stmt: replacement_to_return(&m.replacement),
+                payload: payload(m),
             });
         }
         let identity = variants.len() as u32;
@@ -248,6 +264,22 @@ pub fn build_sites(mutants: &[Mutant]) -> Result<(Vec<Site>, Vec<Mutant>)> {
     Ok((stubs, prefiltered))
 }
 
+/// Group Go mutations using the shared site IDs, retaining their typed
+/// result-only helper assignments for the Go renderer.
+pub fn build_go_sites(
+    mutants: &[crate::lang::go::discover::GoDiscoveredMutant],
+) -> Result<Vec<Site>> {
+    let standard: Vec<_> = mutants.iter().map(|m| m.mutant.clone()).collect();
+    let assignments: std::collections::HashMap<_, _> = mutants
+        .iter()
+        .map(|m| (m.mutant.id.as_str(), &m.builtin_assignments))
+        .collect();
+    let (sites, _) = build_sites_with(&standard, |m| {
+        SiteVariantPayload::GoBuiltinResult(assignments[m.id.as_str()].clone())
+    })?;
+    Ok(sites)
+}
+
 pub fn render_prologue(site: &Site) -> String {
     render_prologue_with_ranges(site).0
 }
@@ -256,9 +288,12 @@ pub fn render_prologue_with_ranges(site: &Site) -> (String, Vec<(u32, String, us
     let mut s = format!(" match crate::__qs_rt::active({:#010x}) {{ ", site.site_id);
     let mut ranges = Vec::new();
     for v in &site.variants {
+        let SiteVariantPayload::RustReturn(return_stmt) = &v.payload else {
+            panic!("Go payload passed to Rust schema renderer");
+        };
         let arm = format!(
             "::core::option::Option::Some({}) => {}, ",
-            v.index, v.return_stmt
+            v.index, return_stmt
         );
         let start = s.len();
         s.push_str(&arm);
@@ -840,6 +875,29 @@ mod tests {
     }
 
     #[test]
+    fn go_builtin_sites_retain_result_only_assignments() {
+        let f = crate::lang::go::helper::ScannedGoFn {
+            package: "example.com/pkg".into(),
+            rel_path: "pkg.go".into(),
+            fqn: "example.com/pkg::F".into(),
+            body_end_byte: 12,
+            returns: vec![crate::lang::go::helper::GoReturn {
+                kind: "bool".into(),
+                type_src: "bool".into(),
+                named: false,
+            }],
+            ..Default::default()
+        };
+        let mutants = crate::lang::go::discover::expand(&f, &[], "{ panic(1) }");
+        let sites = build_go_sites(&mutants).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert!(sites[0].variants.iter().any(|v| matches!(&v.payload, SiteVariantPayload::GoBuiltinResult(a) if a == &["__qs_r0 = true"])));
+        assert!(sites[0]
+            .variants
+            .iter()
+            .any(|v| matches!(&v.payload, SiteVariantPayload::GoBuiltinResult(a) if a.is_empty())));
+    }
+    #[test]
     fn nested_sites_get_offsets_into_the_rewritten_text() {
         let src = "fn outer() -> u32 {\n    fn inner() -> u32 { 1 }\n    inner()\n}\nfn after() -> u32 { 2 }\n";
         let site = |id: u32, fqn: &str, fn_start: usize, body_start: usize, body_end: usize| Site {
@@ -856,7 +914,7 @@ mod tests {
                 index: 0,
                 mutant_id: format!("m-{fqn}"),
                 return_kind: "number".into(),
-                return_stmt: "return 7".into(),
+                payload: SiteVariantPayload::RustReturn("return 7".into()),
             }],
         };
         let outer_start = src.find("fn outer").unwrap();

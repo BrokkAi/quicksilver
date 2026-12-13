@@ -33,6 +33,28 @@ pub fn capture_from(map: &SiteMap, repo: &Path, source: &Path) -> Result<Capture
         &std::fs::read(source).with_context(|| format!("read {}", source.display()))?,
     )
     .with_context(|| format!("parse {}", source.display()))?;
+    let language: crate::lang::Language = serde_json::from_value(
+        json.get("language")
+            .cloned()
+            .unwrap_or(serde_json::Value::String("rust".into())),
+    )
+    .context("read source language")?;
+    ensure!(
+        language == map.language,
+        "cannot carry mutants across languages: source is {language:?}, map is {:?}",
+        map.language
+    );
+    if language == crate::lang::Language::Go {
+        let provenance: crate::lang::GoProvenance = serde_json::from_value(
+            json.get("go_provenance")
+                .cloned()
+                .context("Go source has no provenance")?,
+        )
+        .context("read source Go provenance")?;
+        if Some(&provenance) != map.go_provenance.as_ref() {
+            eprintln!("carrying bodies across Go provenance drift; previous coverage, binaries and verdicts are not imported");
+        }
+    }
     let prior_target: crate::production::Selection = serde_json::from_value(
         json.get("mutation_target")
             .cloned()
@@ -144,7 +166,7 @@ fn rebind(
             old.fqn
         );
         ensure!(
-            crate::capture::braces_balanced(&old.body),
+            crate::capture::braces_balanced_for(&old.body, map.language),
             "{}: replacement is not a balanced body",
             old.fqn
         );
@@ -207,6 +229,9 @@ mod tests {
             scaffolding: None,
         };
         let map = SiteMap {
+            language: Default::default(),
+            go_provenance: None,
+            go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
             cargo_profile: Default::default(),
@@ -317,5 +342,31 @@ mod tests {
             body: "{ false }".into(),
         });
         check(&map, &saved, &mut files, "missing from the new map");
+    }
+
+    #[test]
+    fn refuses_cross_language_imports_in_both_directions() {
+        let (mut map, _, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("state.json");
+        std::fs::write(&source, r#"{"language":"go","mutants":[]}"#).unwrap();
+        assert!(capture_from(&map, dir.path(), &source)
+            .unwrap_err()
+            .to_string()
+            .contains("across languages"));
+        map.language = crate::lang::Language::Go;
+        std::fs::write(&source, r#"{"mutants":[]}"#).unwrap();
+        assert!(capture_from(&map, dir.path(), &source)
+            .unwrap_err()
+            .to_string()
+            .contains("across languages"));
+    }
+
+    #[test]
+    fn go_body_validation_accepts_raw_strings_with_braces() {
+        let (mut map, mut saved, mut files) = fixture();
+        map.language = crate::lang::Language::Go;
+        saved.edits[0].body = "{ return `}` }".into();
+        assert!(rebind(&map, Path::new("unused"), &mut files, &saved).is_ok());
     }
 }

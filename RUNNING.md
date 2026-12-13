@@ -9,6 +9,7 @@ For a short introduction, see the [README](README.md).
 ## Contents
 
 - [Requirements](#requirements)
+- [Go projects](#go-projects)
 - [How quicksilver works](#how-quicksilver-works)
 - [Built-in mutants: `run`](#built-in-mutants-run)
 - [Your own mutants: `map`, `build`, `test`](#your-own-mutants-map-build-test)
@@ -22,7 +23,7 @@ For a short introduction, see the [README](README.md).
 ## Requirements
 
 Quicksilver runs on Linux and other Unix systems; it does not build on
-Windows. You need git, Rust 1.99 or newer,
+Windows. For Rust projects you need git, Rust 1.99 or newer,
 [cargo-nextest](https://nexte.st), and the
 [mbx](https://mr-boxington.jdx.dev/installation) build cache, which
 quicksilver runs every build through. Both executables must be on `PATH`;
@@ -42,6 +43,12 @@ quicksilver leaves the wrapper's build session at start, so that its own
 builds get sessions of their own. `cargo quicksilver --help` lists the
 commands, and `cargo quicksilver <command> --help` their options.
 
+The package also installs the standalone `quicksilver` binary. For Go
+projects, that binary needs git and Go 1.21 or newer on `PATH`; it does not
+need mbx or cargo-nextest. A host C toolchain is needed for CGo and
+`--go-race`. Building or installing quicksilver from source with Cargo
+still requires Rust.
+
 
 ## How quicksilver works
 
@@ -49,7 +56,9 @@ commands, and `cargo quicksilver <command> --help` their options.
   that makes a test fail is **caught**; one that every test passes is
   **missed**, and points at behavior no test checks.
 - Quicksilver tests a **commit**, never uncommitted edits. It builds in its
-  own git worktrees under `.git/quicksilver/`; your checkout is only read.
+  own git worktrees under `.git/quicksilver/` for Rust or
+  `.git/quicksilver-go/<workspace-key>/` for Go; your checkout is read to
+  capture the edits you ask it to test.
 - It puts a small **switch** at the start of every function and compiles
   the workspace once. A mutant is turned on at run time, so one build
   serves many mutants.
@@ -61,6 +70,102 @@ commands, and `cargo quicksilver <command> --help` their options.
 There are two ways to use it. `run` writes simple mutants itself and tests
 them in one command. `map`, `build` and `test` let you, or an agent, write
 realistic mutants by editing function bodies.
+
+
+## Go projects
+
+Run `quicksilver` from a committed module or a directory containing
+`go.work`. It detects `go.mod` or `go.work` as Go and `Cargo.toml` as Rust.
+If both languages are present, choose `--lang go` or `--lang rust`, or set
+`language = "go"` or `language = "rust"` in `quicksilver.toml`. The Go and
+Rust managed roots and their state are separate, so cleaning one leaves the
+other in place.
+
+A Go edited-mutant session follows the same steps as the Rust session:
+
+```sh
+quicksilver map
+# Edit a Go function body in your checkout.
+quicksilver build
+quicksilver test
+quicksilver uncovered
+quicksilver pending
+quicksilver survivors
+quicksilver apply <ID>
+quicksilver apply <ID> --revert
+quicksilver prove <ID> -- go test ./...
+quicksilver build --from /tmp/previous-results.json
+quicksilver clean
+```
+
+`prove` runs the supplied command in your checkout; use the appropriate
+module directory or workspace package arguments for that command. To try
+the built-in mutations, or audit their test selection:
+
+```sh
+quicksilver list
+quicksilver run
+quicksilver run --in-diff origin/main...HEAD
+quicksilver audit-selection --sample 20
+```
+
+The Go selection and build settings can be supplied on the command line or
+in `quicksilver.toml`:
+
+```toml
+language = "go"
+
+[go]
+tags = ["integration"]
+race = false
+short = false
+mod-mode = "vendor"
+include-generated = false
+bin-target = "./cmd/app"
+```
+
+`--go-tags`, `--go-race`, `--go-short`, `--go-mod readonly|vendor`,
+`--go-include-generated`, and `--bin` select the corresponding settings.
+`-p` / `--package` selects a Go package by import path, relative directory,
+or matching package name. Use the same settings for map, build and test;
+if settings change, map again. A `vendor/modules.txt` is detected
+automatically when no mod mode is specified. `--go-mod vendor` explicitly
+selects vendor mode, including for child Go commands. Go workspace mode
+does not allow `-mod=mod`.
+
+Use `--bin ./cmd/app` (or `[go] bin-target`) when tests execute a production
+CLI. The target may also be its import path or a unique directory basename,
+and must be a `main` package. Quicksilver builds and stages it for clean
+baseline tests and every schema generation. Tests can invoke the absolute
+path in `QUICKSILVER_BIN_EXE_APP`, or run `app` through `PATH`. For other
+names the variable suffix is uppercase with non-alphanumeric characters
+replaced by `_`. The staged `bin` directory is prepended even when
+`[test-env]` sets `PATH`. Missing or changed staged executables stop testing
+as infrastructure errors. Tests that set a child process's `exec.Cmd.Env`
+must preserve the `QS_` variables for that child to record and activate
+mutants.
+
+In a `go.work` workspace, each `use` directory must be under the directory
+containing `go.work`, after resolving symlinks. Place `go.work` at the
+common ancestor or run from the repository root if modules are siblings
+outside that directory. Local `replace` targets in `go.work` and `go.mod`
+must stay within the managed git worktree, including through symlinks.
+
+Go v1 deliberately leaves some functions out of mutation. These include
+functions with a bare `recover()`, stack-sensitive `runtime.Caller`,
+`runtime.Callers` or `t.Helper()` calls, generic receiver methods, blank
+type parameters, `init()` and `func _()`, sensitive compiler directives,
+and files with `//line` or `/*line*/` directives. CGo source is not mutated.
+Quicksilver refuses conflicting `//go:embed` inputs and edited bodies that
+would remove a file's sole use of an import. Interacting edited variant
+combinations that cannot be built together remain `Pending` for review.
+
+Go selection and execution use top-level tests, including their subtests,
+as the unit of isolation. A panic that exits with status 2 can count as a
+kill only after confirmation against the null run, including panics before
+a test starts. `--go-race` builds and tests with the race detector; its
+diagnostics are retained when a failing mutant is reported. Skipped tests
+and malformed test harness output do not count as kills.
 
 
 ## Built-in mutants: `run`
@@ -729,13 +834,13 @@ config files are copied in. A test that needs other files from your home
 directory fails in the sandbox and selects no mutants.
 
 `--no-sandbox`, or `enabled = false` under `[sandbox]`, runs tests in your
-own environment. The baseline `cargo nextest run`, which runs no mutants,
+own environment. The Rust baseline `cargo nextest run`, which runs no mutants,
 keeps your HOME/TMP defaults, with any explicit `[test-env]` overrides.
 
 ### The test environment
 
 For schema recording and mutant checks, Quicksilver runs each test itself,
-one process per test, outside nextest and mbx. A test gets what nextest
+one process per test, outside nextest and mbx. A Rust test gets what nextest
 gives it: `CARGO` (the toolchain's
 own cargo, not a wrapper), `CARGO_MANIFEST_DIR`, the `CARGO_PKG_*`
 variables of its package, `NEXTEST=1`, `NEXTEST_EXECUTION_MODE` and
@@ -744,10 +849,11 @@ so `cargo` and `rustc` on `PATH` are the toolchain's even when a wrapper,
 such as mbx's, comes first in yours. It does not get `CARGO_TARGET_DIR`,
 and it does not run inside mbx's build session.
 
-`[test-env]` sets more variables for every test process, and wins over all
-of the above. These settings also reach baseline tests and test listing,
-while builds receive only `[build-env]`. This requires nextest 0.9.98 or
-later when `[test-env]` is nonempty. `{sandbox}` stands for a private
+`[test-env]` sets more variables for every test process, and wins over the
+Rust defaults above. For Go, the staged binary directory is prepended to
+the resulting `PATH` when `--bin` is set. These settings also reach baseline
+tests and test listing, while builds receive only `[build-env]`. Rust
+requires nextest 0.9.98 or later when `[test-env]` is nonempty. `{sandbox}` stands for a private
 directory for that test invocation, including during the baseline. During
 nextest runs, QS reclaims completed tests' directories in the background
 and performs a final cleanup when nextest exits. Live tests keep their
@@ -791,10 +897,13 @@ no mutant active.
 
 ## Clean up
 
-Quicksilver builds in git worktrees under `.git/quicksilver/`, which
-`git worktree list` shows. To remove them and everything quicksilver keeps
-for the repository:
+Quicksilver builds in git worktrees under `.git/quicksilver/` for Rust and
+`.git/quicksilver-go/<workspace-key>/` for Go, which `git worktree list`
+shows. To remove the selected language's worktrees and state:
 
 ```
 cargo quicksilver clean
 ```
+
+For Go, run `quicksilver --lang go clean`. In a polyglot repository, select
+`--lang rust` or `--lang go` to clean that language's state.

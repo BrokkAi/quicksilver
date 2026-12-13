@@ -8,6 +8,12 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<crate::lang::Language>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_invocations: Option<u64>,
     #[serde(default)]
     pub cargo_profile: crate::cargo_profile::CargoProfile,
     /// The target triple the verdicts were measured on: a survivor on one
@@ -127,10 +133,32 @@ pub fn write_json_with_profile(
     cargo_invocations: u64,
     profile: &crate::cargo_profile::CargoProfile,
 ) -> Result<()> {
+    write_json_with_metadata(path, outcomes, cargo_invocations, profile, None, None, None)
+}
+
+pub fn write_json_with_metadata(
+    path: &Path,
+    outcomes: &[Outcome],
+    cargo_invocations: u64,
+    profile: &crate::cargo_profile::CargoProfile,
+    language: Option<crate::lang::Language>,
+    go_provenance: Option<crate::lang::GoProvenance>,
+    build_invocations: Option<u64>,
+) -> Result<()> {
     let counts = OutcomeCounts::from_outcomes(outcomes);
+    let target = if language == Some(crate::lang::Language::Go) {
+        go_provenance
+            .as_ref()
+            .map(|p| format!("{}-{}", p.goos, p.goarch))
+    } else {
+        crate::target::host_triple(Path::new(".")).ok()
+    };
     let mut report = JsonReport {
+        language,
+        go_provenance,
+        build_invocations,
         cargo_profile: profile.clone(),
-        target: crate::target::host_triple(Path::new(".")).ok(),
+        target,
         outcomes: outcomes.to_vec(),
         counts: CountReport::from(&counts),
     };
@@ -203,6 +231,12 @@ pub fn print_exhaustive(outcomes: &[Outcome]) {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<crate::lang::Language>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_invocations: Option<u64>,
     pub sample_size: usize,
     pub agreements: usize,
     pub disagreements: Vec<AuditDisagreement>,
@@ -260,6 +294,9 @@ pub fn audit_compare(selected: &[Outcome], full: &[Outcome]) -> AuditReport {
         });
     }
     AuditReport {
+        language: None,
+        go_provenance: None,
+        build_invocations: None,
         sample_size: selected.len(),
         agreements,
         disagreements,

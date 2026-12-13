@@ -1,0 +1,1971 @@
+use cargo_quicksilver::lang::go::test_run::{classify_go_attempt, GoFrameParser, GoTestOutcome};
+use std::{fs, process::Command};
+
+#[test]
+fn raw_go_test_framing_and_split_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/spike\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("spike_test.go"),
+        r#"package spike
+import ("fmt"; "testing")
+func TestFrame(t *testing.T) { fmt.Print("partial"); t.Run("sub", func(t *testing.T) {}) }
+"#,
+    )
+    .unwrap();
+    let bin = dir.path().join("testbin");
+    let output = Command::new("go")
+        .args(["test", "-c", "-vet=off", "-o"])
+        .arg(&bin)
+        .current_dir(dir.path())
+        .env("GOWORK", "off")
+        .env("GO111MODULE", "on")
+        .env("GOFLAGS", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(bin)
+        .args([
+            "-test.run=^TestFrame$",
+            "-test.count=1",
+            "-test.paniconexit0",
+            "-test.v=test2json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output
+            .stdout
+            .windows(b"\x16=== RUN   TestFrame".len())
+            .any(|w| w == b"\x16=== RUN   TestFrame"),
+        "{:?}",
+        output.stdout
+    );
+    let mut parser = GoFrameParser::new("TestFrame");
+    for chunk in output.stdout.chunks(3) {
+        parser.push(chunk);
+    }
+    let evidence = parser.finish();
+    assert_eq!(
+        classify_go_attempt(output.status, &evidence),
+        GoTestOutcome::Passed,
+        "{evidence:?}: {:?}",
+        output.stdout
+    );
+}
+
+#[test]
+fn toolchain_runner_and_runtime_recording() {
+    use cargo_quicksilver::lang::go::{
+        schema::{runtime_source, WorkerSnapshot},
+        test_run::{compile_production, compile_test_binary, read_recorded_sites, run_test},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        time::Duration,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/recorder\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("sample.go"), "package recorder\nfunc Value() int { if __qs_rt_active(12, 0) == 0 { return 2 }; return 1 }\n").unwrap();
+    fs::write(dir.path().join("sample_test.go"), "package recorder\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value() != 1 { t.Fatal(\"bad\") } }\n").unwrap();
+    let runtime = dir.path().join("zz_qs_rt_quicksilver.go");
+    let mut snapshot = WorkerSnapshot::new(dir.path()).unwrap();
+    snapshot.reserve_generated(&runtime).unwrap();
+    fs::write(&runtime, runtime_source("recorder", 1).unwrap()).unwrap();
+    let recording = dir.path().join("recording");
+    fs::write(&recording, "").unwrap();
+    let mut overrides = BTreeMap::new();
+    overrides.insert("GO111MODULE".into(), "off".into());
+    overrides.insert("GOFLAGS".into(), "-run=BAD".into());
+    overrides.insert("QS_RECORD_SITES".into(), recording.as_os_str().into());
+    let env =
+        ResolvedGoEnv::resolve(dir.path(), dir.path(), WorkspaceMode::Module, &overrides).unwrap();
+    let pkgs = env
+        .load_packages(dir.path(), &[".".into()], &[], false, false)
+        .unwrap();
+    assert!(pkgs
+        .iter()
+        .any(|p| p.import_path == "example.com/recorder" && p.test_go_files == ["sample_test.go"]));
+    compile_production(&env, dir.path(), &[".".into()], dir.path()).unwrap();
+    let binary = compile_test_binary(&env, dir.path(), ".", dir.path()).unwrap();
+    let result = run_test(
+        &binary,
+        "TestValue",
+        false,
+        Duration::from_secs(10),
+        &env,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.outcome,
+        GoTestOutcome::Passed,
+        "{:?}",
+        result.diagnostic_tail
+    );
+    assert_eq!(
+        read_recorded_sites(
+            &fs::read_to_string(recording).unwrap(),
+            &BTreeSet::from([12])
+        )
+        .unwrap(),
+        BTreeSet::from([12])
+    );
+    assert!(read_recorded_sites("12\ninvalid\n", &BTreeSet::from([12])).is_err());
+    assert!(read_recorded_sites("13\n", &BTreeSet::from([12])).is_err());
+    drop(snapshot);
+    assert!(!runtime.exists());
+}
+
+#[test]
+fn framed_subtest_attributes_and_fake_output() {
+    let mut parser = GoFrameParser::new("TestX");
+    parser.push(b"--- PASS: TestX (0.0s)\n\x16=== RUN   TestX\n\x16=== ATTR  TestX key value\n\x16    --- PASS: TestX/sub (0.0s)\n\x16--- PASS: TestX (0.0s)\n\x16PASS\n");
+    let e = parser.finish();
+    assert!(e.saw_run && e.saw_pass && !e.malformed);
+}
+
+#[test]
+fn helper_catalog_uses_selected_go_toolchain() {
+    use cargo_quicksilver::lang::go::{
+        helper::GoHelper,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/catalog\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("sample_test.go"),
+        r#"package catalog
+import t "testing"
+func TestThing(x *t.T) {}
+func TestMain(m *t.M) {}
+func BenchmarkOnly(b *t.B) {}
+"#,
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let source = "package catalog\r\nfunc (x *Box[T]) Method() int { return 3 }\r\n";
+    let locations = helper
+        .locate(source, "example.com/catalog::(*Box).Method")
+        .unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(&source[locations[0].body.clone()], "{ return 3 }");
+    let response = serde_json::to_value(helper.catalog_tests(&serde_json::from_value(serde_json::json!({"cmd":"catalog-tests", "packages":[{"import_path":"example.com/catalog", "dir":dir.path(), "test_go_files":["sample_test.go"]}]})).unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        response["tests"]["example.com/catalog"],
+        serde_json::json!(["TestThing"])
+    );
+}
+
+#[test]
+fn compiler_locations_and_local_replace_are_bounded() {
+    use cargo_quicksilver::lang::go::{
+        schema::parse_go_compiler_errors, toolchain::validate_replacements,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("go.mod"),
+        "module example.com/x\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("x.go"), "package x\nvar café = 1\n").unwrap();
+    let errors = parse_go_compiler_errors(
+        root.path(),
+        "./x.go:2:5: broken\nx.go:2: no column\n../outside.go:1:1: ignored\n",
+    )
+    .unwrap();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].path, std::path::Path::new("x.go"));
+    assert!(errors.iter().all(|e| e.end > e.start));
+    fs::write(
+        root.path().join("go.mod"),
+        format!(
+            "module example.com/x\nreplace example.com/y => {}\n",
+            external.path().display()
+        ),
+    )
+    .unwrap();
+    assert!(validate_replacements(root.path(), root.path()).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(external.path(), root.path().join("linked")).unwrap();
+        fs::write(
+            root.path().join("go.mod"),
+            "module example.com/x\nreplace example.com/y => ./linked\n",
+        )
+        .unwrap();
+        assert!(validate_replacements(root.path(), root.path()).is_err());
+    }
+}
+
+#[test]
+fn helper_scan_and_render_against_go() {
+    use cargo_quicksilver::lang::go::{
+        helper::GoHelper,
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/render\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package sample\r\nfunc Add(x int) int { return x + 1 }\r\nfunc rescue() { _ = (recover)() }\r\ntype Box[T any] struct{}\r\nfunc (b *Box[T]) Method() {}\r\n";
+    fs::write(dir.path().join("sample.go"), source).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = serde_json::to_value(helper.scan(&serde_json::from_value(serde_json::json!({"cmd":"scan","workspace_root":dir.path(),"packages":[{"import_path":"example.com/render","dir":dir.path(),"go_files":["sample.go"]}]})).unwrap()).unwrap()).unwrap();
+    let functions = scan["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 1, "{scan}");
+    let f = &functions[0];
+    assert!(scan["dropped"].as_array().unwrap().len() >= 2);
+    let site = serde_json::json!({"site_id": 11, "slot":0,"fqn": f["fqn"],"body_start_byte":f["body_start_byte"],"body_end_byte":f["body_end_byte"],"identity_variant":1,"variants":[{"index":0,"mutant_id":"mut","kind":"edited","body":"{ return x + 2 }"}]});
+    let rendered = serde_json::to_value(helper.render_file_schema(&serde_json::from_value(serde_json::json!({"cmd":"render-file-schema", "workspace_root":dir.path(), "rel_path":"sample.go","clean_sha256":format!("{:x}", Sha256::digest(source.as_bytes())),"sites":[site]})).unwrap()).unwrap()).unwrap();
+    let patched = rendered["patched_source"].as_str().unwrap();
+    fs::write(dir.path().join("sample.go"), patched).unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt_quicksilver.go"),
+        runtime_source("sample", 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("sample_test.go"), "package sample\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1)!=3 { t.Fatal(Add(1)) } }\n").unwrap();
+    let out = Command::new("go")
+        .args(["test", "-vet=off", "."])
+        .env("QS_MUTANT", "11:0")
+        .env("GOWORK", "off")
+        .env("GOFLAGS", "")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn isolation_keeps_identity_sites_and_reports_interaction() {
+    use cargo_quicksilver::lang::go::schema::{isolate_go_schema, IsolationSite, IsolationVariant};
+    let mk = |site_id, name: &str, id: Option<&str>| IsolationSite {
+        site_id,
+        package: "p".into(),
+        path: name.into(),
+        slot: 42,
+        variants: id
+            .map(|id| {
+                vec![IsolationVariant {
+                    mutant_id: id.into(),
+                    call: 0..1,
+                    helper: 2..3,
+                }]
+            })
+            .unwrap_or_default(),
+    };
+    let sites = vec![
+        mk(1, "good.go", None),
+        mk(2, "bad.go", None),
+        mk(3, "a.go", Some("A")),
+        mk(4, "b.go", Some("B")),
+        mk(5, "c.go", Some("bad")),
+    ];
+    let outcome = isolate_go_schema(&sites, |sites| {
+        let identity_ok = !sites.iter().any(|s| s.site_id == 2);
+        let names: Vec<_> = sites
+            .iter()
+            .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.as_str()))
+            .collect();
+        Ok(identity_ok
+            && !names.contains(&"bad")
+            && !(names.contains(&"A") && names.contains(&"B")))
+    })
+    .unwrap();
+    assert_eq!(outcome.dropped_sites, vec![2]);
+    assert_eq!(outcome.unviable, vec!["bad"]);
+    assert_eq!(outcome.interactions, vec![vec!["A", "B"]]);
+    assert_eq!(outcome.sites[0].site_id, 1);
+    assert!(outcome.sites[0].variants.is_empty());
+    assert_eq!(
+        outcome.sites.iter().map(|s| s.slot).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+}
+
+#[test]
+fn embed_probe_restores_generated_runtime_on_conflict() {
+    use cargo_quicksilver::lang::go::{
+        schema::{verify_embed_compatibility, EmbedProbe},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/embeds\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("sample.go"),
+        "package embeds\nimport \"embed\"\n//go:embed *.go\nvar Files embed.FS\n",
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let path = dir.path().join("zz_qs_rt_quicksilver.go");
+    let generated = [(&*path, "embeds", 1)];
+    let patterns = vec![".".to_owned()];
+    let probe = EmbedProbe {
+        dir: dir.path(),
+        patterns: &patterns,
+        tags: &[],
+        race: false,
+        vendor: false,
+        generated: &generated,
+        mutated: &[],
+    };
+    assert!(verify_embed_compatibility(&env, &probe).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn generic_builtin_result_helper_compiles() {
+    use cargo_quicksilver::lang::go::{
+        helper::GoHelper,
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/generic\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package generic\nimport \"time\"\nfunc zero() time.Time { return time.Time{} }\nfunc F[T any](time int, _ T) (time.Time, error) { return zero(), nil }\n";
+    fs::write(dir.path().join("sample.go"), source).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = serde_json::to_value(helper.scan(&serde_json::from_value(serde_json::json!({"cmd":"scan","workspace_root":dir.path(),"packages":[{"import_path":"example.com/generic","dir":dir.path(),"go_files":["sample.go"]}]})).unwrap()).unwrap()).unwrap();
+    let f = scan["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["fqn"] == "example.com/generic::F")
+        .unwrap();
+    let site = serde_json::json!({"site_id":12,"slot":0,"fqn":f["fqn"],"body_start_byte":f["body_start_byte"],"body_end_byte":f["body_end_byte"],"identity_variant":1,"variants":[{"index":0,"mutant_id":"builtin","kind":"builtin_result"}]});
+    let render = serde_json::to_value(helper.render_file_schema(&serde_json::from_value(serde_json::json!({"cmd":"render-file-schema","workspace_root":dir.path(),"rel_path":"sample.go","clean_sha256":format!("{:x}",Sha256::digest(source)),"sites":[site]})).unwrap()).unwrap()).unwrap();
+    fs::write(
+        dir.path().join("sample.go"),
+        render["patched_source"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt_quicksilver.go"),
+        runtime_source("generic", 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("sample_test.go"), "package generic\nimport \"testing\"\nfunc TestF(t *testing.T) { v,e:=F[int](0, 1); if !v.IsZero() || e!=nil { t.Fatal(v,e) } }\n").unwrap();
+    let out = Command::new("go")
+        .args(["test", "-vet=off", "."])
+        .env("QS_MUTANT", "12:0")
+        .env("GOWORK", "off")
+        .env("GOFLAGS", "")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_file(dir.path().join("zz_qs_rt_quicksilver.go")).unwrap();
+    let start = f["body_start_byte"].as_u64().unwrap() as usize;
+    let end = f["body_end_byte"].as_u64().unwrap() as usize;
+    fs::write(
+        dir.path().join("sample.go"),
+        format!(
+            "{}{{ return zero(), nil }}{}",
+            &source[..start],
+            &source[end..]
+        ),
+    )
+    .unwrap();
+    let physical = Command::new("go")
+        .args(["test", "-vet=off", "."])
+        .env_remove("QS_MUTANT")
+        .env("GOWORK", "off")
+        .env("GOFLAGS", "")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        physical.status.success(),
+        "{}",
+        String::from_utf8_lossy(&physical.stderr)
+    );
+}
+
+#[test]
+fn physical_compile_rejects_lost_import_and_restores() {
+    use cargo_quicksilver::lang::go::{
+        schema::verify_physical_variant,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/importcheck\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package sample\nimport \"fmt\"\nfunc F() string { return fmt.Sprint(1) }\n";
+    fs::write(dir.path().join("sample.go"), source).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "sample.go"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let edited = b"package sample\nimport \"fmt\"\nfunc F() string { return \"x\" }\n".to_vec();
+    let ok = verify_physical_variant(
+        &env,
+        dir.path(),
+        ".",
+        &[("sample.go".into(), edited)],
+        dir.path(),
+    )
+    .unwrap();
+    assert!(!ok);
+    let shadowed = b"package sample\nimport \"fmt\"\ntype localFormatter struct{}\nfunc (localFormatter) Sprint(_ int) string { return \"\" }\nfunc F() string { fmt := localFormatter{}; return fmt.Sprint(1) }\n".to_vec();
+    assert!(!verify_physical_variant(
+        &env,
+        dir.path(),
+        ".",
+        &[("sample.go".into(), shadowed)],
+        dir.path()
+    )
+    .unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sample.go")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn helper_callers_ignore_comments_strings_and_own_body() {
+    use cargo_quicksilver::lang::go::{
+        helper::GoHelper,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/callers\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let own = "package callers\nfunc Needle() { Needle() }\n";
+    fs::write(dir.path().join("one.go"), own).unwrap();
+    fs::write(
+        dir.path().join("other.go"),
+        "package callers\n// Needle\nvar s = \"Needle\"\n",
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let candidates = serde_json::json!([{"name":"Needle","fqn":"pkg::Needle","rel_path":"one.go","fn_start_byte":16,"fn_end_byte":own.len()}]);
+    let req = serde_json::json!({"workspace_root":dir.path(),"files":["one.go","other.go"],"candidates":candidates});
+    let mut rpc = req.clone();
+    rpc["cmd"] = "callers".into();
+    let response = serde_json::to_value(
+        helper
+            .callers(&serde_json::from_value(rpc.clone()).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(response["callers"].get("pkg::Needle").is_none());
+    fs::write(
+        dir.path().join("other.go"),
+        "package callers\nfunc Use() { Needle() }\n",
+    )
+    .unwrap();
+    let mut rpc = req.clone();
+    rpc["cmd"] = "callers".into();
+    let response = serde_json::to_value(
+        helper
+            .callers(&serde_json::from_value(rpc.clone()).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        response["callers"]["pkg::Needle"],
+        serde_json::json!(["other.go"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_kills_go_test_child_process_group() {
+    use cargo_quicksilver::lang::go::{
+        test_run::{compile_test_binary, run_test, GoTestOutcome},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/timeout\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("sample_test.go"),
+        r#"package timeout
+import ("os/exec"; "testing"; "time")
+func TestHang(t *testing.T) {
+ c := exec.Command("sh", "-c", "sleep 1; echo leaked > leaked")
+ if err := c.Start(); err != nil { t.Fatal(err) }
+ time.Sleep(10*time.Second)
+}
+"#,
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let bin = compile_test_binary(&env, dir.path(), ".", dir.path()).unwrap();
+    let outcome = run_test(
+        &bin,
+        "TestHang",
+        false,
+        Duration::from_millis(250),
+        &env,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(outcome.outcome, GoTestOutcome::Timeout);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        !dir.path().join("leaked").exists(),
+        "child survived timeout"
+    );
+}
+
+#[test]
+fn typed_helper_flags_only_edits_that_risk_import_usage() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/flags\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package flags\nimport \"fmt\"\ntype localFormatter struct{}\nfunc (localFormatter) Sprint(_ int) string { return \"\" }\nfunc F() string { return fmt.Sprint(1) }\nfunc G() int { return 1 }\n";
+    fs::write(dir.path().join("flags.go"), source).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let pkg = GoHelperPackage {
+        import_path: "example.com/flags".into(),
+        dir: dir.path().into(),
+        go_files: vec!["flags.go".into()],
+        ..Default::default()
+    };
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![pkg],
+            ..Default::default()
+        })
+        .unwrap();
+    let find = |suffix: &str| {
+        scan.functions
+            .iter()
+            .find(|f| f.fqn.ends_with(suffix))
+            .unwrap()
+    };
+    let site = |f: &cargo_quicksilver::lang::go::helper::ScannedGoFn, body: &str| GoSiteRequest {
+        site_id: 1,
+        slot: 0,
+        fqn: f.fqn.clone(),
+        body_start_byte: f.body_start_byte,
+        body_end_byte: f.body_end_byte,
+        identity_variant: Some(2),
+        variants: vec![GoVariantRequest {
+            index: 0,
+            mutant_id: "x".into(),
+            kind: "edited".into(),
+            body: body.into(),
+            ..Default::default()
+        }],
+    };
+    let render = |s| {
+        helper
+            .render_file_schema(&RenderSchemaRequest {
+                workspace_root: dir.path().into(),
+                rel_path: "flags.go".into(),
+                clean_sha256: format!("{:x}", Sha256::digest(source)),
+                sites: vec![s],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        render(site(find("::F"), "{ return fmt.Sprint(2) }"))
+            .needs_physical_compile_check
+            .len(),
+        0
+    );
+    assert_eq!(
+        render(site(find("::G"), "{ return 2 }"))
+            .needs_physical_compile_check
+            .len(),
+        0
+    );
+    assert_eq!(
+        render(site(find("::F"), "{ return \"removed\" }"))
+            .needs_physical_compile_check
+            .len(),
+        1
+    );
+    assert_eq!(
+        render(site(
+            find("::F"),
+            "{ fmt := localFormatter{}; return fmt.Sprint(2) }"
+        ))
+        .needs_physical_compile_check
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn differential_multiple_files_generics_receivers_and_named_returns() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/diff\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let a = r#"package diff
+type Calc struct{}
+func (Calc) check(xs []int) (int,error) { return len(xs), nil }
+func (c *Calc) Sum(xs ...int) (total int, err error) {
+ n, err := c.check(xs)
+ if err != nil { return }
+loop:
+ for i := 0; i < n; i++ { if xs[i] < 0 { break loop }; total += xs[i] }
+ return
+}
+func Map[T any, U any](x T, f func(T) U) U { return f(x) }
+"#;
+    let b = r#"package diff
+func Doub(a, b int, _ string) int { return a+b }
+func Unnamed(int) int { return 1 }
+func (Calc) Value(x int) int { return x+1 }
+"#;
+    let test = r#"package diff
+import "testing"
+func TestValues(t *testing.T) {
+ c:=Calc{}
+ if n,_:=c.Sum(1,2); n!=3 { t.Fatal("sum",n) }
+ if got:=Map(4,func(v int) int { return v*2 }); got!=8 { t.Fatal("map",got) }
+ if got:=Doub(1,2,""); got!=3 { t.Fatal("doub",got) }
+ if got:=Unnamed(7); got!=1 { t.Fatal("unnamed",got) }
+ if got:=c.Value(3); got!=4 { t.Fatal("value",got) }
+}
+"#;
+    fs::write(dir.path().join("a.go"), a).unwrap();
+    fs::write(dir.path().join("b.go"), b).unwrap();
+    fs::write(dir.path().join("diff_test.go"), test).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/diff".into(),
+                dir: dir.path().into(),
+                go_files: vec!["a.go".into(), "b.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let cases=[("::(*Calc).Sum", "{ n, err := c.check(xs); if err != nil { return }; loop: for i:=0;i<n;i++ { if xs[i]<0 { break loop }; total += 2*xs[i] }; return }"),("::Map","{ var result U; return result }"),("::Doub","{ return a-b }"),("::Unnamed","{ return 2 }"),("::(Calc).Value","{ return x+2 }")];
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("a.go", a);
+    files.insert("b.go", b);
+    let mut sites: Vec<(String, GoSiteRequest, String)> = Vec::new();
+    for (slot, (name, body)) in cases.iter().enumerate() {
+        let f = scan
+            .functions
+            .iter()
+            .find(|f| f.fqn.ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}: {:?}", scan.functions));
+        sites.push((
+            f.rel_path.to_string_lossy().into_owned(),
+            GoSiteRequest {
+                site_id: (slot + 1) as u32,
+                slot,
+                fqn: f.fqn.clone(),
+                body_start_byte: f.body_start_byte,
+                body_end_byte: f.body_end_byte,
+                identity_variant: Some(1),
+                variants: vec![GoVariantRequest {
+                    index: 0,
+                    mutant_id: format!("m{slot}"),
+                    kind: "edited".into(),
+                    body: (*body).into(),
+                    ..Default::default()
+                }],
+            },
+            (*body).into(),
+        ));
+    }
+    let mut patched = std::collections::BTreeMap::new();
+    for (path, source) in &files {
+        let req = RenderSchemaRequest {
+            workspace_root: dir.path().into(),
+            rel_path: (*path).into(),
+            clean_sha256: format!("{:x}", Sha256::digest(source.as_bytes())),
+            sites: sites
+                .iter()
+                .filter(|(p, _, _)| p == path)
+                .map(|(_, s, _)| s.clone())
+                .collect(),
+            ..Default::default()
+        };
+        let result = helper.render_file_schema(&req).unwrap();
+        assert!(
+            result.rejected_variants.is_empty(),
+            "{:?}",
+            result.rejected_variants
+        );
+        patched.insert(*path, result.patched_source);
+    }
+    let runtime = dir.path().join("zz_qs_rt_quicksilver.go");
+    let run = |mutation: Option<String>| {
+        let mut cmd = Command::new("go");
+        cmd.args(["test", "-vet=off", "-count=1", "."])
+            .current_dir(dir.path())
+            .env("GOWORK", "off")
+            .env("GOFLAGS", "");
+        if let Some(mutation) = mutation {
+            cmd.env("QS_MUTANT", mutation);
+        } else {
+            cmd.env_remove("QS_MUTANT");
+        }
+        cmd.output().unwrap()
+    };
+    for (name, source) in &patched {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    fs::write(&runtime, runtime_source("diff", 5).unwrap()).unwrap();
+    let recording = dir.path().join("recorded");
+    fs::write(&recording, "").unwrap();
+    let record_run = Command::new("go")
+        .args(["test", "-vet=off", "-count=1", "."])
+        .current_dir(dir.path())
+        .env("GOWORK", "off")
+        .env("GOFLAGS", "")
+        .env_remove("QS_MUTANT")
+        .env("QS_RECORD_SITES", &recording)
+        .output()
+        .unwrap();
+    assert!(
+        record_run.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&record_run.stdout),
+        String::from_utf8_lossy(&record_run.stderr)
+    );
+    let recorded: std::collections::BTreeSet<_> = fs::read_to_string(&recording)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded,
+        ["1", "2", "3", "4", "5"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+    fs::remove_file(&runtime).unwrap();
+    for (path, site, body) in &sites {
+        for (name, source) in &patched {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        fs::write(&runtime, runtime_source("diff", 5).unwrap()).unwrap();
+        let schema = run(Some(format!("{}:0", site.site_id)));
+        fs::remove_file(&runtime).unwrap();
+        for (name, source) in &files {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        let original = files[path.as_str()];
+        let physical = format!(
+            "{}{}{}",
+            &original[..site.body_start_byte],
+            body,
+            &original[site.body_end_byte..]
+        );
+        fs::write(dir.path().join(path), physical).unwrap();
+        let physical = run(None);
+        assert_eq!(
+            schema.status.success(),
+            physical.status.success(),
+            "{}: schema={} {}, physical={} {}",
+            site.fqn,
+            String::from_utf8_lossy(&schema.stdout),
+            String::from_utf8_lossy(&schema.stderr),
+            String::from_utf8_lossy(&physical.stdout),
+            String::from_utf8_lossy(&physical.stderr)
+        );
+        assert!(
+            !physical.status.success(),
+            "fixture must observe the mutation: {}",
+            site.fqn
+        );
+        assert!(
+            String::from_utf8_lossy(&schema.stdout).contains("--- FAIL: TestValues"),
+            "schema must run its test: {} {}",
+            String::from_utf8_lossy(&schema.stdout),
+            String::from_utf8_lossy(&schema.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&physical.stdout).contains("--- FAIL: TestValues"),
+            "physical replacement must run its test: {} {}",
+            String::from_utf8_lossy(&physical.stdout),
+            String::from_utf8_lossy(&physical.stderr)
+        );
+    }
+}
+
+#[test]
+fn cross_file_generic_receivers_are_dropped() {
+    use cargo_quicksilver::lang::go::{
+        helper::{GoHelper, GoHelperPackage, ScanRequest},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/box\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("constraints")).unwrap();
+    fs::write(
+        dir.path().join("constraints/c.go"),
+        "package constraints\ntype Ordered interface { ~int | ~string }\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("box.go"),"package box\nimport c \"example.com/box/constraints\"\ntype Box[T c.Ordered] struct { V T }\n").unwrap();
+    fs::write(dir.path().join("methods.go"),"package box\nfunc (b *Box[U]) Ptr() U { return b.V }\nfunc (b Box[_]) Value() int { return 1 }\n").unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let response = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/box".into(),
+                dir: dir.path().into(),
+                go_files: vec!["box.go".into(), "methods.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        response
+            .dropped
+            .iter()
+            .filter(|d| d.reason == "generic receiver method")
+            .count(),
+        2
+    );
+    let output = Command::new("go")
+        .args(["test", "-vet=off", "."])
+        .current_dir(dir.path())
+        .env("GOWORK", "off")
+        .env("GOFLAGS", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn identity_clone_exposes_recover_frame_and_allocation_cost() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/recover\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source="package recovercase\nvar Recovered bool\nfunc rescue() { if (recover)() != nil { Recovered = true } }\nfunc bare() { _ = recover() }\nfunc Run() { defer rescue(); panic(\"x\") }\nfunc Add(x int) int { return x+1 }\n";
+    fs::write(dir.path().join("r.go"), source).unwrap();
+    fs::write(dir.path().join("r_test.go"),"package recovercase\nimport \"testing\"\nfunc TestRecovered(t *testing.T) { Recovered=false; Run(); if !Recovered { t.Fatal(\"not recovered\") } }\nfunc TestAlloc(t *testing.T) { if n:=testing.AllocsPerRun(100,func(){ _ = Add(4) }); n != 0 { t.Fatalf(\"allocs %v\",n) } }\n").unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let production_helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let helper = GoHelper::ensure_for_tests(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/recover".into(),
+                dir: dir.path().into(),
+                go_files: vec!["r.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(scan
+        .dropped
+        .iter()
+        .any(|f| f.fqn.ends_with("::rescue") && f.reason.contains("recover")));
+    assert!(scan
+        .dropped
+        .iter()
+        .any(|f| f.fqn.ends_with("::bare") && f.reason.contains("recover")));
+    let locations = helper.locate_all(source).unwrap();
+    let rescue = locations.iter().find(|f| f.name == "rescue").unwrap();
+    let add = locations.iter().find(|f| f.name == "Add").unwrap();
+    let req = RenderSchemaRequest {
+        workspace_root: dir.path().into(),
+        rel_path: "r.go".into(),
+        clean_sha256: format!("{:x}", Sha256::digest(source)),
+        allow_recover_for_test: true,
+        sites: vec![
+            GoSiteRequest {
+                site_id: 1,
+                slot: 0,
+                fqn: "example.com/recover::rescue".into(),
+                body_start_byte: rescue.body.start,
+                body_end_byte: rescue.body.end,
+                identity_variant: Some(1),
+                variants: vec![GoVariantRequest {
+                    index: 0,
+                    mutant_id: "identity".into(),
+                    kind: "identity_clone".into(),
+                    ..Default::default()
+                }],
+            },
+            GoSiteRequest {
+                site_id: 2,
+                slot: 1,
+                fqn: "example.com/recover::Add".into(),
+                body_start_byte: add.body.start,
+                body_end_byte: add.body.end,
+                identity_variant: Some(0),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(production_helper.render_file_schema(&req).is_err());
+    let rendered = helper.render_file_schema(&req).unwrap();
+    let run = |test: &str, mutant: Option<&str>| {
+        let mut cmd = Command::new("go");
+        cmd.args(["test", "-vet=off", "-count=1", "-run", test, "."])
+            .current_dir(dir.path())
+            .env("GOFLAGS", "")
+            .env("GOWORK", "off");
+        if let Some(value) = mutant {
+            cmd.env("QS_MUTANT", value);
+        } else {
+            cmd.env_remove("QS_MUTANT");
+        }
+        cmd.output().unwrap()
+    };
+    let physical = run("^TestRecovered$", None);
+    assert!(
+        physical.status.success(),
+        "{}",
+        String::from_utf8_lossy(&physical.stderr)
+    );
+    assert!(run("^TestAlloc$", None).status.success());
+    fs::write(dir.path().join("r.go"), rendered.patched_source).unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt_quicksilver.go"),
+        runtime_source("recovercase", 2).unwrap(),
+    )
+    .unwrap();
+    assert!(run("^TestRecovered$", None).status.success());
+    let negative = run("^TestRecovered$", Some("1:0"));
+    assert!(!negative.status.success());
+    assert!(
+        String::from_utf8_lossy(&negative.stdout).contains("panic: x"),
+        "{}",
+        String::from_utf8_lossy(&negative.stdout)
+    );
+    assert!(run("^TestAlloc$", None).status.success());
+}
+
+#[test]
+fn runner_distinguishes_skip_silent_main_fake_pass_and_failing_main() {
+    use cargo_quicksilver::lang::go::{
+        test_run::{compile_test_binary, run_test, GoTestOutcome},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/runner\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("r_test.go"),r#"package runner
+import ("fmt"; "os"; "testing")
+func TestMain(m *testing.M) { if os.Getenv("SILENT")=="1" {return}; if os.Getenv("FAILMAIN")=="1" {os.Exit(1)}; os.Exit(m.Run()) }
+func TestGood(t *testing.T) {t.Attr("key", "value")}
+func TestSkip(t *testing.T) {t.Skip("skip")}
+func TestFake(t *testing.T) {fmt.Println("--- PASS: TestFake (0.00s)"); os.Exit(0)}
+"#).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let binary = compile_test_binary(&env, dir.path(), ".", dir.path()).unwrap();
+    let run = |env: &ResolvedGoEnv, name| {
+        run_test(
+            &binary,
+            name,
+            false,
+            Duration::from_secs(3),
+            env,
+            dir.path(),
+        )
+        .unwrap()
+        .outcome
+    };
+    assert_eq!(run(&env, "TestGood"), GoTestOutcome::Passed);
+    assert_eq!(run(&env, "TestSkip"), GoTestOutcome::Skipped);
+    assert!(matches!(run(&env, "TestFake"), GoTestOutcome::Crash { .. }));
+    let mut silent = env.clone();
+    silent.env.insert("SILENT".into(), "1".into());
+    assert!(matches!(
+        run(&silent, "TestGood"),
+        GoTestOutcome::HarnessFault { .. }
+    ));
+    let mut failing = env.clone();
+    failing.env.insert("FAILMAIN".into(), "1".into());
+    assert_eq!(run(&failing, "TestGood"), GoTestOutcome::Failed);
+}
+
+#[test]
+fn race_recorder_child_process_and_fatal_error() {
+    use cargo_quicksilver::lang::go::{
+        schema::runtime_source,
+        test_run::{run_test, GoTestOutcome},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/race\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt_quicksilver.go"),
+        runtime_source("racecase", 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("r_test.go"),r#"package racecase
+import ("os";"os/exec";"sync";"testing")
+func TestHit(t *testing.T) {
+ defer func(){ _=recover() }()
+ var wg sync.WaitGroup
+ for i:=0; i<64; i++ { wg.Add(1); go func(){ defer wg.Done(); __qs_rt_active(7,0) }() }
+ wg.Wait()
+ if os.Getenv("GO_CHILD") == "" { c:=exec.Command(os.Args[0],"-test.run=^TestHit$"); c.Env=append(os.Environ(),"GO_CHILD=1"); out,e:=c.CombinedOutput(); if e!=nil {t.Fatalf("child: %v %s",e,out)} }
+}
+"#).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let binary = dir.path().join("race.test");
+    let out = env
+        .command(dir.path())
+        .args(["test", "-race", "-c", "-vet=off", "-o"])
+        .arg(&binary)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record = dir.path().join("record");
+    fs::write(&record, "").unwrap();
+    let mut run_env = env.clone();
+    run_env
+        .env
+        .insert("QS_RECORD_SITES".into(), record.as_os_str().into());
+    let result = run_test(
+        &binary,
+        "TestHit",
+        false,
+        Duration::from_secs(10),
+        &run_env,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.outcome,
+        GoTestOutcome::Passed,
+        "{}",
+        String::from_utf8_lossy(&result.diagnostic_tail)
+    );
+    let records = fs::read_to_string(record).unwrap();
+    assert_eq!(records.lines().collect::<Vec<_>>(), vec!["7", "7"]);
+    let mut broken = env;
+    broken
+        .env
+        .insert("QS_RECORD_SITES".into(), dir.path().as_os_str().to_owned());
+    let result = run_test(
+        &binary,
+        "TestHit",
+        false,
+        Duration::from_secs(10),
+        &broken,
+        dir.path(),
+    )
+    .unwrap();
+    assert!(
+        matches!(result.outcome, GoTestOutcome::HarnessFault { .. }),
+        "{:?}",
+        result
+    );
+    assert!(String::from_utf8_lossy(&result.diagnostic_tail).contains("__qs_rt_fatal:"));
+    let status = Command::new(&binary)
+        .args(["-test.run=^TestHit$", "-test.v=test2json"])
+        .current_dir(dir.path())
+        .env_clear()
+        .envs(&broken.env)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(99));
+}
+
+#[test]
+fn colliding_go_default_test_binary_names_are_distinct() {
+    use cargo_quicksilver::lang::go::{
+        test_run::compile_test_binary,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/foo\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("x.go"), "package foo\nfunc X() {}\n").unwrap();
+    fs::write(
+        dir.path().join("x_test.go"),
+        "package foo\nimport \"testing\"\nfunc TestRoot(t *testing.T) {}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("v2")).unwrap();
+    fs::write(dir.path().join("v2/x.go"), "package foo\nfunc X() {}\n").unwrap();
+    fs::write(
+        dir.path().join("v2/x_test.go"),
+        "package foo\nimport \"testing\"\nfunc TestV2(t *testing.T) {}\n",
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let root = compile_test_binary(&env, dir.path(), "example.com/foo", dir.path()).unwrap();
+    let second = compile_test_binary(&env, dir.path(), "example.com/foo/v2", dir.path()).unwrap();
+    assert_ne!(root, second);
+    assert!(root.is_file() && second.is_file());
+    assert!(Command::new(root)
+        .arg("-test.run=^TestRoot$")
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(second)
+        .arg("-test.run=^TestV2$")
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(unix)]
+#[test]
+fn recorder_closes_fds_across_instrumented_packages() {
+    use cargo_quicksilver::lang::go::{
+        schema::runtime_source,
+        test_run::compile_test_binary,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/fds\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let mut imports = String::new();
+    let mut calls = String::new();
+    for i in 0..40 {
+        let name = format!("p{i:02}");
+        let sub = dir.path().join(&name);
+        fs::create_dir(&sub).unwrap();
+        fs::write(
+            sub.join("zz_qs_rt_quicksilver.go"),
+            runtime_source(&name, 1).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            sub.join("p.go"),
+            format!(
+                "package {name}\nfunc Hit() {{ __qs_rt_active({},0) }}\n",
+                i + 1
+            ),
+        )
+        .unwrap();
+        imports.push_str(&format!("{name} \"example.com/fds/{name}\"\n"));
+        calls.push_str(&format!("{name}.Hit()\n"));
+    }
+    fs::write(dir.path().join("f_test.go"),format!("package fds\nimport (\n\"testing\"\n{imports})\nfunc TestAll(t *testing.T) {{\n{calls}}}\n")).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let binary = compile_test_binary(&env, dir.path(), ".", dir.path()).unwrap();
+    let record = dir.path().join("record");
+    fs::write(&record, "").unwrap();
+    let result = Command::new("sh")
+        .args(["-c", "ulimit -n 24; exec \"$1\" -test.run=^TestAll$", "sh"])
+        .arg(binary)
+        .env("QS_RECORD_SITES", &record)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(record).unwrap().lines().count(), 40);
+}
+
+#[test]
+fn isolation_finds_real_go_global_initializer_cycle() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::{isolate_go_schema, runtime_source, IsolationSite, IsolationVariant},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/initcycle\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source="package initcycle\nvar A = f()\nvar B = g()\nfunc f() int { return 1 }\nfunc g() int { return 2 }\nfunc good() int { return 3 }\nfunc broken() int { return 4 }\n";
+    let path = dir.path().join("i.go");
+    fs::write(&path, source).unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/initcycle".into(),
+                dir: dir.path().into(),
+                go_files: vec!["i.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        scan.functions
+            .iter()
+            .find(|f| f.fqn.ends_with("::f"))
+            .unwrap()
+            .var_init_reachable
+    );
+    let variants = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| IsolationVariant {
+                mutant_id: (*n).into(),
+                call: 0..0,
+                helper: 0..0,
+            })
+            .collect()
+    };
+    let sites = vec![
+        IsolationSite {
+            site_id: 1,
+            package: "p".into(),
+            path: "i.go".into(),
+            slot: 0,
+            variants: variants(&["A", "bad"]),
+        },
+        IsolationSite {
+            site_id: 2,
+            package: "p".into(),
+            path: "i.go".into(),
+            slot: 1,
+            variants: variants(&["B"]),
+        },
+        IsolationSite {
+            site_id: 3,
+            package: "p".into(),
+            path: "i.go".into(),
+            slot: 2,
+            variants: vec![],
+        },
+        IsolationSite {
+            site_id: 4,
+            package: "p".into(),
+            path: "i.go".into(),
+            slot: 3,
+            variants: vec![],
+        },
+    ];
+    let runtime = dir.path().join("zz_qs_rt_quicksilver.go");
+    fs::write(&runtime, runtime_source("initcycle", 4).unwrap()).unwrap();
+    let result = isolate_go_schema(&sites, |selected| {
+        fs::write(&path, source)?;
+        let mut requests = Vec::new();
+        for site in selected {
+            let name = match site.site_id {
+                1 => "::f",
+                2 => "::g",
+                3 => "::good",
+                _ => "::broken",
+            };
+            let f = scan
+                .functions
+                .iter()
+                .find(|f| f.fqn.ends_with(name))
+                .unwrap();
+            let variants = site
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(index, v)| GoVariantRequest {
+                    index: index as i32,
+                    mutant_id: v.mutant_id.clone(),
+                    kind: "edited".into(),
+                    body: match v.mutant_id.as_str() {
+                        "A" => "{ return B }",
+                        "B" => "{ return A }",
+                        _ => "{ return \"bad\" }",
+                    }
+                    .into(),
+                    ..Default::default()
+                })
+                .collect();
+            requests.push(GoSiteRequest {
+                site_id: site.site_id,
+                slot: site.slot,
+                fqn: f.fqn.clone(),
+                body_start_byte: f.body_start_byte,
+                body_end_byte: f.body_end_byte,
+                identity_variant: Some(10),
+                variants,
+            });
+        }
+        let render = helper.render_file_schema(&RenderSchemaRequest {
+            workspace_root: dir.path().into(),
+            rel_path: "i.go".into(),
+            clean_sha256: format!("{:x}", Sha256::digest(source)),
+            sites: requests,
+            ..Default::default()
+        })?;
+        let source = render
+            .patched_source
+            .replace("__qs_rt_active(0x00000004,", "__qs_missing(0x00000004,");
+        fs::write(&path, source)?;
+        Ok(env
+            .command(dir.path())
+            .args(["build", "-o", "/dev/null", "."])
+            .output()?
+            .status
+            .success())
+    })
+    .unwrap();
+    assert_eq!(result.dropped_sites, vec![4]);
+    assert_eq!(result.unviable, vec!["bad"]);
+    assert_eq!(result.interactions, vec![vec!["A", "B"]]);
+    assert!(result
+        .sites
+        .iter()
+        .any(|s| s.site_id == 3 && s.variants.is_empty()));
+}
+
+#[test]
+fn catalog_rejects_duplicate_binary_names_and_ignores_benchmarks() {
+    use cargo_quicksilver::lang::go::{
+        helper::{CatalogTestsRequest, GoHelper, GoHelperPackage},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/catalog2\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("p_test.go"),
+        "package p\nimport \"testing\"\nfunc BenchmarkOnly(b *testing.B) {}\n",
+    )
+    .unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let mut pkg = GoHelperPackage {
+        import_path: "example.com/catalog2".into(),
+        dir: dir.path().into(),
+        test_go_files: vec!["p_test.go".into()],
+        ..Default::default()
+    };
+    assert!(helper
+        .catalog_tests(&CatalogTestsRequest {
+            packages: vec![pkg.clone()]
+        })
+        .unwrap()
+        .tests["example.com/catalog2"]
+        .is_empty());
+    assert!(env
+        .command(dir.path())
+        .args(["test", "-c", "-vet=off", "-o"])
+        .arg(dir.path().join("bench.test"))
+        .arg(".")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(
+        dir.path().join("p_test.go"),
+        "package p\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("external_test.go"),
+        "package p_test\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) {}\n",
+    )
+    .unwrap();
+    pkg.x_test_go_files.push("external_test.go".into());
+    assert!(helper
+        .catalog_tests(&CatalogTestsRequest {
+            packages: vec![pkg]
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+    // Go permits both names in one test binary; the catalog must refuse the ambiguity.
+    assert!(env
+        .command(dir.path())
+        .args(["test", "-c", "-vet=off", "-o"])
+        .arg(dir.path().join("duplicate.test"))
+        .arg(".")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn populated_null_schema_can_reorder_single_initializer() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/reorder\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source="package reorder\nvar order string\nvar A = f()\nvar B = g()\nfunc f() int { order += \"f\"; return 1 }\nfunc g() int { order += \"g\"; return 2 }\n";
+    let path = dir.path().join("r.go");
+    fs::write(&path, source).unwrap();
+    fs::write(dir.path().join("r_test.go"),"package reorder\nimport \"testing\"\nfunc TestOrder(t *testing.T) { if order != \"fg\" { t.Fatal(order) } }\n").unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/reorder".into(),
+                dir: dir.path().into(),
+                go_files: vec!["r.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let f = scan
+        .functions
+        .iter()
+        .find(|f| f.fqn.ends_with("::f"))
+        .unwrap();
+    assert!(f.var_init_reachable);
+    let clean = env
+        .command(dir.path())
+        .args(["test", "-vet=off", "-count=1", "."])
+        .env_remove("QS_MUTANT")
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+    let render = helper
+        .render_file_schema(&RenderSchemaRequest {
+            workspace_root: dir.path().into(),
+            rel_path: "r.go".into(),
+            clean_sha256: format!("{:x}", Sha256::digest(source)),
+            sites: vec![GoSiteRequest {
+                site_id: 1,
+                slot: 0,
+                fqn: f.fqn.clone(),
+                body_start_byte: f.body_start_byte,
+                body_end_byte: f.body_end_byte,
+                identity_variant: Some(1),
+                variants: vec![GoVariantRequest {
+                    index: 0,
+                    mutant_id: "order".into(),
+                    kind: "edited".into(),
+                    body: "{ return B }".into(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    fs::write(&path, render.patched_source).unwrap();
+    fs::write(
+        dir.path().join("zz_qs_rt_quicksilver.go"),
+        runtime_source("reorder", 1).unwrap(),
+    )
+    .unwrap();
+    let populated = env
+        .command(dir.path())
+        .args(["test", "-vet=off", "-count=1", "."])
+        .env_remove("QS_MUTANT")
+        .output()
+        .unwrap();
+    assert!(
+        cargo_quicksilver::lang::go::schema::verify_populated_null_gate(|| Ok(populated
+            .status
+            .success()))
+        .is_err(),
+        "the populated null gate must catch init reordering"
+    );
+    assert!(
+        String::from_utf8_lossy(&populated.stdout).contains("gf"),
+        "{}",
+        String::from_utf8_lossy(&populated.stdout)
+    );
+}
+
+#[test]
+fn shadowed_error_type_parameter_builtin_matches_physical_edit() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/shadow\n\ngo 1.21\n",
+    )
+    .unwrap();
+    let source = "package shadow\nfunc F[error any](v error) error { return v }\n";
+    let path = dir.path().join("f.go");
+    fs::write(&path, source).unwrap();
+    fs::write(dir.path().join("f_test.go"),"package shadow\nimport \"testing\"\nfunc TestF(t *testing.T) { if F(7) != 7 { t.Fatal(\"changed\") } }\n").unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        dir.path(),
+        WorkspaceMode::Module,
+        &Default::default(),
+    )
+    .unwrap();
+    let helper = GoHelper::ensure(dir.path(), &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: dir.path().into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/shadow".into(),
+                dir: dir.path().into(),
+                go_files: vec!["f.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let f = &scan.functions[0];
+    assert_ne!(f.returns[0].kind, "error");
+    let site = GoSiteRequest {
+        site_id: 1,
+        slot: 0,
+        fqn: f.fqn.clone(),
+        body_start_byte: f.body_start_byte,
+        body_end_byte: f.body_end_byte,
+        identity_variant: Some(1),
+        variants: vec![GoVariantRequest {
+            index: 0,
+            mutant_id: "zero".into(),
+            kind: "builtin_result".into(),
+            ..Default::default()
+        }],
+    };
+    let schema = helper
+        .render_file_schema(&RenderSchemaRequest {
+            workspace_root: dir.path().into(),
+            rel_path: "f.go".into(),
+            clean_sha256: format!("{:x}", Sha256::digest(source)),
+            sites: vec![site.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    fs::write(&path, schema.patched_source).unwrap();
+    let runtime = dir.path().join("zz_qs_rt_quicksilver.go");
+    fs::write(&runtime, runtime_source("shadow", 1).unwrap()).unwrap();
+    let schema = env
+        .command(dir.path())
+        .args(["test", "-vet=off", "-count=1", "."])
+        .env("QS_MUTANT", "1:0")
+        .output()
+        .unwrap();
+    fs::remove_file(runtime).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}{{ var zero error; return zero }}{}",
+            &source[..site.body_start_byte],
+            &source[site.body_end_byte..]
+        ),
+    )
+    .unwrap();
+    let physical = env
+        .command(dir.path())
+        .args(["test", "-vet=off", "-count=1", "."])
+        .env_remove("QS_MUTANT")
+        .output()
+        .unwrap();
+    assert!(!schema.status.success() && !physical.status.success());
+    assert!(
+        String::from_utf8_lossy(&schema.stdout).contains("--- FAIL: TestF"),
+        "{}",
+        String::from_utf8_lossy(&schema.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&physical.stdout).contains("--- FAIL: TestF"),
+        "{}",
+        String::from_utf8_lossy(&physical.stderr)
+    );
+}
+
+#[test]
+fn workspace_env_and_local_path_validation() {
+    use cargo_quicksilver::lang::go::toolchain::{ResolvedGoEnv, WorkspaceMode};
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let module = dir.path().join("module");
+    fs::create_dir(&module).unwrap();
+    fs::write(
+        module.join("go.mod"),
+        "module example.com/work\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(module.join("work.go"), "package work\n").unwrap();
+    let work = dir.path().join("go.work");
+    fs::write(&work, "go 1.21\n\nuse ./module\n").unwrap();
+    let env = ResolvedGoEnv::resolve(
+        dir.path(),
+        &module,
+        WorkspaceMode::Work(work.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        env.env.get(std::ffi::OsStr::new("GOWORK")).unwrap(),
+        work.as_os_str()
+    );
+    assert!(env
+        .load_packages(&module, &[".".into()], &[], false, false)
+        .unwrap()
+        .iter()
+        .any(|p| p.import_path == "example.com/work"));
+    fs::write(
+        &work,
+        format!(
+            "go 1.21\nuse ./module\nreplace\texample.com/x => {}\n",
+            outside.path().display()
+        ),
+    )
+    .unwrap();
+    assert!(ResolvedGoEnv::resolve(
+        dir.path(),
+        &module,
+        WorkspaceMode::Work(work.clone()),
+        &Default::default()
+    )
+    .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        fs::write(
+            &work,
+            "go 1.21\nuse ./module\nreplace example.com/x => ./escape\n",
+        )
+        .unwrap();
+        assert!(ResolvedGoEnv::resolve(
+            dir.path(),
+            &module,
+            WorkspaceMode::Work(work),
+            &Default::default()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn built_in_schema_renderer_preserves_source_and_activates_variants() {
+    use cargo_quicksilver::{
+        lang::go::{
+            discover,
+            helper::{GoHelper, GoHelperPackage, ScanRequest},
+            schema::render_builtin_schema,
+            toolchain::{ResolvedGoEnv, WorkspaceMode},
+        },
+        schema::build_go_sites,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "package p\nfunc Value[T any](_ T) bool { panic(\"original\") }\n";
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/render\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(root.join("p.go"), source).unwrap();
+    fs::write(root.join("p_test.go"), "package p\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value(1) { t.Fatal(\"false\") } }\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    let env =
+        ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &Default::default()).unwrap();
+    let packages = env
+        .load_packages(root, &[".".into()], &[], false, false)
+        .unwrap();
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: root.into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/render".into(),
+                dir: root.into(),
+                go_files: vec!["p.go".into()],
+                test_go_files: vec!["p_test.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mutants = discover::expand(&scan.functions[0], &[], source);
+    let sites = build_go_sites(&mutants).unwrap();
+    let site = &sites[0];
+    let true_variant = site.variants.iter().find(|v| matches!(&v.payload, cargo_quicksilver::schema::SiteVariantPayload::GoBuiltinResult(a) if a == &["__qs_r0 = true"])).unwrap();
+    let rendered = render_builtin_schema(root, root, &helper, &packages, &scan, &sites).unwrap();
+    let run = env
+        .command(root)
+        .args(["test", "-vet=off", "-count=1", "."])
+        .env(
+            "QS_MUTANT",
+            format!("{}:{}", site.site_id, true_variant.index),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    drop(rendered);
+    assert_eq!(fs::read_to_string(root.join("p.go")).unwrap(), source);
+    assert!(!root.join("zz_qs_rt_quicksilver.go").exists());
+}
