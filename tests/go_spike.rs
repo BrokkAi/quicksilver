@@ -2994,3 +2994,206 @@ fn implicit_import_names_and_cached_generic_types_render_without_reparsing() {
         }
     }
 }
+
+#[test]
+fn declared_reserved_import_name_is_rejected_by_both_scans() {
+    use cargo_quicksilver::lang::go::{
+        helper::{GoHelper, GoHelperPackage, ScanRequest, ScanResponse},
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("safe")).unwrap();
+    fs::write(root.join("go.mod"), "module example.com/res\n\ngo 1.21\n").unwrap();
+    fs::write(
+        root.join("safe/dep.go"),
+        "package __qs_rt_dep\nconst Value = 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("implicit.go"), "package res\nimport \"example.com/res/safe\"\nvar _ = __qs_rt_dep.Value\nfunc F() int { return 1 }\n").unwrap();
+    fs::write(root.join("aliased.go"), "package res\nimport ok \"example.com/res/safe\"\nvar _ = ok.Value\nfunc G() int { return 2 }\n").unwrap();
+    let overrides = [("GOFLAGS".into(), "-buildvcs=false".into())]
+        .into_iter()
+        .collect();
+    let env = ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &overrides).unwrap();
+    let output = env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let all = env
+        .load_packages(root, &["./...".into()], &[], false, "readonly")
+        .unwrap();
+    let names = env
+        .resolve_import_names(root, &all, &all, &[], false, "readonly")
+        .unwrap();
+    let request = ScanRequest {
+        workspace_root: root.into(),
+        import_names: names,
+        packages: vec![GoHelperPackage {
+            import_path: "example.com/res".into(),
+            dir: root.into(),
+            go_files: vec!["implicit.go".into(), "aliased.go".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper.scan(&request).unwrap();
+    let binary = fs::read_dir(root.join("bin"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut child = Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut json = serde_json::to_value(&request).unwrap();
+    json["cmd"] = "scan-discovery".into();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let discovery: ScanResponse = serde_json::from_slice(&output.stdout).unwrap();
+    for result in [scan, discovery] {
+        assert!(
+            result
+                .dropped
+                .iter()
+                .any(|d| d.fqn.ends_with("::F")
+                    && d.reason == "reserved or shadowed package identifier"),
+            "{:?}",
+            result.dropped
+        );
+        assert!(!result.functions.iter().any(|f| f.fqn.ends_with("::F")));
+        assert!(
+            result.functions.iter().any(|f| f.fqn.ends_with("::G")),
+            "{:?}",
+            result.dropped
+        );
+    }
+}
+
+#[test]
+fn physical_import_tracking_uses_declared_names_and_conservative_fallback() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("dep/v2")).unwrap();
+    fs::write(root.join("go.mod"), "module example.com/phys\n\ngo 1.21\n").unwrap();
+    fs::write(
+        root.join("dep/v2/dep.go"),
+        "package dep\nfunc Val() int { return 7 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("collide.go"), "package phys\nimport (\"example.com/phys/dep/v2\"; v2 \"fmt\")\nvar _ = v2.Sprint\nfunc F() int { return dep.Val() }\n").unwrap();
+    fs::write(
+        root.join("plain.go"),
+        "package phys\nimport \"example.com/phys/dep/v2\"\nfunc G() int { return dep.Val() }\n",
+    )
+    .unwrap();
+    let overrides = [("GOFLAGS".into(), "-buildvcs=false".into())]
+        .into_iter()
+        .collect();
+    let env = ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &overrides).unwrap();
+    let output = env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let all = env
+        .load_packages(root, &["./...".into()], &[], false, "readonly")
+        .unwrap();
+    let names = env
+        .resolve_import_names(root, &all, &all, &[], false, "readonly")
+        .unwrap();
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: root.into(),
+            import_names: names.clone(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/phys".into(),
+                dir: root.into(),
+                go_files: vec!["collide.go".into(), "plain.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    for (path, fqn, body, use_names, check) in [
+        ("collide.go", "::F", "{ return dep.Val() + 1 }", true, false),
+        ("collide.go", "::F", "{ return 1 }", true, true),
+        ("plain.go", "::G", "{ return dep.Val() + 1 }", false, true),
+    ] {
+        let src = fs::read(root.join(path)).unwrap();
+        let function = scan
+            .functions
+            .iter()
+            .find(|f| f.fqn.ends_with(fqn))
+            .unwrap();
+        let result = helper
+            .render_file_schema(&RenderSchemaRequest {
+                workspace_root: root.into(),
+                rel_path: path.into(),
+                clean_sha256: format!("{:x}", Sha256::digest(&src)),
+                import_names: if use_names {
+                    names.clone()
+                } else {
+                    Default::default()
+                },
+                sites: vec![GoSiteRequest {
+                    site_id: 1,
+                    slot: 0,
+                    fqn: function.fqn.clone(),
+                    body_start_byte: function.body_start_byte,
+                    body_end_byte: function.body_end_byte,
+                    identity_variant: Some(1),
+                    variants: vec![GoVariantRequest {
+                        index: 0,
+                        mutant_id: "edit".into(),
+                        kind: "edited".into(),
+                        body: body.into(),
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            result.rejected_variants.is_empty(),
+            "{:?}",
+            result.rejected_variants
+        );
+        assert_eq!(
+            !result.needs_physical_compile_check.is_empty(),
+            check,
+            "{path} {body}"
+        );
+    }
+}

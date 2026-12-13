@@ -368,22 +368,25 @@ func collectGenericTypes(files []*ast.File) map[string]genericType {
 	}
 	return result
 }
+func importName(imp *ast.ImportSpec, names map[string]string) (raw, name string, err error) {
+	raw, err = strconv.Unquote(imp.Path.Value)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid import path: %w", err)
+	}
+	if imp.Name != nil {
+		return raw, imp.Name.Name, nil
+	}
+	if name = names[raw]; name != "" {
+		return raw, name, nil
+	}
+	return raw, filepath.Base(raw), nil
+}
 func imports(file *ast.File, names map[string]string) map[string]string {
 	m := map[string]string{}
-	for _, i := range file.Imports {
-		p, e := strconv.Unquote(i.Path.Value)
-		if e != nil {
-			continue
-		}
-		a := names[p]
-		if a == "" {
-			a = filepath.Base(p)
-		}
-		if i.Name != nil {
-			a = i.Name.Name
-		}
-		if a != "_" {
-			m[a] = p
+	for _, imp := range file.Imports {
+		raw, name, err := importName(imp, names)
+		if err == nil && name != "_" {
+			m[name] = raw
 		}
 	}
 	return m
@@ -884,13 +887,9 @@ func scan(req request) (response, error) {
 			dot := false
 			badImport := false
 			for _, imp := range f.file.Imports {
-				raw, err := strconv.Unquote(imp.Path.Value)
+				raw, alias, err := importName(imp, req.ImportNames)
 				if err != nil {
-					return response{}, fmt.Errorf("invalid import path: %w", err)
-				}
-				alias := filepath.Base(raw)
-				if imp.Name != nil {
-					alias = imp.Name.Name
+					return response{}, err
 				}
 				if reserved(alias) {
 					badImport = true
@@ -1113,16 +1112,9 @@ func render(req request) (response, error) {
 	aliases := map[string]bool{}
 	dot := false
 	for _, imp := range file.Imports {
-		raw, err := strconv.Unquote(imp.Path.Value)
+		raw, alias, err := importName(imp, req.ImportNames)
 		if err != nil {
-			return response{}, fmt.Errorf("invalid import path: %w", err)
-		}
-		alias := req.ImportNames[raw]
-		if alias == "" {
-			alias = filepath.Base(raw)
-		}
-		if imp.Name != nil {
-			alias = imp.Name.Name
+			return response{}, err
 		}
 		if reserved(alias) {
 			return response{}, fmt.Errorf("reserved import alias")
@@ -1136,15 +1128,12 @@ func render(req request) (response, error) {
 		}
 	}
 	importAliases := map[string]bool{}
+	implicitAliases := map[string]bool{}
 	ambiguousImports := false
 	for _, imp := range file.Imports {
-		raw, err := strconv.Unquote(imp.Path.Value)
+		_, name, err := importName(imp, req.ImportNames)
 		if err != nil {
-			return response{}, fmt.Errorf("invalid import path: %w", err)
-		}
-		name := filepath.Base(raw)
-		if imp.Name != nil {
-			name = imp.Name.Name
+			return response{}, err
 		}
 		if name == "_" {
 			continue
@@ -1158,7 +1147,13 @@ func render(req request) (response, error) {
 			continue
 		}
 		importAliases[name] = true
-		if imp.Name == nil && selectorCounts(file, map[string]bool{name: true})[name] == 0 {
+		if imp.Name == nil {
+			implicitAliases[name] = true
+		}
+	}
+	counts := selectorCounts(file, implicitAliases)
+	for name := range implicitAliases {
+		if counts[name] == 0 {
 			ambiguousImports = true
 		}
 	}
