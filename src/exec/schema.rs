@@ -413,6 +413,14 @@ fn run_go_crate(
     let scan = ctx.helper.scan(&ScanRequest {
         workspace_root: worker.to_path_buf(),
         include_generated: cfg.go.include_generated,
+        import_names: ctx.env.resolve_import_names(
+            worker,
+            &ctx.packages,
+            &ctx.packages,
+            &cfg.go.tags,
+            cfg.go.race,
+            ctx.env.mod_mode(&cfg.go),
+        )?,
         packages: ctx
             .packages
             .iter()
@@ -597,6 +605,7 @@ fn run_go_crate(
             continue;
         }
         let (mut rendered, attempt) = artifact.context("missing isolated Go schema artifact")?;
+        crate::lang::go::edited::gate(cfg, &attempt, worker, &prepared.baseline.tests, None)?;
         null_schema_gate(cfg, &attempt.attempt_dir, worker, &batch)?;
         let by_id: HashMap<_, _> = batch
             .iter()

@@ -34,23 +34,35 @@ type pkg struct {
 	TestGoFiles  []string `json:"test_go_files"`
 	XTestGoFiles []string `json:"x_test_go_files"`
 }
+type goGenericParam struct {
+	Name       string `json:"name"`
+	Constraint string `json:"constraint"`
+}
+type goGenericType struct {
+	SourceRelPath   string            `json:"source_rel_path"`
+	Params          []goGenericParam  `json:"params"`
+	SourceImports   map[string]string `json:"source_imports"`
+	SourceDotImport bool              `json:"source_dot_import"`
+}
 type request struct {
-	Cmd              string       `json:"cmd"`
-	Source           string       `json:"source"`
-	Fqn              string       `json:"fqn"`
-	WorkspaceRoot    string       `json:"workspace_root"`
-	IncludeGenerated bool         `json:"include_generated"`
-	IncludeTests     bool         `json:"include_tests"`
-	Files            []string     `json:"files"`
-	Candidates       []candidate  `json:"candidates"`
-	RelPath          string       `json:"rel_path"`
-	PackageFiles     []string     `json:"package_files,omitempty"`
-	CleanSHA         string       `json:"clean_sha256"`
-	Sites            []renderSite `json:"sites"`
-	AllowRecover     bool         `json:"allow_recover_for_test"`
-	PackageSymbols   []string     `json:"package_symbols"`
-	PackageShadowed  []string     `json:"package_shadowed_predeclared"`
-	Packages         []pkg        `json:"packages"`
+	ImportNames         map[string]string        `json:"import_names"`
+	PackageGenericTypes map[string]goGenericType `json:"package_generic_types"`
+	Cmd                 string                   `json:"cmd"`
+	Source              string                   `json:"source"`
+	Fqn                 string                   `json:"fqn"`
+	WorkspaceRoot       string                   `json:"workspace_root"`
+	IncludeGenerated    bool                     `json:"include_generated"`
+	IncludeTests        bool                     `json:"include_tests"`
+	Files               []string                 `json:"files"`
+	Candidates          []candidate              `json:"candidates"`
+	RelPath             string                   `json:"rel_path"`
+	PackageFiles        []string                 `json:"package_files,omitempty"`
+	CleanSHA            string                   `json:"clean_sha256"`
+	Sites               []renderSite             `json:"sites"`
+	AllowRecover        bool                     `json:"allow_recover_for_test"`
+	PackageSymbols      []string                 `json:"package_symbols"`
+	PackageShadowed     []string                 `json:"package_shadowed_predeclared"`
+	Packages            []pkg                    `json:"packages"`
 }
 type renderVariant struct {
 	Index       int      `json:"index"`
@@ -128,20 +140,22 @@ type dropped struct {
 	Reason string `json:"reason"`
 }
 type response struct {
-	PatchedSource  string              `json:"patched_source,omitempty"`
-	AppliedSites   []renderedSite      `json:"applied_sites"`
-	Rejected       []rejectedVariant   `json:"rejected_variants"`
-	PhysicalChecks []rejectedVariant   `json:"needs_physical_compile_check"`
-	Callers        map[string][]string `json:"callers,omitempty"`
-	Functions      []function          `json:"functions"`
-	Dropped        []dropped           `json:"dropped"`
-	TestLines      map[string][]int    `json:"test_lines,omitempty"`
-	PackageSymbols map[string][]string `json:"package_symbols,omitempty"`
-	Shadowed       map[string][]string `json:"shadowed_predeclared,omitempty"`
-	Locations      []location          `json:"locations,omitempty"`
-	Ok             bool                `json:"ok"`
-	Error          string              `json:"error,omitempty"`
-	Tests          map[string][]string `json:"tests,omitempty"`
+	ImportNames         map[string]string                   `json:"import_names,omitempty"`
+	PackageGenericTypes map[string]map[string]goGenericType `json:"package_generic_types,omitempty"`
+	PatchedSource       string                              `json:"patched_source,omitempty"`
+	AppliedSites        []renderedSite                      `json:"applied_sites"`
+	Rejected            []rejectedVariant                   `json:"rejected_variants"`
+	PhysicalChecks      []rejectedVariant                   `json:"needs_physical_compile_check"`
+	Callers             map[string][]string                 `json:"callers,omitempty"`
+	Functions           []function                          `json:"functions"`
+	Dropped             []dropped                           `json:"dropped"`
+	TestLines           map[string][]int                    `json:"test_lines,omitempty"`
+	PackageSymbols      map[string][]string                 `json:"package_symbols,omitempty"`
+	Shadowed            map[string][]string                 `json:"shadowed_predeclared,omitempty"`
+	Locations           []location                          `json:"locations,omitempty"`
+	Ok                  bool                                `json:"ok"`
+	Error               string                              `json:"error,omitempty"`
+	Tests               map[string][]string                 `json:"tests,omitempty"`
 }
 
 func isTestName(name, prefix string) bool {
@@ -322,8 +336,9 @@ type genericParam struct {
 	constraint ast.Expr
 }
 type genericType struct {
-	params []genericParam
-	file   *ast.File
+	params        []genericParam
+	file          *ast.File
+	sourceImports map[string]string
 }
 
 func collectGenericTypes(files []*ast.File) map[string]genericType {
@@ -353,14 +368,17 @@ func collectGenericTypes(files []*ast.File) map[string]genericType {
 	}
 	return result
 }
-func imports(file *ast.File) map[string]string {
+func imports(file *ast.File, names map[string]string) map[string]string {
 	m := map[string]string{}
 	for _, i := range file.Imports {
 		p, e := strconv.Unquote(i.Path.Value)
 		if e != nil {
 			continue
 		}
-		a := filepath.Base(p)
+		a := names[p]
+		if a == "" {
+			a = filepath.Base(p)
+		}
 		if i.Name != nil {
 			a = i.Name.Name
 		}
@@ -420,7 +438,7 @@ func recvInfo(fn *ast.FuncDecl) (prefix, base string, args []string, generic, va
 		}
 	}
 }
-func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[string]genericType, fset *token.FileSet, src []byte) (decls, names []string, reason string) {
+func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[string]genericType, fset *token.FileSet, src []byte, namesByImport map[string]string) (decls, names []string, reason string) {
 	_, base, args, generic, valid := recvInfo(fn)
 	used := map[string]bool{}
 	add := func(n string) string {
@@ -464,7 +482,11 @@ func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[strin
 		for i, p := range spec.params {
 			subst[p.name] = args[i]
 		}
-		sourceImports, targetImports := imports(spec.file), imports(target)
+		sourceImports := spec.sourceImports
+		if sourceImports == nil {
+			sourceImports = imports(spec.file, namesByImport)
+		}
+		targetImports := imports(target, namesByImport)
 		for i, p := range spec.params {
 			var buf bytes.Buffer
 			if err := printer.Fprint(&buf, token.NewFileSet(), p.constraint); err != nil {
@@ -720,6 +742,28 @@ func scan(req request) (response, error) {
 			}
 		}
 		genericTypes := collectGenericTypes(genericFiles)
+		if out.PackageGenericTypes == nil {
+			out.PackageGenericTypes = map[string]map[string]goGenericType{}
+		}
+		out.ImportNames = req.ImportNames
+		serialized := map[string]goGenericType{}
+		for name, spec := range genericTypes {
+			rel, err := filepath.Rel(req.WorkspaceRoot, fset.Position(spec.file.Pos()).Filename)
+			if err != nil {
+				return response{}, err
+			}
+			imp := imports(spec.file, req.ImportNames)
+			item := goGenericType{SourceRelPath: filepath.ToSlash(rel), SourceImports: imp, SourceDotImport: imp["."] != ""}
+			for _, p := range spec.params {
+				var b bytes.Buffer
+				if err := printer.Fprint(&b, token.NewFileSet(), p.constraint); err != nil {
+					return response{}, err
+				}
+				item.Params = append(item.Params, goGenericParam{Name: p.name, Constraint: b.String()})
+			}
+			serialized[name] = item
+		}
+		out.PackageGenericTypes[p.ImportPath] = serialized
 		var packageName string
 		for _, f := range files {
 			if f.mutable {
@@ -901,7 +945,7 @@ func scan(req request) (response, error) {
 						}
 					}
 				}
-				_, typeParamNames, typeParamProblem := resolveMethodTypeParams(fn, f.file, genericTypes, fset, f.src)
+				_, typeParamNames, typeParamProblem := resolveMethodTypeParams(fn, f.file, genericTypes, fset, f.src, req.ImportNames)
 				if reason == "" {
 					reason = typeParamProblem
 				}
@@ -1060,18 +1104,8 @@ func render(req request) (response, error) {
 	if err != nil {
 		return response{}, err
 	}
-	packageFiles := []*ast.File{file}
-	for _, name := range req.PackageFiles {
-		if filepath.Clean(name) == filepath.Clean(path) {
-			continue
-		}
-		other, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
-		if err != nil {
-			return response{}, err
-		}
-		packageFiles = append(packageFiles, other)
-	}
-	genericTypes := collectGenericTypes(packageFiles)
+	var genericTypes map[string]genericType
+	loadedPackageFiles := false
 	lineDirective, linked := directiveText(file)
 	if lineDirective {
 		return response{}, fmt.Errorf("line directives are unsupported")
@@ -1083,7 +1117,10 @@ func render(req request) (response, error) {
 		if err != nil {
 			return response{}, fmt.Errorf("invalid import path: %w", err)
 		}
-		alias := filepath.Base(raw)
+		alias := req.ImportNames[raw]
+		if alias == "" {
+			alias = filepath.Base(raw)
+		}
 		if imp.Name != nil {
 			alias = imp.Name.Name
 		}
@@ -1168,7 +1205,52 @@ func render(req request) (response, error) {
 		}
 		// Construct helper signatures from the original physical declaration.
 		tpDecl, tpArgs := "", ""
-		tpDecls, tpNames, reason := resolveMethodTypeParams(fn, file, genericTypes, fset, src)
+		_, base, _, generic, _ := recvInfo(fn)
+		if generic && genericTypes == nil {
+			genericTypes = collectGenericTypes([]*ast.File{file})
+		}
+		if generic && genericTypes[base].file == nil {
+			if item, ok := req.PackageGenericTypes[base]; ok {
+				source := &ast.File{}
+				if item.SourceRelPath == filepath.ToSlash(req.RelPath) {
+					source = file
+				}
+				sourceImports := item.SourceImports
+				if sourceImports == nil {
+					sourceImports = map[string]string{}
+				}
+				if item.SourceDotImport && sourceImports["."] == "" {
+					sourceImports["."] = "."
+				}
+				spec := genericType{file: source, sourceImports: sourceImports}
+				for _, p := range item.Params {
+					expr, err := parser.ParseExpr(p.Constraint)
+					if err != nil {
+						return response{}, err
+					}
+					spec.params = append(spec.params, genericParam{name: p.Name, constraint: expr})
+				}
+				genericTypes[base] = spec
+			}
+		}
+		if generic && genericTypes[base].file == nil && !loadedPackageFiles && len(req.PackageFiles) > 0 {
+			loadedPackageFiles = true
+			for _, name := range req.PackageFiles {
+				if filepath.Clean(name) == filepath.Clean(path) {
+					continue
+				}
+				other, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+				if err != nil {
+					return response{}, err
+				}
+				for key, value := range collectGenericTypes([]*ast.File{other}) {
+					if genericTypes[key].file == nil {
+						genericTypes[key] = value
+					}
+				}
+			}
+		}
+		tpDecls, tpNames, reason := resolveMethodTypeParams(fn, file, genericTypes, fset, src, req.ImportNames)
 		if reason != "" {
 			return response{}, fmt.Errorf("unsupported original function: %s", reason)
 		}

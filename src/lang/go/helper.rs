@@ -242,6 +242,8 @@ pub struct ScanRequest {
     pub workspace_root: PathBuf,
     #[serde(default)]
     pub include_generated: bool,
+    #[serde(default)]
+    pub import_names: BTreeMap<String, String>,
     pub packages: Vec<GoHelperPackage>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -275,7 +277,23 @@ pub struct DroppedGoFn {
     pub reason: String,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoGenericParam {
+    pub name: String,
+    pub constraint: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoGenericType {
+    pub source_rel_path: String,
+    pub params: Vec<GoGenericParam>,
+    pub source_imports: BTreeMap<String, String>,
+    pub source_dot_import: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanResponse {
+    #[serde(default)]
+    pub import_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub package_generic_types: BTreeMap<String, BTreeMap<String, GoGenericType>>,
     #[serde(default)]
     pub functions: Vec<ScannedGoFn>,
     #[serde(default)]
@@ -342,6 +360,10 @@ pub struct GoSiteRequest {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RenderSchemaRequest {
+    #[serde(default)]
+    pub import_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub package_generic_types: BTreeMap<String, GoGenericType>,
     pub workspace_root: PathBuf,
     pub rel_path: PathBuf,
     #[serde(default)]

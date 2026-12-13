@@ -275,7 +275,12 @@ fn clean(path: &Path) -> PathBuf {
     result
 }
 
-fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) -> Result<ModFile> {
+fn read_mod(
+    go_bin: &Path,
+    root: &Path,
+    module_dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<ModFile> {
     let root = clean(&std::path::absolute(root)?);
     let module_dir = clean(&std::path::absolute(module_dir)?);
     let canonical_root = root.canonicalize()?;
@@ -290,7 +295,7 @@ fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) 
         canonical_mod.starts_with(&canonical_root) && canonical_mod.is_file(),
         "go.mod is not a regular file inside managed root"
     );
-    let mut cmd = Command::new("go");
+    let mut cmd = Command::new(go_bin);
     cmd.args(["mod", "edit", "-json"])
         .arg(&go_mod)
         .current_dir(&module_dir)
@@ -298,6 +303,7 @@ fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) 
         .envs(env);
     for (key, value) in [
         ("GOWORK", "off"),
+        ("GOTOOLCHAIN", "local"),
         ("GOENV", "off"),
         ("GOFLAGS", ""),
         ("GOPROXY", "off"),
@@ -339,7 +345,13 @@ fn read_mod(root: &Path, module_dir: &Path, env: &BTreeMap<OsString, OsString>) 
 }
 
 pub fn validate_replacements(root: &Path, module_dir: &Path) -> Result<()> {
-    read_mod(root, module_dir, &std::env::vars_os().collect()).map(|_| ())
+    read_mod(
+        Path::new("go"),
+        root,
+        module_dir,
+        &std::env::vars_os().collect(),
+    )
+    .map(|_| ())
 }
 
 fn auto_vendor(module_dir: &Path, parsed: &ModFile) -> bool {
@@ -432,9 +444,14 @@ impl ResolvedGoEnv {
         }
         let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         env.extend(overrides.clone());
-        let parsed = read_mod(root, module_dir, &env)?;
-        let auto_vendor = auto_vendor(module_dir, &parsed);
+        let lexical_root = clean(&std::path::absolute(root)?);
+        let lexical_module = clean(&std::path::absolute(module_dir)?);
         let root = root.canonicalize()?;
+        anyhow::ensure!(
+            lexical_module.starts_with(&lexical_root)
+                && module_dir.canonicalize()?.starts_with(&root),
+            "module escapes managed root"
+        );
         env.insert("GO111MODULE".into(), "on".into());
         let flags = env
             .get(&OsString::from("GOFLAGS"))
@@ -481,6 +498,8 @@ impl ResolvedGoEnv {
             .join(if cfg!(windows) { "go.exe" } else { "go" });
         env.insert("GOROOT".into(), goroot.into());
         env.insert("GOTOOLCHAIN".into(), "local".into());
+        let parsed = read_mod(&go, &lexical_root, module_dir, &env)?;
+        let auto_vendor = auto_vendor(module_dir, &parsed);
         Ok(Self {
             values,
             go,
@@ -526,6 +545,54 @@ impl ResolvedGoEnv {
         c.current_dir(dir).env_clear().envs(&self.env);
         c
     }
+    pub fn resolve_import_names(
+        &self,
+        dir: &Path,
+        packages: &[GoPackage],
+        workspace_packages: &[GoPackage],
+        tags: &[String],
+        race: bool,
+        mod_mode: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut names: BTreeMap<_, _> = workspace_packages
+            .iter()
+            .map(|p| (p.import_path.clone(), p.name.clone()))
+            .collect();
+        let external: std::collections::BTreeSet<_> = packages
+            .iter()
+            .flat_map(|p| &p.imports)
+            .filter(|p| p.as_str() != "C" && !names.contains_key(*p))
+            .cloned()
+            .collect();
+        if !external.is_empty() {
+            let mut cmd = self.command(dir);
+            cmd.args(["list", "-e", "-f", "{{.ImportPath}}\t{{.Name}}"]);
+            cmd.arg(format!("-mod={mod_mode}"));
+            if race {
+                cmd.arg("-race");
+            }
+            if !tags.is_empty() {
+                cmd.arg(format!("-tags={}", tags.join(",")));
+            }
+            cmd.arg("--").args(external);
+            let out = cmd.output().context("go list import names")?;
+            if !out.status.success() {
+                bail!(
+                    "go list import names failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some((path, name)) = line.split_once('\t') {
+                    if !path.is_empty() && !name.is_empty() {
+                        names.insert(path.to_owned(), name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
     pub fn load_packages(
         &self,
         dir: &Path,

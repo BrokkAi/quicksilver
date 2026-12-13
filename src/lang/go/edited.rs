@@ -256,20 +256,20 @@ fn compile_candidate(
         snapshot.capture_tracked(&full)?;
         let contents = std::fs::read(&full)?;
         let pkg = &entries[0].package;
-        let package = ctx
-            .packages
+        ctx.packages
             .iter()
             .find(|p| &p.import_path == pkg)
             .context("missing Go package for schema")?;
         let request = RenderSchemaRequest {
             workspace_root: module.to_path_buf(),
             rel_path: rel.into(),
-            package_files: package
-                .go_files
-                .iter()
-                .chain(&package.cgo_files)
-                .map(|f| std::path::Path::new(&package.dir).join(f))
-                .collect(),
+            package_files: Vec::new(),
+            import_names: scan.import_names.clone(),
+            package_generic_types: scan
+                .package_generic_types
+                .get(pkg)
+                .cloned()
+                .unwrap_or_default(),
             clean_sha256: crate::util::sha256_bytes(&contents),
             package_symbols: scan.package_symbols.get(pkg).cloned().unwrap_or_default(),
             package_shadowed_predeclared: scan
@@ -493,6 +493,14 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
     let scan = ctx.helper.scan(&ScanRequest {
         workspace_root: module.clone(),
         include_generated: cfg.go.include_generated,
+        import_names: ctx.env.resolve_import_names(
+            &module,
+            &ctx.packages,
+            &ctx.packages,
+            &cfg.go.tags,
+            cfg.go.race,
+            ctx.env.mod_mode(&cfg.go),
+        )?,
         packages: helper_packages(&ctx),
     })?;
     let mut functions: Vec<_> = scan
@@ -1057,6 +1065,14 @@ pub fn build(
     let scan = ctx.helper.scan(&ScanRequest {
         workspace_root: paths.baseline.clone(),
         include_generated: cfg.go.include_generated,
+        import_names: ctx.env.resolve_import_names(
+            &paths.baseline,
+            &ctx.packages,
+            &ctx.packages,
+            &cfg.go.tags,
+            cfg.go.race,
+            ctx.env.mod_mode(&cfg.go),
+        )?,
         packages: helper_packages(&ctx),
     })?;
     let mut slots = BTreeMap::<String, usize>::new();

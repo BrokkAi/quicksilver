@@ -2698,14 +2698,15 @@ fn toolchain_auto_selection_precedes_pinning() {
     fs::write(root.join("go.mod"), "module example.com/fake\n\ngo 1.21\n").unwrap();
     let go = launcher.join("go");
     let env_json = serde_json::json!({"GOROOT": goroot, "GOOS":"linux", "GOHOSTOS":"linux", "GOARCH":"amd64", "GOHOSTARCH":"amd64"}).to_string();
-    fs::write(&go, format!("#!/bin/sh\n[ \"$GOTOOLCHAIN\" != local ] || exit 1\ncase \"$1 $2\" in\n 'mod edit') printf '%s' '{{\"Module\":{{\"Path\":\"example.com/fake\"}},\"Go\":\"1.21\"}}';;\n 'env -json') printf '%s' '{env_json}';;\n *) exit 2;;\nesac\n")).unwrap();
+    fs::write(&go, format!("#!/bin/sh\n[ \"$GOTOOLCHAIN\" != local ] && [ \"$GOPROXY\" = https://proxy.example ] && [ \"$1 $2\" = 'env -json' ] || exit 1\nprintf '%s' '{env_json}'\n")).unwrap();
     fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
     let pinned = goroot.join("bin/go");
-    fs::write(&pinned, format!("#!/bin/sh\n[ \"$GOTOOLCHAIN\" = local ] && [ \"$GOROOT\" = '{}' ] && [ \"$1\" = version ]\n", goroot.display())).unwrap();
+    fs::write(&pinned, format!("#!/bin/sh\n[ \"$GOTOOLCHAIN\" = local ] && [ \"$GOROOT\" = '{}' ] || exit 1\ncase \"$1 $2\" in\n 'mod edit') [ \"$GOPROXY\" = off ] || exit 1; printf '%s' '{{\"Module\":{{\"Path\":\"example.com/fake\"}},\"Go\":\"1.21\"}}';;\n 'version ') exit 0;;\n *) exit 2;;\nesac\n", goroot.display())).unwrap();
     fs::set_permissions(&pinned, fs::Permissions::from_mode(0o755)).unwrap();
     let overrides = BTreeMap::from([
         (std::ffi::OsString::from("PATH"), launcher.into_os_string()),
         ("GOTOOLCHAIN".into(), "auto".into()),
+        ("GOPROXY".into(), "https://proxy.example".into()),
     ]);
     let env = ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &overrides).unwrap();
     assert_eq!(env.go, pinned);
@@ -2795,4 +2796,150 @@ fn identity_isolation_does_not_repeat_failed_full_candidate() {
     .unwrap();
     assert_eq!(full_calls, 1);
     assert_eq!(result.dropped_sites, [0]);
+}
+
+#[test]
+fn implicit_import_names_and_cached_generic_types_render_without_reparsing() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("dep")).unwrap();
+    fs::write(root.join("go.mod"), "module example.com/main\n\ngo 1.21\n\nrequire example.com/dep/v2 v2.0.0\nreplace example.com/dep/v2 => ./dep\n").unwrap();
+    fs::write(
+        root.join("dep/go.mod"),
+        "module example.com/dep/v2\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("dep/dep.go"),
+        "package dep\ntype Constraint interface { ~int }\n",
+    )
+    .unwrap();
+    let files = [
+        ("types.go", "package main\nimport \"example.com/dep/v2\"\ntype Box[T dep.Constraint] struct{}\n"),
+        ("implicit.go", "package main\nimport \"example.com/dep/v2\"\nvar _ dep.ConstraintAlias\nfunc (b *Box[S]) Implicit() int { return 1 }\n"),
+        ("aliased.go", "package main\nimport d2 \"example.com/dep/v2\"\nvar _ d2.ConstraintAlias\nfunc (b *Box[S]) Aliased() int { return 2 }\n"),
+        ("missing.go", "package main\nfunc (b *Box[S]) Missing() int { return 3 }\n"),
+        ("plain.go", "package main\nfunc Plain() int { return 4 }\n"),
+    ];
+    fs::write(
+        root.join("dep/dep.go"),
+        "package dep\ntype Constraint interface { ~int }\ntype ConstraintAlias int\n",
+    )
+    .unwrap();
+    for (name, source) in files {
+        fs::write(root.join(name), source).unwrap();
+    }
+    let env = ResolvedGoEnv::resolve(
+        root,
+        root,
+        WorkspaceMode::Module,
+        &[("GOFLAGS".into(), "-buildvcs=false".into())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let all = env
+        .load_packages(root, &[".".into()], &[], false, "readonly")
+        .unwrap();
+    let main: Vec<_> = all
+        .into_iter()
+        .filter(|p| p.import_path == "example.com/main")
+        .collect();
+    let names = env
+        .resolve_import_names(root, &main, &main, &[], false, "readonly")
+        .unwrap();
+    assert_eq!(
+        names.get("example.com/dep/v2").map(String::as_str),
+        Some("dep")
+    );
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: root.into(),
+            import_names: names.clone(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/main".into(),
+                dir: root.into(),
+                go_files: files.iter().map(|(name, _)| (*name).into()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        scan.dropped
+            .iter()
+            .any(|d| d.fqn.ends_with("::(*Box).Missing")
+                && d.reason == "generic receiver constraint requires unimported package"),
+        "{:?}",
+        scan.dropped
+    );
+    for (name, suffix, expected) in [
+        ("plain.go", "::Plain", ""),
+        ("implicit.go", "::(*Box).Implicit", "dep.Constraint"),
+        ("aliased.go", "::(*Box).Aliased", "d2.Constraint"),
+    ] {
+        let original = fs::read_to_string(root.join(name)).unwrap();
+        let func = scan
+            .functions
+            .iter()
+            .find(|f| f.fqn.ends_with(suffix))
+            .unwrap();
+        for package_files in [vec![], vec![root.join("does-not-exist.go")]] {
+            let result = helper
+                .render_file_schema(&RenderSchemaRequest {
+                    workspace_root: root.into(),
+                    rel_path: name.into(),
+                    package_files,
+                    import_names: names.clone(),
+                    package_generic_types: scan.package_generic_types["example.com/main"].clone(),
+                    clean_sha256: format!("{:x}", Sha256::digest(original.as_bytes())),
+                    sites: vec![GoSiteRequest {
+                        site_id: 1,
+                        slot: 0,
+                        fqn: func.fqn.clone(),
+                        body_start_byte: func.body_start_byte,
+                        body_end_byte: func.body_end_byte,
+                        identity_variant: Some(1),
+                        variants: vec![GoVariantRequest {
+                            index: 0,
+                            mutant_id: "x".into(),
+                            kind: "edited".into(),
+                            body: "{return 5}".into(),
+                            ..Default::default()
+                        }],
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(result.patched_source.contains(expected));
+            fs::write(root.join(name), &result.patched_source).unwrap();
+            fs::write(
+                root.join("zz_qs_rt_quicksilver.go"),
+                runtime_source("main", 1).unwrap(),
+            )
+            .unwrap();
+            let out = env
+                .command(root)
+                .args(["test", "-vet=off", "."])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            fs::write(root.join(name), &original).unwrap();
+            fs::remove_file(root.join("zz_qs_rt_quicksilver.go")).unwrap();
+        }
+    }
 }

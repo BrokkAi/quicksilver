@@ -1096,17 +1096,13 @@ pub fn render_builtin_schema(
         let mut request = RenderSchemaRequest {
             workspace_root: module.to_path_buf(),
             rel_path: rel.clone().into(),
-            package_files: {
-                let pkg = packages
-                    .iter()
-                    .find(|p| &p.import_path == package)
-                    .context("missing Go package for schema")?;
-                pkg.go_files
-                    .iter()
-                    .chain(&pkg.cgo_files)
-                    .map(|f| Path::new(&pkg.dir).join(f))
-                    .collect()
-            },
+            package_files: Vec::new(),
+            import_names: scan.import_names.clone(),
+            package_generic_types: scan
+                .package_generic_types
+                .get(package)
+                .cloned()
+                .unwrap_or_default(),
             clean_sha256: crate::util::sha256_bytes(&contents),
             package_symbols: scan
                 .package_symbols

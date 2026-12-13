@@ -1327,3 +1327,38 @@ fn management_resolves_go_selectors_for_each_report() {
         );
     }
 }
+
+#[test]
+fn builtin_populated_schema_requires_all_sampled_baseline_tests_to_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("go.mod"), "module example.com/gate\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("value.go"),
+        "package gate\nfunc Value() bool { return true }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("value_test.go"), "package gate\nimport (\"os\"; \"testing\")\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"wrong value\") } }\nfunc TestNoSchemaFile(t *testing.T) { if _, err := os.Stat(\"zz_qs_rt_quicksilver.go\"); err == nil { t.Fatal(\"schema changed package state\") } }\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let result = run(root, &path, &["run"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Go schema gate failed") && stderr.contains("TestNoSchemaFile"),
+        "{stderr}"
+    );
+}

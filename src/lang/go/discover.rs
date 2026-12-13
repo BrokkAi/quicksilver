@@ -268,6 +268,14 @@ pub(crate) fn discover_locked(
     let scan = helper.scan_discovery(&ScanRequest {
         workspace_root: module.clone(),
         include_generated: cfg.go.include_generated,
+        import_names: env.resolve_import_names(
+            &module,
+            &packages,
+            &packages,
+            &cfg.go.tags,
+            cfg.go.race,
+            env.mod_mode(&cfg.go),
+        )?,
         packages: packages
             .iter()
             .map(|p| GoHelperPackage {
