@@ -77,8 +77,9 @@ pub(crate) fn compile_production_counted(
     Ok(invocations)
 }
 
-/// Hash all regular workspace files (a conservative superset of Go and embed inputs).
-/// Managed state is excluded; filenames and content hashes are length-delimited by JSON.
+/// Hash the complete workspace tree, including regular files, directories, and in-tree or
+/// dangling symlinks. Special files and symlinks resolving outside the managed tree or into
+/// `.git`/`.quicksilver` are rejected; managed state is excluded from traversal.
 pub fn compute_source_digest(
     worker: &Path,
     prefix: &str,
@@ -116,11 +117,29 @@ pub fn compute_source_digest(
             } else if typ.is_file() {
                 files.push((rel, b'f', Sha256::digest(std::fs::read(&path)?).to_vec()));
             } else if typ.is_symlink() {
-                files.push((
-                    rel,
-                    b'l',
-                    path_bytes(std::fs::read_link(&path)?.as_os_str()),
-                ));
+                let target = std::fs::read_link(&path)?;
+                let kind = match std::fs::canonicalize(&path) {
+                    Ok(resolved) => {
+                        if !resolved.starts_with(&root)
+                            || resolved.starts_with(root.join(".git"))
+                            || resolved.starts_with(root.join(".quicksilver"))
+                        {
+                            bail!(
+                                "symlink in Go workspace resolves outside managed tree: {} -> {}",
+                                path.display(),
+                                resolved.display()
+                            );
+                        }
+                        b'l'
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => b'L',
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("resolve symlink in Go workspace: {}", path.display())
+                        });
+                    }
+                };
+                files.push((rel, kind, path_bytes(target.as_os_str())));
             } else {
                 bail!(
                     "unsupported special file in Go workspace: {}",
@@ -138,6 +157,36 @@ pub fn compute_source_digest(
         prefix, commit, map_id, generation, provenance, targets, files,
     ))?;
     Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+fn is_go_version_element(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2
+        || bytes[0] != b'v'
+        || bytes[1] == b'0'
+        || (bytes[1] == b'1' && bytes.len() == 2)
+    {
+        return false;
+    }
+    bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn exe_from_import_path(import_path: &str) -> Result<&str> {
+    let trimmed = import_path.trim_end_matches('/');
+    let (parent, elem) = match trimmed.rsplit_once('/') {
+        Some((parent, elem)) => (Some(parent), elem),
+        None => (None, trimmed),
+    };
+    let name = if let (Some(parent), true) = (parent, is_go_version_element(elem)) {
+        parent.rsplit('/').next().unwrap_or(elem)
+    } else {
+        elem
+    };
+    anyhow::ensure!(
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']),
+        "invalid Go binary name derived from {import_path}"
+    );
+    Ok(name)
 }
 
 /// Refuse a staged generation unless its manifest describes the live source.
@@ -317,10 +366,7 @@ pub(crate) fn compile_test_attempt_counted(
             env.mod_mode(cfg),
         )?;
         let pkg = super::toolchain::resolve_binary(target, &packages, &workspace)?;
-        let name = Path::new(&pkg.dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid Go binary name")?;
+        let name = exe_from_import_path(&pkg.import_path)?;
         let exe = env.values.get("GOEXE").map(String::as_str).unwrap_or("");
         let relative = PathBuf::from("bin").join(format!("{name}{exe}"));
         std::fs::create_dir_all(attempt.attempt_dir.join("bin"))?;
@@ -412,4 +458,106 @@ pub(crate) fn compile_test_attempt_counted(
     let data = serde_json::to_vec_pretty(&attempt.manifest)?;
     std::fs::write(attempt.attempt_dir.join("manifest.json"), data)?;
     Ok(attempt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_names_follow_go_import_path_rules() {
+        for (path, expected) in [
+            ("example.com/app", "app"),
+            ("example.com/app/cmd/tool", "tool"),
+            ("example.com/app/v2", "app"),
+            ("example.com/app/v10", "app"),
+            ("example.com/app/v1", "v1"),
+            ("example.com/app/v0", "v0"),
+            ("example.com/app/v02", "v02"),
+            ("app", "app"),
+            ("v2", "v2"),
+        ] {
+            assert_eq!(exe_from_import_path(path).unwrap(), expected, "{path}");
+        }
+        for path in ["", ".", ".."] {
+            assert!(exe_from_import_path(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod symlinks {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        fn digest(worker: &Path) -> Result<String> {
+            compute_source_digest(
+                worker,
+                "",
+                "commit",
+                "map",
+                1,
+                &GoProvenance::default(),
+                &[],
+            )
+        }
+
+        #[test]
+        fn rejects_external_and_managed_state_symlinks() {
+            let worker = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("external.h"), "one").unwrap();
+            symlink(
+                outside.path().join("external.h"),
+                worker.path().join("external.h"),
+            )
+            .unwrap();
+            let err = digest(worker.path()).unwrap_err().to_string();
+            assert!(
+                err.contains("external.h") && err.contains("outside managed tree"),
+                "{err}"
+            );
+
+            for hidden in [".git", ".quicksilver"] {
+                let worker = tempfile::tempdir().unwrap();
+                std::fs::create_dir(worker.path().join(hidden)).unwrap();
+                std::fs::write(worker.path().join(hidden).join("secret"), "x").unwrap();
+                symlink(
+                    worker.path().join(hidden).join("secret"),
+                    worker.path().join("link"),
+                )
+                .unwrap();
+                assert!(digest(worker.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside managed tree"));
+            }
+        }
+
+        #[test]
+        fn hashes_valid_and_dangling_symlinks_and_rejects_later_escape() {
+            let worker = tempfile::tempdir().unwrap();
+            std::fs::write(worker.path().join("target"), "one").unwrap();
+            symlink("target", worker.path().join("link")).unwrap();
+            let first = digest(worker.path()).unwrap();
+            std::fs::write(worker.path().join("target"), "two").unwrap();
+            let changed_target = digest(worker.path()).unwrap();
+            assert_ne!(first, changed_target);
+            std::fs::write(worker.path().join("other"), "three").unwrap();
+            std::fs::remove_file(worker.path().join("link")).unwrap();
+            symlink("other", worker.path().join("link")).unwrap();
+            let retargeted = digest(worker.path()).unwrap();
+            assert_ne!(changed_target, retargeted);
+
+            let dangling = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path().join("future"), dangling.path().join("link")).unwrap();
+            let dangling_digest = digest(dangling.path()).unwrap();
+            assert!(!dangling_digest.is_empty());
+            std::fs::write(outside.path().join("future"), "created").unwrap();
+            assert!(digest(dangling.path())
+                .unwrap_err()
+                .to_string()
+                .contains("outside managed tree"));
+        }
+    }
 }

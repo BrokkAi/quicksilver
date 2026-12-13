@@ -85,6 +85,63 @@ fn clean_removes_only_go_workspace_without_mbx() {
     assert!(!String::from_utf8_lossy(&listing.stdout).contains(worker.to_str().unwrap()));
 }
 
+#[cfg(unix)]
+#[test]
+fn map_rejects_tracked_symlink_to_external_input() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/escape\n\ngo 1.20\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+    std::fs::write(
+        root.join("main_test.go"),
+        "package main\nimport \"testing\"\nfunc TestMainPackage(t *testing.T) {}\n",
+    )
+    .unwrap();
+    let external = tmp.path().join("external.h");
+    std::fs::write(&external, "#define VALUE 1\n").unwrap();
+    symlink(&external, root.join("external.h")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+        .current_dir(&root)
+        .args(["map"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "map unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("external.h") && stderr.contains("outside managed tree"),
+        "{stderr}"
+    );
+}
+
 #[allow(dead_code)]
 mod support;
 

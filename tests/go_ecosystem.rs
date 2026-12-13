@@ -55,6 +55,7 @@ func TestCLI(t *testing.T) {
   out, err := exec.Command(name).CombinedOutput(); if err != nil || string(out) != "1" { t.Fatalf("%s: %s %v", name, out, err) }
  }
 }
+
 "#).unwrap();
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -184,6 +185,110 @@ fn walk_manifest(root: &std::path::Path) -> std::path::PathBuf {
         }
     }
     panic!("generation manifest missing")
+}
+
+#[test]
+fn root_main_binary_has_stable_name_in_edited_and_builtin_runs() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let probe = tempfile::tempdir().unwrap();
+    let log = probe.path().join("observed");
+    fs::write(
+        root.join("go.mod"),
+        "module example.com/rootcli\n\ngo 1.20\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.go"),
+        "package main\nimport \"fmt\"\nfunc main() { fmt.Print(\"ok\") }\n",
+    )
+    .unwrap();
+    fs::write(root.join("main_test.go"), format!(r#"package main
+import ("os"; "os/exec"; "testing")
+func TestRootCLI(t *testing.T) {{
+ path := os.Getenv("QUICKSILVER_BIN_EXE_ROOTCLI")
+ found, err := exec.LookPath("rootcli"); if err != nil {{ t.Fatal(err) }}
+ if path == "" || path != found {{ t.Fatalf("binary env=%q PATH=%q", path, found) }}
+ out, err := exec.Command("rootcli").CombinedOutput(); if err != nil || string(out) != "ok" {{ t.Fatalf("rootcli: %s %v", out, err) }}
+ f, err := os.OpenFile({}, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); if err != nil {{ t.Fatal(err) }}
+ _, _ = f.WriteString(path + "\n"); _ = f.Close()
+}}
+"#, serde_json::to_string(&log.to_string_lossy()).unwrap())).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let sentinels = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["mbx", "cargo-nextest"] {
+            let path = sentinels.path().join(name);
+            fs::write(&path, "#!/bin/sh\nexit 88\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(
+        std::iter::once(sentinels.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_quicksilver"))
+            .current_dir(root)
+            .env("PATH", &path)
+            .args(["--bin", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["map"]);
+    fs::write(
+        root.join("main.go"),
+        "package main\nimport \"fmt\"\nfunc main() { fmt.Print(\"changed\") }\n",
+    )
+    .unwrap();
+    run(&["build"]);
+    run(&["test"]);
+    let edited = fs::read_to_string(&log).unwrap();
+    assert!(
+        edited.lines().count() > 0 && edited.lines().all(|line| line.ends_with("/bin/rootcli")),
+        "{edited}"
+    );
+    git(&["checkout", "--", "main.go"]);
+    fs::write(&log, "").unwrap();
+    run(&["run"]);
+    let builtin = fs::read_to_string(&log).unwrap();
+    assert!(
+        builtin.lines().count() > 0 && builtin.lines().all(|line| line.ends_with("/bin/rootcli")),
+        "{builtin}"
+    );
 }
 
 #[test]
