@@ -1140,6 +1140,41 @@ pub fn build(
         return Err(err);
     }
     snapshot.keep_for_tests();
+    let live_generations: BTreeSet<_> = state
+        .records
+        .iter()
+        .filter_map(|record| match &record.status {
+            Status::Built { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .collect();
+    match std::fs::read_dir(&paths.runs) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        let name = entry.file_name();
+                        let generation = name
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("gen-"))
+                            .and_then(|s| s.parse::<u32>().ok());
+                        if generation
+                            .is_some_and(|g| g != next_gen && !live_generations.contains(&g))
+                            && path != map.run_dir
+                            && path.is_dir()
+                        {
+                            if let Err(err) = std::fs::remove_dir_all(&path) {
+                                tracing::warn!(path = %path.display(), %err, "failed to remove superseded Go generation");
+                            }
+                        }
+                    }
+                    Err(err) => tracing::warn!(%err, "failed to inspect Go generation"),
+                }
+            }
+        }
+        Err(err) => tracing::warn!(%err, "failed to inspect Go generations"),
+    }
     if let Some(previous) = &mut previous {
         previous.committed = true;
     }

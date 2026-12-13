@@ -49,28 +49,80 @@ pub fn is_workspace_package(pkg: &GoPackage, workspace: &Path) -> bool {
         .any(|component| component.as_os_str() == "vendor")
 }
 
+pub fn reverse_dependents(packages: &[GoPackage], seeds: &[String]) -> Vec<String> {
+    let mut reachable: std::collections::BTreeSet<String> = seeds.iter().cloned().collect();
+    loop {
+        let before = reachable.len();
+        for pkg in packages {
+            if pkg
+                .imports
+                .iter()
+                .chain(&pkg.test_imports)
+                .chain(&pkg.x_test_imports)
+                .any(|i| reachable.contains(i))
+            {
+                reachable.insert(pkg.import_path.clone());
+            }
+        }
+        if before == reachable.len() {
+            return reachable.into_iter().collect();
+        }
+    }
+}
+
+pub fn select_packages(
+    packages: &[GoPackage],
+    patterns: &[String],
+    workspace: &Path,
+) -> Result<Vec<String>> {
+    if patterns.is_empty() {
+        return Ok(packages.iter().map(|p| p.import_path.clone()).collect());
+    }
+    let mut result = std::collections::BTreeSet::new();
+    for pattern in patterns {
+        let found: Vec<_> = packages
+            .iter()
+            .filter(|p| {
+                if pattern == "." || pattern.starts_with("./") {
+                    let subtree = pattern == "./..." || pattern.ends_with("/...");
+                    let relative = if pattern == "./..." {
+                        "."
+                    } else {
+                        pattern.strip_suffix("/...").unwrap_or(pattern)
+                    };
+                    let target = workspace.join(relative).canonicalize();
+                    let dir = Path::new(&p.dir).canonicalize();
+                    target.ok().zip(dir.ok()).is_some_and(|(target, dir)| {
+                        if subtree {
+                            dir.starts_with(target)
+                        } else {
+                            dir == target
+                        }
+                    })
+                } else {
+                    p.import_path == *pattern
+                        || p.name == *pattern
+                        || p.import_path.rsplit('/').next() == Some(pattern.as_str())
+                }
+            })
+            .collect();
+        if found.is_empty() {
+            bail!("no workspace Go package matches {pattern}");
+        }
+        result.extend(found.into_iter().map(|p| p.import_path.clone()));
+    }
+    Ok(result.into_iter().collect())
+}
+
 pub fn resolve_binary<'a>(
     target: &str,
     packages: &'a [GoPackage],
     workspace: &Path,
 ) -> Result<&'a GoPackage> {
-    let target_dir = target.strip_prefix("./").map(|p| workspace.join(p));
+    let ids = select_packages(packages, &[target.to_owned()], workspace).unwrap_or_default();
     let matches: Vec<_> = packages
         .iter()
-        .filter(|pkg| {
-            if !is_workspace_package(pkg, workspace) {
-                return false;
-            }
-            if let Some(path) = &target_dir {
-                return path
-                    .canonicalize()
-                    .ok()
-                    .zip(Path::new(&pkg.dir).canonicalize().ok())
-                    .is_some_and(|(a, b)| a == b);
-            }
-            pkg.import_path == target
-                || (!target.contains('/') && pkg.import_path.rsplit('/').next() == Some(target))
-        })
+        .filter(|p| ids.contains(&p.import_path) && is_workspace_package(p, workspace))
         .collect();
     anyhow::ensure!(
         !matches.is_empty(),
@@ -86,6 +138,19 @@ pub fn resolve_binary<'a>(
         "Go binary target {target} is not a main package"
     );
     Ok(pkg)
+}
+
+pub fn inherited_race(flags: &str) -> bool {
+    shell_words::split(flags)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|flag| match flag.as_str() {
+            "-race" | "-race=true" => Some(true),
+            "-race=false" => Some(false),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(false)
 }
 
 fn sanitized_flags(flags: &str) -> Result<String> {
@@ -383,12 +448,32 @@ impl ResolvedGoEnv {
             auto_vendor: module_dir.join("vendor/modules.txt").is_file(),
         })
     }
-    pub fn mod_mode<'a>(&self, cfg: &'a crate::lang::GoConfig) -> &'a str {
-        cfg.mod_mode.as_deref().unwrap_or(if self.auto_vendor {
-            "vendor"
-        } else {
-            "readonly"
-        })
+    pub fn mod_mode<'a>(&'a self, cfg: &'a crate::lang::GoConfig) -> &'a str {
+        let flags = self
+            .env
+            .get(std::ffi::OsStr::new("GOFLAGS"))
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        let inherited = flags
+            .split_whitespace()
+            .filter_map(|flag| flag.strip_prefix("-mod="))
+            .next_back();
+        cfg.mod_mode
+            .as_deref()
+            .or(inherited)
+            .unwrap_or(if self.auto_vendor {
+                "vendor"
+            } else {
+                "readonly"
+            })
+    }
+    pub fn effective_race(&self, configured: bool) -> bool {
+        configured
+            || self
+                .env
+                .get(std::ffi::OsStr::new("GOFLAGS"))
+                .and_then(|v| v.to_str())
+                .is_some_and(inherited_race)
     }
     pub fn command(&self, dir: &Path) -> Command {
         let mut c = Command::new(&self.go);

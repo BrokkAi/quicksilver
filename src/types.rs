@@ -364,6 +364,8 @@ pub fn baseline_failure_summary(failures: &[BaselineFailure]) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineReport {
+    #[serde(default = "baseline_runs_default")]
+    pub baseline_runs: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,4 +389,8 @@ pub struct BaselineReport {
     pub failed_test_ids: Vec<String>,
     #[serde(default)]
     pub failures: Vec<BaselineFailure>,
+}
+
+fn baseline_runs_default() -> u32 {
+    1
 }

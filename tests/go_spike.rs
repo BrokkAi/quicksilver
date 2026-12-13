@@ -157,7 +157,22 @@ import t "testing"
 func TestThing(x *t.T) {}
 func TestMain(m *t.M) {}
 func BenchmarkOnly(b *t.B) {}
+type T = t.T
+func TestAlias(x *T) {}
+func Test1(x *t.T) {}
+func Testǅ(x *t.T) {}
+func Testlower(x *t.T) {}
 "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("dot_test.go"),
+        "package catalog\nimport . \"testing\"\nfunc TestDot(t *T) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("raw_test.go"),
+        "package catalog\nimport `testing`\nfunc TestRaw(t *testing.T) {}\n",
     )
     .unwrap();
     let env = ResolvedGoEnv::resolve(
@@ -174,10 +189,17 @@ func BenchmarkOnly(b *t.B) {}
         .unwrap();
     assert_eq!(locations.len(), 1);
     assert_eq!(&source[locations[0].body.clone()], "{ return 3 }");
-    let response = serde_json::to_value(helper.catalog_tests(&serde_json::from_value(serde_json::json!({"cmd":"catalog-tests", "packages":[{"import_path":"example.com/catalog", "dir":dir.path(), "test_go_files":["sample_test.go"]}]})).unwrap()).unwrap()).unwrap();
+    let response = serde_json::to_value(helper.catalog_tests(&serde_json::from_value(serde_json::json!({"cmd":"catalog-tests", "packages":[{"import_path":"example.com/catalog", "dir":dir.path(), "test_go_files":["sample_test.go", "dot_test.go", "raw_test.go"]}]})).unwrap()).unwrap()).unwrap();
     assert_eq!(
         response["tests"]["example.com/catalog"],
-        serde_json::json!(["TestThing"])
+        serde_json::json!([
+            "Test1",
+            "TestAlias",
+            "TestDot",
+            "TestRaw",
+            "TestThing",
+            "Testǅ"
+        ])
     );
 }
 

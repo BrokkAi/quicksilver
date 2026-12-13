@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Only the explicitly test-built helper enables the recover negative control.
@@ -142,23 +144,28 @@ func isTestName(name, prefix string) bool {
 	if !strings.HasPrefix(name, prefix) {
 		return false
 	}
-	suffix := strings.TrimPrefix(name, prefix)
-	if suffix == "" {
+	if len(name) == len(prefix) {
 		return true
 	}
-	return token.IsExported(suffix[:firstRuneLen(suffix)]) || !isLetter(suffix)
+	r, _ := utf8.DecodeRuneInString(name[len(prefix):])
+	return !unicode.IsLower(r)
 }
-func firstRuneLen(s string) int {
-	for i := range s {
-		if i > 0 {
-			return i
-		}
+
+func isTestFunc(fn *ast.FuncDecl, arg string) bool {
+	if fn.Recv != nil || (fn.Type.TypeParams != nil && fn.Type.TypeParams.NumFields() != 0) ||
+		(fn.Type.Results != nil && len(fn.Type.Results.List) != 0) || fn.Type.Params == nil ||
+		len(fn.Type.Params.List) != 1 || len(fn.Type.Params.List[0].Names) > 1 {
+		return false
 	}
-	return len(s)
-}
-func isLetter(s string) bool {
-	r := []rune(s)[0]
-	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= 128
+	ptr, ok := fn.Type.Params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	if name, ok := ptr.X.(*ast.Ident); ok && name.Name == arg {
+		return true
+	}
+	sel, ok := ptr.X.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == arg
 }
 func catalog(req request) (response, error) {
 	result := response{Ok: true, Tests: map[string][]string{}}
@@ -177,39 +184,19 @@ func catalog(req request) (response, error) {
 			if err != nil {
 				return response{}, err
 			}
-			aliases := map[string]bool{}
-			for _, imp := range file.Imports {
-				if imp.Path.Value == `"testing"` {
-					alias := "testing"
-					if imp.Name != nil {
-						alias = imp.Name.Name
-					}
-					aliases[alias] = true
-				}
-			}
 			for _, decl := range file.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Recv != nil || fn.Type.Results != nil || fn.Type.TypeParams != nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
-					continue
-				}
-				field := fn.Type.Params.List[0]
-				if len(field.Names) > 1 {
-					continue
-				}
-				ptr, ok := field.Type.(*ast.StarExpr)
 				if !ok {
-					continue
-				}
-				sel, ok := ptr.X.(*ast.SelectorExpr)
-				if !ok {
-					continue
-				}
-				id, ok := sel.X.(*ast.Ident)
-				if !ok || !aliases[id.Name] {
 					continue
 				}
 				name := fn.Name.Name
-				if (isTestName(name, "Test") && sel.Sel.Name == "T") || (isTestName(name, "Fuzz") && sel.Sel.Name == "F") {
+				eligible := false
+				if name == "TestMain" {
+					eligible = isTestFunc(fn, "T")
+				} else {
+					eligible = (isTestName(name, "Test") && isTestFunc(fn, "T")) || (isTestName(name, "Fuzz") && isTestFunc(fn, "F"))
+				}
+				if eligible {
 					if err := add(name); err != nil {
 						return response{}, err
 					}

@@ -184,6 +184,41 @@ pub(crate) fn discover_locked(
             })
             .collect(),
     })?;
+    let mut conflicts = std::collections::BTreeSet::new();
+    for package in &packages {
+        let functions: Vec<_> = scan
+            .functions
+            .iter()
+            .filter(|f| f.package == package.import_path)
+            .collect();
+        if functions.is_empty() || !selected.contains(&package.import_path) {
+            continue;
+        }
+        let generated_path = std::path::Path::new(&package.dir).join("zz_qs_rt_quicksilver.go");
+        let generated = [(
+            generated_path.as_path(),
+            package.name.as_str(),
+            functions.len(),
+        )];
+        let mutated: Vec<_> = functions.iter().map(|f| module.join(&f.rel_path)).collect();
+        let patterns = vec!["./...".to_string()];
+        let probe = super::schema::EmbedProbe {
+            dir: &module,
+            patterns: &patterns,
+            tags: &cfg.go.tags,
+            race: cfg.go.race,
+            vendor: env.mod_mode(&cfg.go) == "vendor",
+            generated: &generated,
+            mutated: &mutated,
+        };
+        if let Err(err) = super::schema::verify_embed_compatibility(&env, &probe) {
+            if format!("{err:#}").contains("conflicts with //go:embed") {
+                conflicts.insert(package.import_path.clone());
+            } else {
+                return Err(err);
+            }
+        }
+    }
     let diff = cfg
         .in_diff
         .as_deref()
@@ -193,7 +228,8 @@ pub(crate) fn discover_locked(
     let mut out = Vec::new();
     for f in &scan.functions {
         let path = crate::util::rel_slash(&f.rel_path);
-        if !selected.contains(&f.package)
+        if conflicts.contains(&f.package)
+            || !selected.contains(&f.package)
             || files.as_ref().is_some_and(|g| !g.is_match(&path))
             || diff
                 .as_ref()

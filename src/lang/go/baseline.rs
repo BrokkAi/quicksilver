@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
@@ -46,7 +46,7 @@ pub fn verify_config_pins(cfg: &Config, pinned: &GoProvenance) -> Result<()> {
         .or_else(|| std::env::var("GOFLAGS").ok())
         .unwrap_or_default();
     let matches = cfg.go.tags == pinned.tags
-        && cfg.go.race == pinned.race
+        && (cfg.go.race || super::toolchain::inherited_race(&raw_flags)) == pinned.race
         && cfg.go.short == pinned.short
         && cfg.go.mod_mode == pinned.mod_mode
         && cfg.go.include_generated == pinned.include_generated
@@ -129,7 +129,10 @@ pub fn verify_map_provenance(
     if effective.extra_tests.is_empty() {
         effective.extra_tests = pinned.extra_tests.clone();
     }
-    let current = resolve_go_provenance(&effective, worker, &map.commit, &env, &packages)?;
+    let mut current = resolve_go_provenance(&effective, worker, &map.commit, &env, &packages)?;
+    if cfg.packages.is_empty() && cfg.extra_tests.is_empty() && !cfg.reverse_dependents {
+        current.test_packages = pinned.test_packages.clone();
+    }
     anyhow::ensure!(
         &current == pinned,
         "Go toolchain or package scope differs from the map; run `quicksilver map` again"
@@ -142,29 +145,6 @@ pub fn verify_map_provenance(
     env.root = paths.main_tree().canonicalize()?;
     Ok(env)
 }
-fn select(packages: &[GoPackage], patterns: &[String]) -> Result<Vec<String>> {
-    if patterns.is_empty() {
-        return Ok(packages.iter().map(|p| p.import_path.clone()).collect());
-    }
-    let mut result = BTreeSet::new();
-    for pattern in patterns {
-        let found: Vec<_> = packages
-            .iter()
-            .filter(|p| {
-                p.import_path == *pattern
-                    || p.name == *pattern
-                    || p.import_path.rsplit('/').next() == Some(pattern.as_str())
-                    || pattern == "./..."
-                    || (pattern.starts_with("./") && Path::new(&p.dir).ends_with(&pattern[2..]))
-            })
-            .collect();
-        if found.is_empty() {
-            bail!("no workspace Go package matches {pattern}");
-        }
-        result.extend(found.into_iter().map(|p| p.import_path.clone()));
-    }
-    Ok(result.into_iter().collect())
-}
 
 pub fn resolve_go_provenance(
     cfg: &Config,
@@ -176,13 +156,21 @@ pub fn resolve_go_provenance(
     if let Some(target) = &cfg.go.bin_target {
         super::toolchain::resolve_binary(target, packages, &worktree::under(worker, &cfg.prefix))?;
     }
-    let mutations = select(packages, &cfg.packages)?;
+    let workspace = worktree::under(worker, &cfg.prefix);
+    let mutations = super::toolchain::select_packages(packages, &cfg.packages, &workspace)?;
     let mut test_packages = mutations.clone();
-    if !cfg.extra_tests.is_empty() {
-        test_packages.extend(select(packages, &cfg.extra_tests)?);
-        test_packages.sort();
-        test_packages.dedup();
+    if !cfg.packages.is_empty() && cfg.reverse_dependents {
+        test_packages.extend(super::toolchain::reverse_dependents(packages, &mutations));
     }
+    if !cfg.extra_tests.is_empty() {
+        test_packages.extend(super::toolchain::select_packages(
+            packages,
+            &cfg.extra_tests,
+            &workspace,
+        )?);
+    }
+    test_packages.sort();
+    test_packages.dedup();
     let get = |key: &str| env.values.get(key).cloned().unwrap_or_default();
     let val = |key: &str| {
         env.env
@@ -215,7 +203,7 @@ pub fn resolve_go_provenance(
         goarch: get("GOARCH"),
         cgo_enabled: get("CGO_ENABLED"),
         tags: cfg.go.tags.clone(),
-        race: cfg.go.race,
+        race: env.effective_race(cfg.go.race),
         short: cfg.go.short,
         mod_mode: cfg.go.mod_mode.clone(),
         include_generated: cfg.go.include_generated,
@@ -340,6 +328,7 @@ fn prepare_go_baseline_in(
     if let Some(report) = crate::baseline::load_baseline_report(paths)? {
         if report.language == Some(Language::Go)
             && report.go_provenance.as_ref() == Some(&context.provenance)
+            && report.baseline_runs >= cfg.baseline_runs.max(1)
             && !report.tests.is_empty()
         {
             let mut report = report;
@@ -421,14 +410,18 @@ fn prepare_go_baseline_in(
                 };
                 let binary = attempt.attempt_dir.join(&test.binary);
                 let cwd = module.join(&test.cwd_rel);
-                let result = crate::exec::process::run_go_exact_with_env(
-                    &binary,
-                    &test.name,
-                    &cwd,
-                    cfg.timeout_floor.max(Duration::from_secs(60)),
-                    &[],
-                    cfg.go.short,
-                );
+                let result = (0..cfg.baseline_runs.max(1))
+                    .map(|_| {
+                        crate::exec::process::run_go_exact_with_env(
+                            &binary,
+                            &test.name,
+                            &cwd,
+                            cfg.timeout_floor.max(Duration::from_secs(60)),
+                            &[],
+                            cfg.go.short,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>();
                 results.lock().unwrap().push((i, result));
             });
         }
@@ -440,45 +433,64 @@ fn prepare_go_baseline_in(
     let mut failures = Vec::new();
     for (i, result) in results {
         let test = &selected[i];
-        let (outcome, wall, cpu, output) = result?;
-        match outcome {
-            GoTestOutcome::Passed => green.push(TestInfo {
-                id: test.id.clone(),
-                name: test.name.clone(),
-                package: test.package.clone(),
-                binary_id: test.package.clone(),
-                binary_name: test.binary.clone(),
-                binary_rel: test.binary.clone(),
-                cwd_rel: test.cwd_rel.clone(),
-                duration_secs: wall.as_secs_f64(),
-                cpu_secs: Some(cpu),
-            }),
-            GoTestOutcome::Skipped => skipped.push(test.id.clone()),
-            GoTestOutcome::HarnessFault { reason } => {
-                bail!("Go test harness fault in {}: {reason}\n{output}", test.id)
-            }
-            other => {
-                let kind = if other == GoTestOutcome::Timeout {
-                    BaselineFailureKind::Timeout
-                } else {
-                    BaselineFailureKind::Fail
-                };
-                if cfg.fail_on_extra_baseline
-                    || context.provenance.mutation_packages.contains(&test.package)
-                {
-                    bail!("red baseline: {}: {other:?}\n{output}", test.id);
+        let mut max_wall = 0.0_f64;
+        let mut max_cpu = 0.0_f64;
+        let mut was_skipped = false;
+        let mut failed = false;
+        for (outcome, wall, cpu, output) in result? {
+            max_wall = max_wall.max(wall.as_secs_f64());
+            max_cpu = max_cpu.max(cpu);
+            match outcome {
+                GoTestOutcome::Passed => {}
+                GoTestOutcome::Skipped => was_skipped = true,
+                GoTestOutcome::HarnessFault { reason } => {
+                    bail!("Go test harness fault in {}: {reason}\n{output}", test.id)
                 }
-                failures.push(BaselineFailure {
-                    id: test.id.clone(),
-                    kind,
-                });
+                other => {
+                    let kind = if other == GoTestOutcome::Timeout {
+                        BaselineFailureKind::Timeout
+                    } else {
+                        BaselineFailureKind::Fail
+                    };
+                    if cfg.fail_on_extra_baseline
+                        || context.provenance.mutation_packages.contains(&test.package)
+                    {
+                        bail!("red baseline: {}: {other:?}\n{output}", test.id);
+                    }
+                    if !failed {
+                        failures.push(BaselineFailure {
+                            id: test.id.clone(),
+                            kind,
+                        });
+                    }
+                    failed = true;
+                }
             }
         }
+        if failed {
+            continue;
+        }
+        if was_skipped {
+            skipped.push(test.id.clone());
+            continue;
+        }
+        green.push(TestInfo {
+            id: test.id.clone(),
+            name: test.name.clone(),
+            package: test.package.clone(),
+            binary_id: test.package.clone(),
+            binary_name: test.binary.clone(),
+            binary_rel: test.binary.clone(),
+            cwd_rel: test.cwd_rel.clone(),
+            duration_secs: max_wall,
+            cpu_secs: Some(max_cpu),
+        });
     }
     if green.is_empty() {
         bail!("no green Go tests remain after exclusions");
     }
     let report = BaselineReport {
+        baseline_runs: cfg.baseline_runs.max(1),
         language: Some(Language::Go),
         go_provenance: Some(context.provenance.clone()),
         build_invocations: Some(builds),
@@ -495,4 +507,38 @@ fn prepare_go_baseline_in(
     };
     crate::baseline::write_baseline_report(paths, &report).context("save Go baseline")?;
     Ok((context, report))
+}
+
+#[cfg(test)]
+mod package_selection_tests {
+    use super::*;
+    #[test]
+    fn relative_paths_are_anchored_at_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("cmd/app");
+        let second = tmp.path().join("tools/cmd/app");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let package = |dir: &Path, import: &str| {
+            serde_json::from_value::<GoPackage>(serde_json::json!({"Dir":dir,"ImportPath":import}))
+                .unwrap()
+        };
+        let packages = vec![
+            package(&first, "example/cmd/app"),
+            package(&second, "example/tools/cmd/app"),
+        ];
+        assert_eq!(
+            super::super::toolchain::select_packages(&packages, &["./cmd/app".into()], tmp.path())
+                .unwrap(),
+            ["example/cmd/app"]
+        );
+        assert!(super::super::toolchain::select_packages(
+            &packages[1..],
+            &["./cmd/app".into()],
+            tmp.path()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("no workspace Go package matches ./cmd/app"));
+    }
 }

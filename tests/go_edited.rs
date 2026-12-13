@@ -992,7 +992,7 @@ fn go_testdata_and_runtime_caller_are_preserved() {
 
 #[test]
 fn go_offline_tagged_child_run_records_and_kills() {
-    let source = "//go:build special\n\npackage fixture\nfunc Value() int { return 1 }\n";
+    let source = "//go:build integration\n\npackage fixture\nfunc Value() int { return 1 }\n";
     let test = "package fixture\nimport (\"testing\"; \"os/exec\")\nfunc TestChild(t *testing.T) { out,err:=exec.Command(\"go\",\"run\",\"./cmd/app\").CombinedOutput(); if err!=nil || string(out)!=\"1\\n\" { t.Fatalf(\"%s %v\",out,err) } }\n";
     let main = "package main\nimport (\"fmt\"; \"example.com/fixture\")\nfunc main(){ fmt.Println(fixture.Value()) }\n";
     let f = GoFixture::new(&[
@@ -1004,11 +1004,11 @@ fn go_offline_tagged_child_run_records_and_kills() {
         Command::new(env!("CARGO_BIN_EXE_quicksilver"))
             .arg("--manifest-path")
             .arg(f.root.path())
-            .args(["--go-tags", "special"])
             .args(args)
             .current_dir(f.root.path())
             .env("PATH", &f.path)
             .env("GOPROXY", "off")
+            .env("GOFLAGS", "-tags=integration")
             .output()
             .unwrap()
     };
@@ -1207,9 +1207,9 @@ fn go_orphan_generation_new_head_and_concurrent_clean() {
     let state = std::fs::read(&state_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&state).unwrap();
     assert_eq!(parsed["generation"], 2);
-    assert_eq!(
-        std::fs::read_to_string(orphan.join("manifest.json")).unwrap(),
-        "orphan"
+    assert!(
+        !orphan.exists(),
+        "superseded generation should be reclaimed"
     );
     std::fs::write(f.root.path().join("new.txt"), "new commit").unwrap();
     f.git(&["add", "new.txt"]);
@@ -1274,4 +1274,232 @@ fn go_orphan_generation_new_head_and_concurrent_clean() {
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
     assert!(lock_path.is_file());
     assert!(!main.exists());
+}
+
+#[test]
+fn go_catalog_signatures_kill_mutants() {
+    let source = "package fixture\nfunc Value() bool { return true }\n";
+    for test in [
+        "package fixture\nimport `testing`\nfunc TestRaw(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n",
+        "package fixture\nimport . \"testing\"\nfunc TestDot(t *T) { if !Value() { t.Fatal(\"bad\") } }\n",
+        "package fixture\nimport testalias \"testing\"\ntype T = testalias.T\nfunc TestAlias(t *T) { if !Value() { t.Fatal(\"bad\") } }\n",
+    ] {
+        let f = GoFixture::new(&[("value.go", source), ("value_test.go", test)]);
+        f.must(&["map"]);
+        f.replace("value.go", "return true", "return false");
+        f.must(&["build"]);
+        f.git(&["checkout", "--", "value.go"]);
+        let report = f.verdicts();
+        assert_eq!(report["mutants"][0]["verdict"]["kind"], "caught", "{report}");
+        let json = f.root.path().join("run.json");
+        let out = f.command(&["--json", json.to_str().unwrap(), "run"]);
+        assert!(out.status.code() != Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let run: serde_json::Value = serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+        assert!(run["counts"]["caught"].as_u64().unwrap() > 0, "{run}");
+    }
+}
+
+#[test]
+fn go_reclaims_sequential_generations() {
+    let f = GoFixture::new(&[("value.go", "package fixture\nfunc First() int { return 1 }\nfunc Second() int { return 1 }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if First()!=1 || Second()!=1 { t.Fatal(\"bad\") } }\n")]);
+    f.must(&["map"]);
+    f.replace(
+        "value.go",
+        "First() int { return 1 }",
+        "First() int { return 2 }",
+    );
+    f.must(&["build"]);
+    let runs = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver/runs");
+    assert!(runs.join("gen-1").is_dir());
+    f.replace(
+        "value.go",
+        "Second() int { return 1 }",
+        "Second() int { return 2 }",
+    );
+    f.must(&["build"]);
+    assert!(!runs.join("gen-1").exists());
+    assert!(runs.join("gen-2").is_dir());
+    assert!(std::fs::read_dir(&runs).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("map-")));
+    f.git(&["checkout", "--", "value.go"]);
+    let report = f.verdicts();
+    assert!(
+        report["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["verdict"]["kind"] == "caught"),
+        "{report}"
+    );
+}
+
+#[test]
+fn go_baseline_repetitions_invalidate_cache_and_catch_flakes() {
+    use cargo_quicksilver::{
+        lang::{go::baseline::prepare_go_baseline, Language},
+        worktree,
+    };
+    let f = GoFixture::new(&[("value.go", "package fixture\nfunc Value() int { return 1 }\n"), ("value_test.go", "package fixture\nimport (\"testing\"; \"os\")\nfunc TestFlaky(t *testing.T) { p:=os.Getenv(\"FIXTURE_COUNTER\"); if _,e:=os.Stat(p); e==nil { t.Fatal(\"second run\") }; if e:=os.WriteFile(p,[]byte(\"1\"),0600); e!=nil { t.Fatal(e) } }\n")]);
+    let counter = tempfile::tempdir().unwrap();
+    let path = counter.path().join("counter");
+    let repo = worktree::repo_of(f.root.path()).unwrap();
+    let mut cfg = support::cfg_for(f.root.path());
+    cfg.language = Language::Go;
+    cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
+    cfg.test_env.insert(
+        "FIXTURE_COUNTER".into(),
+        path.to_string_lossy().into_owned(),
+    );
+    let paths = cfg.paths();
+    let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
+    cfg.baseline_runs = 1;
+    assert_eq!(
+        prepare_go_baseline(&cfg, &paths, &lock)
+            .unwrap()
+            .1
+            .baseline_runs,
+        1
+    );
+    std::fs::remove_file(&path).unwrap();
+    cfg.baseline_runs = 2;
+    let err = match prepare_go_baseline(&cfg, &paths, &lock) {
+        Ok(_) => panic!("flaky baseline passed"),
+        Err(e) => e,
+    };
+    assert!(format!("{err:#}").contains("red baseline"), "{err:#}");
+}
+
+#[test]
+fn go_reverse_dependents_inherit_scope_and_kill_mutants() {
+    let f = GoFixture::new(&[
+        ("pkg_a/value.go", "package pkg_a\nfunc Value() bool { return true }\n"),
+        ("pkg_b/value.go", "package pkg_b\nimport \"example.com/fixture/pkg_a\"\nfunc Value() bool { return pkg_a.Value() }\n"),
+        ("pkg_b/value_test.go", "package pkg_b\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n"),
+    ]);
+    let plain = f.command(&["-p", "./pkg_a", "map"]);
+    assert!(
+        !plain.status.success(),
+        "a package without tests should not produce a green baseline"
+    );
+    f.must(&["-p", "./pkg_a", "--reverse-dependents", "map"]);
+    let root = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver");
+    let map = std::fs::read(root.join("index/sitemap.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&map).unwrap();
+    assert!(
+        parsed["go_provenance"]["test_packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "example.com/fixture/pkg_b"),
+        "{parsed}"
+    );
+    f.replace("pkg_a/value.go", "return true", "return false");
+    let drift = f.command(&["-p", "./pkg_a", "build"]);
+    assert!(
+        !drift.status.success(),
+        "omitting explicit reverse dependents must reject a mismatched scope"
+    );
+    assert_eq!(std::fs::read(root.join("index/sitemap.json")).unwrap(), map);
+    let drift = f.command(&["-p", "./pkg_b", "build"]);
+    assert!(!drift.status.success());
+    assert_eq!(std::fs::read(root.join("index/sitemap.json")).unwrap(), map);
+    f.must(&["build"]);
+    f.git(&["checkout", "--", "pkg_a/value.go"]);
+    let state_path = root.join("state/edited.json");
+    let state = std::fs::read(&state_path).unwrap();
+    let drift = f.command(&["-p", "./pkg_b", "test"]);
+    assert!(!drift.status.success());
+    assert_eq!(std::fs::read(&state_path).unwrap(), state);
+    let report = f.verdicts();
+    assert_eq!(
+        report["mutants"][0]["verdict"]["kind"], "caught",
+        "{report}"
+    );
+    let json = f.root.path().join("run-reverse.json");
+    let out = f.command(&[
+        "-p",
+        "./pkg_a",
+        "--reverse-dependents",
+        "--json",
+        json.to_str().unwrap(),
+        "run",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+    assert!(report["counts"]["caught"].as_u64().unwrap() > 0, "{report}");
+}
+
+#[test]
+fn cli_go_baseline_runs_refuses_cached_flaky_baseline() {
+    let shared = tempfile::tempdir().unwrap();
+    let counter = shared.path().join("count");
+    let trigger = shared.path().join("flaky");
+    let config = format!(
+        "[test-env]\nFIXTURE_COUNTER = {:?}\nFIXTURE_TRIGGER = {:?}\n",
+        counter.to_str().unwrap(),
+        trigger.to_str().unwrap()
+    );
+    let test = "package fixture\nimport (\"testing\"; \"os\")\nfunc TestFlaky(t *testing.T) { if _,e:=os.Stat(os.Getenv(\"FIXTURE_TRIGGER\")); e!=nil { return }; p:=os.Getenv(\"FIXTURE_COUNTER\"); if _,e:=os.Stat(p); e==nil { t.Fatal(\"second run\") }; if e:=os.WriteFile(p,[]byte(\"1\"),0600); e!=nil { t.Fatal(e) } }\n";
+    let f = GoFixture::new(&[
+        (
+            "value.go",
+            "package fixture\nfunc Value() int { return 1 }\n",
+        ),
+        ("value_test.go", test),
+        ("quicksilver.toml", &config),
+    ]);
+    f.must(&["--baseline-runs", "1", "map"]);
+    std::fs::write(trigger, "on").unwrap();
+    let out = f.command(&["--baseline-runs", "2", "map"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("red baseline"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn go_relative_package_selector_is_rooted_at_workspace() {
+    let f = GoFixture::new(&[
+        ("cmd/app/value.go", "package app\nfunc Value() bool { return true }\n"),
+        ("cmd/app/value_test.go", "package app\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n"),
+        ("tools/cmd/app/value.go", "package app\nfunc Value() bool { return true }\n"),
+        ("tools/cmd/app/value_test.go", "package app\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n"),
+    ]);
+    f.must(&["-p", "./cmd/app", "map"]);
+    let path = f
+        .root
+        .path()
+        .join(".git/quicksilver-go/root/main/.quicksilver/index/sitemap.json");
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        map["go_provenance"]["mutation_packages"],
+        serde_json::json!(["example.com/fixture/cmd/app"])
+    );
+    let other = GoFixture::new(&[(
+        "tools/cmd/app/value.go",
+        "package app\nfunc Value() bool { return true }\n",
+    )]);
+    let out = other.command(&["-p", "./cmd/app", "list"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no workspace Go package matches ./cmd/app"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

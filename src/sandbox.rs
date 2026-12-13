@@ -568,9 +568,9 @@ fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
         let mut filtered = Vec::new();
         while !flags.is_empty() {
             let flag = flags.remove(0);
-            if ["-tags", "-race", "-mod"]
-                .iter()
-                .any(|name| flag == *name || flag.starts_with(&format!("{name}=")))
+            if (flag == "-mod" || flag.starts_with("-mod="))
+                || (!cfg.go.tags.is_empty() && (flag == "-tags" || flag.starts_with("-tags=")))
+                || (cfg.go.race && (flag == "-race" || flag.starts_with("-race=")))
             {
                 if (flag == "-tags" || flag == "-mod") && !flags.is_empty() {
                     flags.remove(0);
@@ -823,6 +823,18 @@ mod tests {
             std::env::split_paths(&vars["PATH"]).next().unwrap(),
             PathBuf::from(&vars["GOROOT"]).join("bin")
         );
+        cfg.go.tags.clear();
+        cfg.go.race = false;
+        cfg.go.mod_mode = None;
+        cfg.build_env.insert(
+            "GOFLAGS".into(),
+            "-tags=integration -race -mod=vendor".into(),
+        );
+        configure_go(&mut settings, &cfg).unwrap();
+        let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
+        for flag in ["-tags=integration", "-race", "-mod=vendor"] {
+            assert!(vars["GOFLAGS"].contains(flag), "{}", vars["GOFLAGS"]);
+        }
         cfg.test_env.insert("GOWORK".into(), "off".into());
         assert!(configure_go(&mut settings, &cfg)
             .unwrap_err()

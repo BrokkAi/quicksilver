@@ -542,6 +542,7 @@ pub fn prepare_baseline(cfg: &Config, paths: &Paths, skip: bool) -> Result<Basel
             return Ok(existing);
         }
         return Ok(BaselineReport {
+            baseline_runs: cfg.baseline_runs.max(1),
             skipped_tests: Vec::new(),
             language: None,
             go_provenance: None,
@@ -560,6 +561,7 @@ pub fn prepare_baseline(cfg: &Config, paths: &Paths, skip: bool) -> Result<Basel
     build_baseline(cfg, paths)?;
     let (suite_secs, tests, failures) = run_green_suite(cfg, paths)?;
     let report = BaselineReport {
+        baseline_runs: cfg.baseline_runs.max(1),
         skipped_tests: Vec::new(),
         language: None,
         go_provenance: None,

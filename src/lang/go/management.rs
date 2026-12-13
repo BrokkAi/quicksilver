@@ -138,24 +138,9 @@ pub(crate) fn analyze(
         .into_iter()
         .filter(|p| super::toolchain::is_workspace_package(p, &module))
         .collect();
-    let mut reachable: BTreeSet<String> = mapped.iter().cloned().collect();
-    loop {
-        let before = reachable.len();
-        for pkg in &packages {
-            if pkg
-                .imports
-                .iter()
-                .chain(&pkg.test_imports)
-                .chain(&pkg.x_test_imports)
-                .any(|i| reachable.contains(i))
-            {
-                reachable.insert(pkg.import_path.clone());
-            }
-        }
-        if before == reachable.len() {
-            break;
-        }
-    }
+    let reachable: BTreeSet<String> = super::toolchain::reverse_dependents(&packages, mapped)
+        .into_iter()
+        .collect();
     let mut ranked = Vec::new();
     if !map.test_packages.is_empty() {
         for pkg in &packages {

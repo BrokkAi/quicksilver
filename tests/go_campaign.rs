@@ -852,7 +852,7 @@ fn builtin_diff_handles_nested_module_paths() {
 }
 
 #[test]
-fn builtin_refuses_embedded_mutated_source() {
+fn builtin_skips_embedded_mutated_source() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sent = tempfile::tempdir().unwrap();
@@ -873,6 +873,13 @@ fn builtin_refuses_embedded_mutated_source() {
     std::fs::write(root.join("go.mod"), "module example.com/embed\n\ngo 1.21\n").unwrap();
     std::fs::write(root.join("p.go"), "package embed\nimport _ \"embed\"\n//go:embed p.go\nvar source string\nfunc Value() bool { return true }\n").unwrap();
     std::fs::write(root.join("p_test.go"), "package embed\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() || source == \"\" { t.Fatal(\"bad\") } }\n").unwrap();
+    std::fs::create_dir(root.join("ok")).unwrap();
+    std::fs::write(
+        root.join("ok/p.go"),
+        "package ok\nfunc Value() bool { return true }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("ok/p_test.go"), "package ok\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n").unwrap();
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(
@@ -887,13 +894,37 @@ fn builtin_refuses_embedded_mutated_source() {
             "first",
         ],
     );
-    let result = run(root, &path, &["run"]);
-    assert_eq!(result.status.code(), Some(2));
+    let report = root.join("report.json");
+    let result = run(root, &path, &["--json", report.to_str().unwrap(), "run"]);
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("conflicts with //go:embed"),
+        result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let journal = root.join(".git/quicksilver-go/root/main/.quicksilver/state/outcomes.jsonl");
-    assert!(!journal.exists() || std::fs::read(journal).unwrap().is_empty());
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    let rows = value["outcomes"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .all(|row| row["mutant"]["package"] == "example.com/embed/ok"));
+    assert!(rows.iter().any(|row| row["kind"] == "caught"));
+    let audit = root.join("audit.json");
+    let result = run(
+        root,
+        &path,
+        &[
+            "--json",
+            audit.to_str().unwrap(),
+            "audit-selection",
+            "--sample",
+            "20",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(audit).unwrap()).unwrap();
+    assert_eq!(value["lost_kills"], 0);
 }
