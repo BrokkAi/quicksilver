@@ -33,6 +33,17 @@ pub struct GoWorkspaceContext {
     pub go_sandbox_env: GoSandboxEnv,
 }
 
+fn merge_baseline_failure(
+    current: Option<BaselineFailureKind>,
+    next: BaselineFailureKind,
+) -> Option<BaselineFailureKind> {
+    if current == Some(BaselineFailureKind::Timeout) {
+        current
+    } else {
+        Some(next)
+    }
+}
+
 fn digest<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
     Ok(Some(crate::util::sha256_bytes(&serde_json::to_vec(value)?)))
 }
@@ -536,7 +547,7 @@ fn prepare_go_baseline_in(
         let mut max_wall = 0.0_f64;
         let mut max_cpu = 0.0_f64;
         let mut was_skipped = false;
-        let mut failed = false;
+        let mut failure_kind: Option<BaselineFailureKind> = None;
         for (outcome, wall, cpu, output) in result? {
             max_wall = max_wall.max(wall.as_secs_f64());
             max_cpu = max_cpu.max(cpu);
@@ -557,17 +568,15 @@ fn prepare_go_baseline_in(
                     {
                         bail!("red baseline: {}: {other:?}\n{output}", test.id);
                     }
-                    if !failed {
-                        failures.push(BaselineFailure {
-                            id: test.id.clone(),
-                            kind,
-                        });
-                    }
-                    failed = true;
+                    failure_kind = merge_baseline_failure(failure_kind, kind);
                 }
             }
         }
-        if failed {
+        if let Some(kind) = failure_kind {
+            failures.push(BaselineFailure {
+                id: test.id.clone(),
+                kind,
+            });
             continue;
         }
         if was_skipped {
@@ -646,6 +655,17 @@ mod package_selection_tests {
 #[cfg(test)]
 mod go_env_digest_tests {
     use super::*;
+    #[test]
+    fn repeated_baseline_failures_preserve_timeout() {
+        let mut kind = None;
+        kind = merge_baseline_failure(kind, BaselineFailureKind::Fail);
+        assert_eq!(kind, Some(BaselineFailureKind::Fail));
+        kind = merge_baseline_failure(kind, BaselineFailureKind::Timeout);
+        assert_eq!(kind, Some(BaselineFailureKind::Timeout));
+        kind = merge_baseline_failure(kind, BaselineFailureKind::Fail);
+        assert_eq!(kind, Some(BaselineFailureKind::Timeout));
+    }
+
     #[test]
     fn effective_inherited_environment_tracks_changes_and_shadowing() {
         let empty = BTreeMap::new();
