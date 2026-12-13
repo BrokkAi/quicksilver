@@ -198,6 +198,13 @@ pub fn ensure_in(repo: &Repo, root: &Path, name: &str, commit: &str) -> Result<P
     Ok(path)
 }
 
+/// Refresh a Go worker and remove generated source while retaining its state.
+pub fn ensure_clean_in(repo: &Repo, root: &Path, name: &str, commit: &str) -> Result<PathBuf> {
+    let path = ensure_in(repo, root, name, commit)?;
+    git(&path, &["clean", "-ffdx", "-e", "/.quicksilver"])?;
+    Ok(path)
+}
+
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("{} is not UTF-8", path.display()))

@@ -64,7 +64,8 @@ pub(crate) fn analyze(
         "expected Go map"
     );
     ensure!(map.go_provenance.is_some(), "Go map lacks provenance");
-    let snapshot = Snapshot::new(&cfg.repo_root, &map.commit)?;
+    let repo = crate::worktree::repo_of(&cfg.repo_root)?;
+    let snapshot = Snapshot::new(&repo.toplevel, &map.commit)?;
     let module = crate::worktree::under(&snapshot.0, &map.prefix);
     let mut overrides: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = cfg
         .build_env
@@ -82,7 +83,7 @@ pub(crate) fn analyze(
     let helper = GoHelper::ensure(&cfg.paths().session, &env)?;
     let mut files = Vec::new();
     let listing = Command::new("git")
-        .current_dir(&cfg.repo_root)
+        .current_dir(&repo.toplevel)
         .args(["ls-tree", "-r", "-z", "--name-only", &map.commit])
         .output()?;
     ensure!(listing.status.success(), "git ls-tree failed");

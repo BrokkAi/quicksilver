@@ -139,7 +139,7 @@ pub fn verify_map_provenance(
         std::process::id(),
         crate::sitemap::random_id()
     );
-    let tree = worktree::ensure_in(&repo, &cfg.worktree_root, &name, &map.commit)?;
+    let tree = worktree::ensure_clean_in(&repo, &cfg.worktree_root, &name, &map.commit)?;
     let temporary = TemporaryTree { repo, path: tree };
     let worker = &temporary.path;
     let module = worktree::under(worker, &cfg.prefix);
@@ -315,11 +315,11 @@ fn prepare_go_baseline_in(
     let repo = worktree::repo_of(&cfg.repo_root)?;
     let worker = if builtin {
         if !paths.main_tree().exists() {
-            worktree::ensure_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?;
+            worktree::ensure_clean_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?;
         }
-        worktree::ensure_in(&repo, &cfg.worktree_root, "w01", &commit)?
+        worktree::ensure_clean_in(&repo, &cfg.worktree_root, "w01", &commit)?
     } else {
-        worktree::ensure_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?
+        worktree::ensure_clean_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?
     };
     paths.ensure()?;
     sweep(&worker)?;

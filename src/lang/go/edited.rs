@@ -968,7 +968,7 @@ pub fn build(
     }
     let mut previous = PreviousWorker::capture(&paths.main_tree())?;
     let repo = crate::worktree::repo_of(&cfg.repo_root)?;
-    crate::worktree::ensure_in(
+    crate::worktree::ensure_clean_in(
         &repo,
         &cfg.worktree_root,
         crate::worktree::MAIN,

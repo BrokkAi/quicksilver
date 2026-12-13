@@ -2242,3 +2242,37 @@ fn embed_checker_batches_probes_and_attributes_parent_overlaps() {
     assert_eq!(conflicts.len(), 2);
     assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn unicode_package_runtime_records_and_activates() {
+    use cargo_quicksilver::lang::go::schema::runtime_source;
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/unicode\n\ngo 1.20\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("runtime.go"),
+        runtime_source("café", 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("value_test.go"), "package café\nimport \"testing\"\nfunc TestRuntime(t *testing.T) { if __qs_rt_active(12, 0) != 0 { t.Fatal(\"inactive\") } }\n").unwrap();
+    let record = dir.path().join("record");
+    fs::write(&record, "").unwrap();
+    let out = Command::new("go")
+        .current_dir(dir.path())
+        .args(["test", "-count=1"])
+        .env("GOTOOLCHAIN", "local")
+        .env("QS_RECORD_SITES", &record)
+        .env("QS_MUTANT", "12:0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(record).unwrap().trim(), "12");
+}

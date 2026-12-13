@@ -120,13 +120,14 @@ func __qs_rt_record(site uint32) {
 "###;
 
 pub fn runtime_source(package: &str, count: usize) -> anyhow::Result<String> {
-    if count == 0
-        || package.is_empty()
-        || !package
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        || package.as_bytes()[0].is_ascii_digit()
-    {
+    let mut chars = package.chars();
+    let valid_package = match chars.next() {
+        Some(first) if (first.is_alphabetic() || first == '_') && package != "_" => {
+            chars.all(|c| c.is_alphabetic() || c.is_ascii_digit() || c == '_')
+        }
+        _ => false,
+    };
+    if count == 0 || !valid_package {
         anyhow::bail!("invalid Go runtime package or site count");
     }
     Ok(RUNTIME
@@ -896,4 +897,17 @@ pub fn render_builtin_schema(
         sites: isolated,
         runtime_targets,
     })
+}
+
+#[cfg(test)]
+mod package_identifier_tests {
+    #[test]
+    fn accepts_unicode_and_rejects_invalid_names() {
+        for name in ["café", "_hello", "p9"] {
+            assert!(super::runtime_source(name, 1).is_ok(), "{name}");
+        }
+        for name in ["", "_", "9foo", "bad name", "p²", "p; panic()"] {
+            assert!(super::runtime_source(name, 1).is_err(), "{name}");
+        }
+    }
 }

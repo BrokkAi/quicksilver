@@ -1046,3 +1046,165 @@ fn builtin_list_and_run_batch_embed_checks_and_respect_file_filter() {
     assert!(output.contains("Value"), "{output}");
     assert!(!output.contains("Embedded"), "{output}");
 }
+
+#[test]
+fn nested_module_uncovered_and_sibling_dependency_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let module = root.join("sub/mod");
+    std::fs::create_dir_all(&module).unwrap();
+    std::fs::create_dir_all(root.join("dep")).unwrap();
+    std::fs::write(
+        root.join("dep/go.mod"),
+        "module example.com/dep\n\ngo 1.20\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("dep/dep.go"),
+        "package dep\nfunc Value() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(module.join("go.mod"), "module example.com/mod\n\ngo 1.20\nrequire example.com/dep v0.0.0\nreplace example.com/dep => ../../dep\n").unwrap();
+    let source = "package mod\nimport \"example.com/dep\"\nfunc Covered() int { return dep.Value() }\nfunc Called() int { return 2 }\nfunc Wrapper() int { return Called() }\nfunc Dead() int { return 3 }\n";
+    std::fs::write(module.join("value.go"), source).unwrap();
+    std::fs::write(module.join("value_test.go"), "package mod\nimport \"testing\"\nfunc TestCovered(t *testing.T) { if Covered()!=1 { t.Fatal(\"bad\") } }\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let manifest = module.to_str().unwrap();
+    ok(run(root, &path, &["--manifest-path", manifest, "map"]));
+    let output = ok(run(
+        root,
+        &path,
+        &["--manifest-path", manifest, "uncovered"],
+    ));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !text
+            .lines()
+            .find(|l| l.contains("::Called"))
+            .unwrap()
+            .contains("no callers"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .find(|l| l.contains("::Dead"))
+            .unwrap()
+            .contains("no callers"),
+        "{text}"
+    );
+    std::fs::write(
+        module.join("value.go"),
+        source.replace("return dep.Value()", "return dep.Value()+1"),
+    )
+    .unwrap();
+    ok(run(root, &path, &["--manifest-path", manifest, "build"]));
+    let worker = root.join(".git/quicksilver-go");
+    let find = |dir: &Path| -> std::path::PathBuf {
+        fn walk(p: &Path) -> Option<std::path::PathBuf> {
+            for e in std::fs::read_dir(p).ok()? {
+                let p = e.ok()?.path();
+                if p.ends_with("main/dep/dep.go") {
+                    return Some(p);
+                }
+                if p.is_dir() {
+                    if let Some(x) = walk(&p) {
+                        return Some(x);
+                    }
+                }
+            }
+            None
+        }
+        walk(dir).unwrap()
+    };
+    std::fs::write(
+        find(&worker),
+        "package dep\nfunc Value() int { return 99 }\n",
+    )
+    .unwrap();
+    for args in [vec!["test"], vec!["test", "--again", "timeouts"]] {
+        let mut all = vec!["--manifest-path", manifest];
+        all.extend(args);
+        let out = run(root, &path, &all);
+        assert!(!out.status.success(), "{all:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("source"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn go_worker_refresh_removes_residue_and_preserves_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/residue\n\ngo 1.20\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("value.go"),
+        "package residue\nfunc Value() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("value_test.go"), "package residue\nimport \"testing\"\nfunc TestValue(t *testing.T) { if Value()!=1 { t.Fatal(\"bad\") } }\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    ok(run(root, &path, &["map"]));
+    let workers = root.join(".git/quicksilver-go/root");
+    let repo = cargo_quicksilver::worktree::repo_of(root).unwrap();
+    for name in ["main", "w01"] {
+        cargo_quicksilver::worktree::ensure_clean_in(&repo, &workers, name, "HEAD").unwrap();
+        let worker = workers.join(name);
+        std::fs::create_dir_all(worker.join(".quicksilver/state")).unwrap();
+        std::fs::write(worker.join(".quicksilver/state/sentinel"), "preserved").unwrap();
+        std::fs::write(worker.join("stray_gen.go"), "this is invalid Go").unwrap();
+    }
+    for name in ["main", "w01"] {
+        cargo_quicksilver::worktree::ensure_clean_in(&repo, &workers, name, "HEAD").unwrap();
+    }
+    for name in ["main", "w01"] {
+        let worker = workers.join(name);
+        assert!(!worker.join("stray_gen.go").exists());
+        assert_eq!(
+            std::fs::read_to_string(worker.join(".quicksilver/state/sentinel")).unwrap(),
+            "preserved"
+        );
+    }
+    ok(run(root, &path, &["map"]));
+    ok(run(root, &path, &["list"]));
+    let output = run(root, &path, &["run", "--limit", "1"]);
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

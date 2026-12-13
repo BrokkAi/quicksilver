@@ -239,10 +239,10 @@ pub(crate) fn discover_locked(
     let commit = worktree::require_committed(&cfg.repo_root)?;
     let paths = cfg.paths();
     if !paths.main_tree().exists() {
-        worktree::ensure_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?;
+        worktree::ensure_clean_in(&repo, &cfg.worktree_root, worktree::MAIN, &commit)?;
     }
     paths.ensure()?;
-    let worker = worktree::ensure_in(&repo, &cfg.worktree_root, "w01", &commit)?;
+    let worker = worktree::ensure_clean_in(&repo, &cfg.worktree_root, "w01", &commit)?;
     let module = worktree::under(&worker, &cfg.prefix);
     let mut overrides: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = cfg
         .build_env

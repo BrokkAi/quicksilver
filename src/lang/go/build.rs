@@ -89,7 +89,7 @@ pub fn compute_source_digest(
     provenance: &GoProvenance,
     runtime_targets: &[GoRuntimeTarget],
 ) -> Result<String> {
-    let root = crate::worktree::under(worker, prefix).canonicalize()?;
+    let root = worker.canonicalize()?;
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
@@ -117,7 +117,9 @@ pub fn compute_source_digest(
     targets.sort_by(|a, b| {
         (&a.import_path, &a.generated_rel_path).cmp(&(&b.import_path, &b.generated_rel_path))
     });
-    let data = serde_json::to_vec(&(commit, map_id, generation, provenance, targets, files))?;
+    let data = serde_json::to_vec(&(
+        prefix, commit, map_id, generation, provenance, targets, files,
+    ))?;
     Ok(format!("{:x}", Sha256::digest(data)))
 }
 
