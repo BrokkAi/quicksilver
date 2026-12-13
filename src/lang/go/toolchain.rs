@@ -275,12 +275,7 @@ fn clean(path: &Path) -> PathBuf {
     result
 }
 
-fn read_mod(
-    go_bin: &Path,
-    root: &Path,
-    module_dir: &Path,
-    env: &BTreeMap<OsString, OsString>,
-) -> Result<ModFile> {
+fn checked_go_mod(root: &Path, module_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     let root = clean(&std::path::absolute(root)?);
     let module_dir = clean(&std::path::absolute(module_dir)?);
     let canonical_root = root.canonicalize()?;
@@ -295,6 +290,16 @@ fn read_mod(
         canonical_mod.starts_with(&canonical_root) && canonical_mod.is_file(),
         "go.mod is not a regular file inside managed root"
     );
+    Ok((root, module_dir, canonical_root, go_mod))
+}
+
+fn read_mod(
+    go_bin: &Path,
+    root: &Path,
+    module_dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<ModFile> {
+    let (root, module_dir, canonical_root, go_mod) = checked_go_mod(root, module_dir)?;
     let mut cmd = Command::new(go_bin);
     cmd.args(["mod", "edit", "-json"])
         .arg(&go_mod)
@@ -444,14 +449,7 @@ impl ResolvedGoEnv {
         }
         let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         env.extend(overrides.clone());
-        let lexical_root = clean(&std::path::absolute(root)?);
-        let lexical_module = clean(&std::path::absolute(module_dir)?);
-        let root = root.canonicalize()?;
-        anyhow::ensure!(
-            lexical_module.starts_with(&lexical_root)
-                && module_dir.canonicalize()?.starts_with(&root),
-            "module escapes managed root"
-        );
+        let (lexical_root, _, root, _) = checked_go_mod(root, module_dir)?;
         env.insert("GO111MODULE".into(), "on".into());
         let flags = env
             .get(&OsString::from("GOFLAGS"))

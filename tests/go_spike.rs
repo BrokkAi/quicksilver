@@ -3247,3 +3247,132 @@ fn physical_import_tracking_uses_declared_names_and_conservative_fallback() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn resolve_rejects_escaping_symlink_go_mod_before_invoking_go() {
+    use cargo_quicksilver::lang::go::toolchain::{ResolvedGoEnv, WorkspaceMode};
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let root = dir.path().join("root");
+    let launcher = dir.path().join("launcher");
+    let marker = dir.path().join("go-was-invoked");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&launcher).unwrap();
+    fs::write(
+        outside.join("go.mod"),
+        "module example.com/outside\n\ngo 1.99\n",
+    )
+    .unwrap();
+    symlink(outside.join("go.mod"), root.join("go.mod")).unwrap();
+    let go = launcher.join("go");
+    fs::write(
+        &go,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+    let overrides = BTreeMap::from([(std::ffi::OsString::from("PATH"), launcher.into_os_string())]);
+    let err = ResolvedGoEnv::resolve(&root, &root, WorkspaceMode::Module, &overrides)
+        .expect_err("escaping symlink go.mod must fail");
+    assert!(err.to_string().contains("go.mod"), "{err:#}");
+    assert!(
+        !marker.exists(),
+        "go must not be invoked before go.mod containment is checked"
+    );
+}
+
+#[test]
+fn generic_receiver_constraint_preserves_struct_literal_keys_and_drops_func_lits() {
+    use cargo_quicksilver::lang::go::{
+        helper::{
+            GoHelper, GoHelperPackage, GoSiteRequest, GoVariantRequest, RenderSchemaRequest,
+            ScanRequest,
+        },
+        schema::runtime_source,
+        toolchain::{ResolvedGoEnv, WorkspaceMode},
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("go.mod"), "module example.com/ctkey\n\ngo 1.21\n").unwrap();
+    let src = "package ctkey\nimport \"unsafe\"\ntype Box[T ~[unsafe.Sizeof(struct{ T int }{T: 0})]byte] struct{}\nfunc (b Box[U]) F() int { return 1 }\ntype BoxLit[T ~[unsafe.Sizeof(func(T int) { _ = T })]byte] struct{}\nfunc (b BoxLit[U]) G() int { return 2 }\n";
+    fs::write(root.join("ct.go"), src).unwrap();
+    let overrides = [("GOFLAGS".into(), "-buildvcs=false".into())]
+        .into_iter()
+        .collect();
+    let env = ResolvedGoEnv::resolve(root, root, WorkspaceMode::Module, &overrides).unwrap();
+    assert!(env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .status()
+        .unwrap()
+        .success());
+    let helper = GoHelper::ensure(root, &env).unwrap();
+    let scan = helper
+        .scan(&ScanRequest {
+            workspace_root: root.into(),
+            packages: vec![GoHelperPackage {
+                import_path: "example.com/ctkey".into(),
+                dir: root.into(),
+                go_files: vec!["ct.go".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(scan.dropped.iter().any(|d| {
+        d.fqn.ends_with("::(BoxLit).G") && d.reason == "unsupported generic receiver"
+    }));
+    let func = scan
+        .functions
+        .iter()
+        .find(|f| f.fqn.ends_with("::(Box).F"))
+        .expect("Box.F should be scanned");
+    let rendered = helper
+        .render_file_schema(&RenderSchemaRequest {
+            workspace_root: root.into(),
+            rel_path: "ct.go".into(),
+            package_generic_types: scan.package_generic_types["example.com/ctkey"].clone(),
+            clean_sha256: format!("{:x}", Sha256::digest(src.as_bytes())),
+            sites: vec![GoSiteRequest {
+                site_id: 1,
+                slot: 0,
+                fqn: func.fqn.clone(),
+                body_start_byte: func.body_start_byte,
+                body_end_byte: func.body_end_byte,
+                identity_variant: Some(1),
+                variants: vec![GoVariantRequest {
+                    index: 0,
+                    mutant_id: "m1".into(),
+                    kind: "edited".into(),
+                    body: "{ return 9 }".into(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(rendered.patched_source.contains("{T: 0}"));
+    fs::write(root.join("ct.go"), &rendered.patched_source).unwrap();
+    fs::write(
+        root.join("zz_qs_rt_quicksilver.go"),
+        runtime_source("ctkey", 1).unwrap(),
+    )
+    .unwrap();
+    let out = env
+        .command(root)
+        .args(["build", "-buildvcs=false", "."])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

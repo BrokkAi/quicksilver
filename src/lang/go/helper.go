@@ -506,8 +506,25 @@ func resolveMethodTypeParams(fn *ast.FuncDecl, target *ast.File, types map[strin
 			aliases := map[*ast.Ident]string{}
 			ast.Inspect(expr, func(n ast.Node) bool {
 				switch x := n.(type) {
+				case *ast.FuncLit:
+					reason = "unsupported generic receiver"
+					return false
 				case *ast.Field:
 					for _, id := range x.Names {
+						skip[id] = true
+					}
+				case *ast.CompositeLit:
+					if _, ok := x.Type.(*ast.StructType); ok {
+						for _, elt := range x.Elts {
+							if kv, ok := elt.(*ast.KeyValueExpr); ok {
+								if id, ok := kv.Key.(*ast.Ident); ok {
+									skip[id] = true
+								}
+							}
+						}
+					}
+				case *ast.KeyValueExpr:
+					if id, ok := x.Key.(*ast.Ident); ok && subst[id.Name] != "" {
 						skip[id] = true
 					}
 				case *ast.SelectorExpr:
