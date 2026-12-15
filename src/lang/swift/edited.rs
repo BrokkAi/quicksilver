@@ -24,6 +24,12 @@ struct SwiftGeneration {
 }
 
 fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
+    fn runtime_file_hash(path: &Path, root: &Path) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        super::package::artifact(path, root, &mut hash, 0)?;
+        Ok(crate::util::hex(&hash.finalize()))
+    }
     fn runtime_tree(name: &str) -> bool {
         [
             ".bundle",
@@ -99,7 +105,7 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
                     );
                     hashes.insert(
                         format!("{}/", relative()?),
-                        crate::util::sha256_file(&path)?,
+                        runtime_file_hash(&path, canonical_root)?,
                     );
                 }
             } else if kind.is_dir() {
@@ -117,7 +123,7 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
                 #[cfg(not(unix))]
                 let executable = false;
                 if resources || executable || runtime_library(&name) || name.ends_with(".xctest") {
-                    hashes.insert(relative()?, crate::util::sha256_file(&path)?);
+                    hashes.insert(relative()?, runtime_file_hash(&path, canonical_root)?);
                 }
             }
         }
@@ -576,6 +582,50 @@ mod tests {
             serde_json::to_vec(&invalid_manifest)?,
         )?;
         assert!(swift_binary_hashes(root).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn swift_runtime_hash_tracks_executable_bits_for_files_and_links() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let bundle = root.join("build/Tests.xctest/Contents/MacOS");
+        let helpers = root.join("build/Package.bundle");
+        std::fs::create_dir_all(&bundle)?;
+        std::fs::create_dir_all(&helpers)?;
+        let binary = bundle.join("Tests");
+        let helper = helpers.join("helper");
+        std::fs::write(&binary, b"test executable")?;
+        std::fs::write(&helper, b"helper executable")?;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
+        symlink("helper", helpers.join("linked-helper"))?;
+        let manifest = BinariesManifest {
+            language: crate::lang::Language::Swift,
+            tests: vec![ManifestTest {
+                binary: "build".into(),
+                name: "test".into(),
+                cwd_rel: String::new(),
+                id: "test".into(),
+                package: String::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        let original = swift_binary_hashes(root)?;
+        let binary_key = "build/Tests.xctest/Contents/MacOS/Tests";
+        let link_key = "build/Package.bundle/linked-helper/";
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o744))?;
+        let changed = swift_binary_hashes(root)?;
+        assert_ne!(original.get(binary_key), changed.get(binary_key));
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(original, swift_binary_hashes(root)?);
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o744))?;
+        let changed = swift_binary_hashes(root)?;
+        assert_ne!(original.get(link_key), changed.get(link_key));
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(original, swift_binary_hashes(root)?);
         Ok(())
     }
 }

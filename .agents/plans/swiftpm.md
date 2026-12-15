@@ -28,6 +28,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 13:58Z) Verified the shared Swift toolchain policy and full-stream test classification. Both Swift integrations, 272 active library tests, formatting and Clippy passed.
 - [x] (2026-12-15 14:08Z) Checked relative PATH wrappers and child-first timeout cleanup. Both Swift integrations, 276 active library tests, formatting and Clippy passed.
 - [x] (2026-12-15 14:17Z) Verified process-group cleanup and staged framework changes in 278 active library tests. Formatting and Clippy passed.
+- [x] (2026-12-15 14:31Z) Exercised the shared reader and permission checks with 284 active library tests, both Swift integrations, the verbose XCTest and targeted Autocull runs. The four Go integration suites had 100 passes and three failures on this host.
 
 ## Surprises & Discoveries
 
@@ -66,6 +67,8 @@ On 2026-12-15 Codex chose the launch directory as the base for relative PATH ent
 On 2026-12-15 a timeout probe reproduced an orphan when a launcher exited on SIGINT before reaping its separately grouped child. This supersedes the interrupt-first strategy on macOS and Linux. Stop verified children before the launcher, allow 250 ms for the launcher to reap them, then check for remaining children before terminating a stuck launcher. Avoid sending signals to a saved PID after the launcher has been reaped.
 
 On 2026-12-15 a further timeout check identified helpers in the test runner's process group. Stop the group when a verified runner leads it. Never use a group ID obtained from a child that joined an unrelated group. Include staged framework links in the generation receipt because the link can select a different version without changing any binary's contents.
+
+On 2026-12-15 the user chose to share nonblocking Unix pipe reads and bounded diagnostic tails with Go. Keep each language's output parser, deadline handling and cleanup separate. A green XCTest produced 3,277,531 bytes of scratch output before the previous scanner ran. Read each stream while the test runs and drain the bytes pending at SwiftPM exit, without waiting for a descendant to close the pipe. Use the Swift package artifact hash for staged runtime files so both checks include execute permissions.
 
 ## Outcomes & Retrospective
 
@@ -174,3 +177,7 @@ Updated 2026-12-15 after the third design check-in. A passing XCTest writing 102
 Updated 2026-12-15 after testing both Swift drivers through relative wrappers. The Swift compiler, package inspection, test listing and filtered tests all used the intended wrappers from different working directories. The macOS timeout test confirmed that a launcher configured to exit on interrupt reaped its resistant child in a separate process group.
 
 Updated 2026-12-15 to cover subprocesses sharing the runner's process group. Both the separate-group and inherited-group probes stopped the test and its helper. The framework regression switches Versions/Current and the top-level binary link between two versions with identical payloads. The generation receipt detects both changes and rejects links outside the generation.
+
+Updated 2026-12-15 after the fourth design check-in. The same 3,276,800-byte XCTest mapped successfully with no output files observed in 265 samples. Swift reads both pipes during execution, then drains only pending data when the launcher exits. Go keeps its existing policy for writers that outlive the test process. Changing only the execute bits of a test binary or linked helper invalidates the receipt. The Autocull samples caught the UI gate mutation, the AppleKit precondition trap and the AppleKit timeout with no processes left in the temporary checkout.
+
+On Apple Silicon, all three Go integration failures reproduced at the same lines in a pristine archive of upstream d43e71e. The mixed-language fixture needs mbx for its Rust step. Two Go fixtures expect GOAMD64 to change on ARM64 or use macos in place of Go's darwin platform name. All 46 go_spike tests and all 13 go_campaign tests passed.

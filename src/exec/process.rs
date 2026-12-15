@@ -67,15 +67,15 @@ pub fn run_command_timeout(mut cmd: Command, timeout: Duration) -> Result<WaitRe
 /// Exactly one waiter owns the pid. Never call Child::wait after wait4.
 #[cfg(unix)]
 fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(WaitResult, f64)> {
-    wait_measured_unix(child, timeout, false)
+    wait_measured_unix(child, timeout, false, None)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_swift_measured(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> Result<(WaitResult, f64)> {
-    wait_measured_unix(child, timeout, true)
+    wait_measured_unix(child, timeout, true, None)
 }
 
 #[cfg(unix)]
@@ -83,6 +83,7 @@ fn wait_measured_unix(
     child: &mut std::process::Child,
     timeout: Duration,
     interrupt_swift: bool,
+    mut service: Option<&mut dyn FnMut(Instant) -> Result<()>>,
 ) -> Result<(WaitResult, f64)> {
     use std::os::unix::process::ExitStatusExt;
     let pid = child.id() as libc::pid_t;
@@ -107,6 +108,9 @@ fn wait_measured_unix(
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
+            }
+            if interrupt_swift && err.raw_os_error() != Some(libc::ECHILD) {
+                cleanup_swift_unreaped(child);
             }
             return Err(err.into());
         }
@@ -147,11 +151,18 @@ fn wait_measured_unix(
             interrupt_deadline = None;
         } else {
             let until = interrupt_deadline.unwrap_or(deadline);
-            std::thread::sleep(
-                until
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(10)),
-            );
+            if let Some(service) = service.as_mut() {
+                if let Err(err) = service(until) {
+                    cleanup_swift_unreaped(child);
+                    return Err(err);
+                }
+            } else {
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
         }
     }
     let cpu = usage.ru_utime.tv_sec as f64
@@ -168,6 +179,29 @@ fn wait_measured_unix(
         },
         cpu,
     ))
+}
+
+/// Only call while this process still owns the unreaped SwiftPM child.
+#[cfg(unix)]
+fn cleanup_swift_unreaped(child: &mut std::process::Child) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    kill_swift_children(child.id() as libc::pid_t);
+    kill_tree(child);
+    let _ = child.kill();
+    let mut status = 0;
+    loop {
+        let rc = unsafe {
+            libc::wait4(
+                child.id() as libc::pid_t,
+                &mut status,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
 }
 
 // The caller has just verified this is a direct SwiftPM child. Defer the
@@ -301,14 +335,6 @@ fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(
             Ok((WaitResult::Timeout, 0.0))
         }
     }
-}
-
-#[cfg(not(unix))]
-fn wait_swift_measured(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<(WaitResult, f64)> {
-    wait_measured(child, timeout)
 }
 
 /// Include live descendants as well as CPU already reaped by group members.
@@ -491,6 +517,7 @@ fn run_capturing(
 
 /// Run SwiftPM with a single listed test. Swift Testing appends a slash and
 /// source location to the listed identifier, while XCTest matches the ID.
+#[cfg(unix)]
 pub fn run_swift_exact_with_env(
     scratch: &Path,
     test_name: &str,
@@ -498,7 +525,6 @@ pub fn run_swift_exact_with_env(
     timeout: Duration,
     extra_env: &[(String, String)],
 ) -> Result<(RunStatus, Duration, f64, String)> {
-    use std::io::{Read, Seek, SeekFrom};
     let escaped: String = test_name
         .chars()
         .flat_map(|c| {
@@ -510,27 +536,6 @@ pub fn run_swift_exact_with_env(
         })
         .collect();
     let filter = format!("^{escaped}($|/)");
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let output_dir = scratch.join(format!(".qs-output-{}-{n}", std::process::id()));
-    std::fs::create_dir(&output_dir)?;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(output_dir.clone());
-    let mut out = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(output_dir.join("stdout"))?;
-    let mut err = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(output_dir.join("stderr"))?;
     let mut cmd = crate::lang::swift::environment::current()?.command("swift");
     if cwd.join("Package.resolved").is_file() {
         cmd.args(["test", "--force-resolved-versions"]);
@@ -545,8 +550,8 @@ pub fn run_swift_exact_with_env(
         .env_remove("QS_MUTANT")
         .env_remove("QS_RECORD_SITES")
         .env_remove("CARGO_TARGET_DIR")
-        .stdout(Stdio::from(out.try_clone()?))
-        .stderr(Stdio::from(err.try_clone()?));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let _sandbox = sandbox(&mut cmd)?;
     if let Some(sandbox) = _sandbox.as_ref() {
         if !extra_env
@@ -569,21 +574,51 @@ pub fn run_swift_exact_with_env(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    run_swift_command(&mut cmd, test_name, timeout)
+}
+
+#[cfg(unix)]
+fn run_swift_command(
+    cmd: &mut Command,
+    test_name: &str,
+    timeout: Duration,
+) -> Result<(RunStatus, Duration, f64, String)> {
     let started = Instant::now();
     let mut child = cmd.spawn().context("spawn swift test")?;
-    let (wait, cpu) = wait_swift_measured(&mut child, timeout)?;
-    let elapsed = started.elapsed();
     let mut evidence = SwiftEvidence::new(test_name);
-    let mut output = String::new();
-    for file in [&mut out, &mut err] {
-        // A descendant can retain a descriptor after SwiftPM exits. Read a
-        // fixed snapshot so it cannot keep the scanner running indefinitely.
-        let len = file.metadata()?.len();
-        file.seek(SeekFrom::Start(0))?;
-        let tail = evidence.read_stream(file.take(len))?;
-        output.push_str(&String::from_utf8_lossy(&tail));
-        output.push('\n');
-    }
+    let mut pipes = match crate::exec::pipes::Pipes::new(&mut child) {
+        Ok(pipes) => pipes,
+        Err(err) => {
+            cleanup_swift_unreaped(&mut child);
+            return Err(err.into());
+        }
+    };
+    let (wait, cpu) = wait_measured_unix(
+        &mut child,
+        timeout,
+        true,
+        Some(&mut |deadline| {
+            if pipes.is_open() {
+                pipes.poll(deadline, |stream, bytes| evidence.push(stream, bytes))?;
+            } else {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Ok(())
+        }),
+    )?;
+    // The leader is reaped. Snapshot pending pipe bytes without waiting for
+    // descendants that inherited the write handles.
+    pipes.drain_pending(|stream, bytes| evidence.push(stream, bytes))?;
+    evidence.finish();
+    let elapsed = started.elapsed();
+    let [out, err] = pipes.into_tails();
+    let mut output = String::from_utf8_lossy(&out).into_owned();
+    output.push('\n');
+    output.push_str(&String::from_utf8_lossy(&err));
     let result = match wait {
         WaitResult::Timeout => RunStatus::Timeout,
         WaitResult::Exited(exit) => evidence.classify(exit),
@@ -591,11 +626,29 @@ pub fn run_swift_exact_with_env(
     Ok((result, elapsed, cpu, output))
 }
 
+#[cfg(not(unix))]
+pub fn run_swift_exact_with_env(
+    _scratch: &Path,
+    _test_name: &str,
+    _cwd: &Path,
+    _timeout: Duration,
+    _extra_env: &[(String, String)],
+) -> Result<(RunStatus, Duration, f64, String)> {
+    anyhow::bail!("Swift test execution requires Unix")
+}
+
 // Each stream is parsed independently. Candidate lines are bounded; an
 // oversized candidate is ambiguous and fails closed, while arbitrary long
 // user output is discarded without retaining it. Markers are recognized over
 // the complete byte stream, including across reads and oversized lines.
 const SWIFT_LINE_CAP: usize = 64 * 1024;
+#[derive(Default)]
+struct SwiftStream {
+    overlap: Vec<u8>,
+    line: Vec<u8>,
+    overflow: bool,
+}
+
 struct SwiftEvidence<'a> {
     name: &'a str,
     xctest: bool,
@@ -616,6 +669,7 @@ struct SwiftEvidence<'a> {
     bare_signal: bool,
     invalid_signal: bool,
     fault: bool,
+    streams: [SwiftStream; 2],
 }
 
 impl<'a> SwiftEvidence<'a> {
@@ -650,6 +704,7 @@ impl<'a> SwiftEvidence<'a> {
             bare_signal: false,
             invalid_signal: false,
             fault: false,
+            streams: Default::default(),
         }
     }
 
@@ -667,62 +722,54 @@ impl<'a> SwiftEvidence<'a> {
         .any(|p| line.starts_with(p))
     }
 
-    fn read_stream(&mut self, mut input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    fn push(&mut self, index: usize, bytes: &[u8]) {
         const MARKERS: [&[u8]; 2] = [b"__qs_rt_fatal:", b"No matching test cases were run"];
-        let mut overlap = Vec::new();
-        let mut line = Vec::new();
-        let mut overflow = false;
-        let mut tail = Vec::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            let n = match input.read(&mut buffer) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                other => other?,
-            };
-            if n == 0 {
-                break;
+        let mut stream = std::mem::take(&mut self.streams[index]);
+        stream.overlap.extend_from_slice(bytes);
+        for marker in MARKERS {
+            if stream
+                .overlap
+                .windows(marker.len())
+                .any(|window| window == marker)
+            {
+                self.fault = true;
             }
-            let bytes = &buffer[..n];
-            tail.extend_from_slice(bytes);
-            if tail.len() > STDERR_CAP * 2 {
-                tail.drain(..tail.len() - STDERR_CAP);
-            }
-            overlap.extend_from_slice(bytes);
-            for marker in MARKERS {
-                if overlap.windows(marker.len()).any(|window| window == marker) {
-                    self.fault = true;
+        }
+        let keep = MARKERS.iter().map(|m| m.len()).max().unwrap_or(1) - 1;
+        if stream.overlap.len() > keep {
+            stream.overlap.drain(..stream.overlap.len() - keep);
+        }
+        for &byte in bytes {
+            if byte == b'\n' {
+                if !stream.overflow {
+                    self.line(&stream.line);
                 }
-            }
-            let keep = MARKERS.iter().map(|m| m.len()).max().unwrap_or(1) - 1;
-            if overlap.len() > keep {
-                overlap.drain(..overlap.len() - keep);
-            }
-            for &byte in bytes {
-                if byte == b'\n' {
-                    if !overflow {
-                        self.line(&line);
+                stream.line.clear();
+                stream.overflow = false;
+            } else if !stream.overflow {
+                if stream.line.len() < SWIFT_LINE_CAP {
+                    stream.line.push(byte);
+                } else {
+                    if self.candidate(&stream.line) {
+                        self.fault = true;
                     }
-                    line.clear();
-                    overflow = false;
-                } else if !overflow {
-                    if line.len() < SWIFT_LINE_CAP {
-                        line.push(byte);
-                    } else {
-                        if self.candidate(&line) {
-                            self.fault = true;
-                        }
-                        overflow = true;
-                    }
+                    stream.overflow = true;
                 }
             }
         }
-        if !overflow && !line.is_empty() {
-            self.line(&line);
+        self.streams[index] = stream;
+    }
+
+    fn finish_stream(&mut self, index: usize) {
+        let stream = std::mem::take(&mut self.streams[index]);
+        if !stream.overflow && !stream.line.is_empty() {
+            self.line(&stream.line);
         }
-        if tail.len() > STDERR_CAP {
-            tail.drain(..tail.len() - STDERR_CAP);
-        }
-        Ok(tail)
+    }
+
+    fn finish(&mut self) {
+        self.finish_stream(0);
+        self.finish_stream(1);
     }
 
     fn line(&mut self, bytes: &[u8]) {
@@ -869,7 +916,8 @@ impl<'a> SwiftEvidence<'a> {
 #[cfg(test)]
 fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatus {
     let mut evidence = SwiftEvidence::new(name);
-    evidence.read_stream(output.as_bytes()).unwrap();
+    evidence.push(0, output.as_bytes());
+    evidence.finish();
     evidence.classify(exit)
 }
 
@@ -992,8 +1040,8 @@ pub(crate) fn run_go_command(
     name: &str,
     timeout: Duration,
 ) -> Result<(crate::lang::go::test_run::GoAttempt, Duration, f64)> {
+    use crate::exec::pipes::Pipes;
     use crate::lang::go::test_run::{classify_go_attempt, GoAttempt, GoFrameParser, GoTestOutcome};
-    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     cmd.process_group(0)
         .stdout(Stdio::piped())
@@ -1001,92 +1049,39 @@ pub(crate) fn run_go_command(
     let start = Instant::now();
     let deadline = start + timeout;
     let mut child = cmd.spawn().context("spawn Go test")?;
-    trait Pipe: Read + AsRawFd {}
-    impl<T: Read + AsRawFd> Pipe for T {}
-    let mut pipes: [Option<Box<dyn Pipe>>; 2] = [
-        Some(Box::new(child.stdout.take().context("Go stdout")?)),
-        Some(Box::new(child.stderr.take().context("Go stderr")?)),
-    ];
-    for pipe in pipes.iter().flatten() {
-        let fd = pipe.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    let mut pipes = match Pipes::new(&mut child) {
+        Ok(pipes) => pipes,
+        Err(err) => {
             kill_tree(&mut child);
             let _ = child.wait();
-            return Err(std::io::Error::last_os_error().into());
+            return Err(err.into());
         }
-    }
+    };
     let mut parser = GoFrameParser::new(name);
-    let mut tails = [Vec::new(), Vec::new()];
     let mut overlaps = [Vec::new(), Vec::new()];
     let mut fatal = false;
     const MARKER: &[u8] = b"__qs_rt_fatal:";
-    while pipes.iter().any(Option::is_some) && Instant::now() < deadline {
-        let mut fds: Vec<_> = pipes
-            .iter()
-            .map(|p| libc::pollfd {
-                fd: p.as_ref().map_or(-1, |p| p.as_raw_fd()),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let ms = remaining.min(Duration::from_millis(10)).as_millis().max(1) as libc::c_int;
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+    while pipes.is_open() && Instant::now() < deadline {
+        if let Err(err) = pipes.poll(deadline, |i, data| {
+            if i == 0 {
+                parser.push(data);
             }
+            overlaps[i].extend_from_slice(data);
+            fatal |= overlaps[i].windows(MARKER.len()).any(|w| w == MARKER);
+            if overlaps[i].len() >= MARKER.len() {
+                let cut = overlaps[i].len() - MARKER.len() + 1;
+                overlaps[i].drain(..cut);
+            }
+        }) {
             kill_tree(&mut child);
             let _ = child.wait();
-            return Err(std::io::Error::last_os_error().into());
-        }
-        for i in 0..2 {
-            if fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
-                continue;
-            }
-            let mut consumed = 0;
-            while consumed < 16384 && Instant::now() < deadline {
-                let mut buf = [0u8; 4096];
-                let Some(pipe) = pipes[i].as_mut() else { break };
-                match pipe.read(&mut buf) {
-                    Ok(0) => {
-                        pipes[i] = None;
-                        break;
-                    }
-                    Ok(n) => {
-                        consumed += n;
-                        let data = &buf[..n];
-                        if i == 0 {
-                            parser.push(data);
-                        }
-                        overlaps[i].extend_from_slice(data);
-                        fatal |= overlaps[i].windows(MARKER.len()).any(|w| w == MARKER);
-                        if overlaps[i].len() >= MARKER.len() {
-                            let cut = overlaps[i].len() - MARKER.len() + 1;
-                            overlaps[i].drain(..cut);
-                        }
-                        tails[i].extend_from_slice(data);
-                        if tails[i].len() > STDERR_CAP * 2 {
-                            let cut = tails[i].len() - STDERR_CAP;
-                            tails[i].drain(..cut);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        pipes[i] = None;
-                        break;
-                    }
-                }
-            }
+            return Err(err.into());
         }
     }
-    let (wait, cpu) = if pipes.iter().any(Option::is_some) {
+    let (wait, cpu) = if pipes.is_open() {
         #[cfg(target_os = "linux")]
         let snapshot = group_cpu_secs(child.id() as libc::pid_t);
         kill_tree(&mut child);
-        drop(pipes);
         let mut status = 0;
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         loop {
@@ -1106,12 +1101,12 @@ pub(crate) fn run_go_command(
         let cpu = snapshot.map_or(cpu, |s| s.max(cpu));
         (WaitResult::Timeout, cpu)
     } else {
-        drop(pipes);
         wait_measured(
             &mut child,
             deadline.saturating_duration_since(Instant::now()),
         )?
     };
+    let mut tails = pipes.into_tails();
     let mut evidence = parser.finish();
     evidence.saw_qs_fatal = fatal;
     let outcome = match wait {
@@ -1914,9 +1909,61 @@ mod tests {
 #[cfg(all(test, unix))]
 mod swift_result_tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
     fn status(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
+    }
+
+    fn run_script(script: &str, timeout: Duration) -> (RunStatus, Duration, f64, String) {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run_swift_command(&mut cmd, "Pkg.Legacy/testAsync", timeout).unwrap()
+    }
+
+    #[test]
+    fn swift_pipes_drain_both_verbose_streams_and_keep_early_faults() {
+        let terminal =
+            "printf \"\\nTest Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\\n\"";
+        let flood = "head -c 150000 /dev/zero & head -c 150000 /dev/zero >&2; wait;";
+        let (status, _, _, output) =
+            run_script(&format!("{flood} {terminal}"), Duration::from_secs(15));
+        assert_eq!(status, RunStatus::Passed);
+        assert!(output.len() <= STDERR_CAP * 2 + 1);
+        let (status, _, _, _) = run_script(
+            &format!("printf '__qs_rt_fatal:early' >&2; {flood} {terminal}"),
+            Duration::from_secs(15),
+        );
+        assert_eq!(status, RunStatus::HarnessFault);
+    }
+
+    #[test]
+    fn swift_pipes_finish_after_leader_exit_with_inherited_writers() {
+        let (status, elapsed, _, _) = run_script(
+            "sleep 5 & printf \"Test Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\"",
+            Duration::from_secs(10),
+        );
+        assert_eq!(status, RunStatus::Passed);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "waited for inherited pipe writers"
+        );
+    }
+
+    #[test]
+    fn swift_pipes_keep_timeout_precedence_under_two_stream_flood() {
+        let (status, elapsed, _, _) = run_script(
+            "printf '__qs_rt_fatal:early' >&2; while :; do printf 'stdoutxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; printf 'stderrxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; done",
+            Duration::from_millis(200),
+        );
+        assert_eq!(status, RunStatus::Timeout);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "flood prevented timeout cleanup"
+        );
     }
     #[test]
     fn streaming_swift_evidence_handles_large_output_and_early_records() {
@@ -1927,9 +1974,9 @@ mod swift_result_tests {
         let noise = format!("{}\n", "x".repeat(102400));
         let classify = |stdout: &str, stderr: &str, code| {
             let mut e = SwiftEvidence::new(name);
-            let a = e.read_stream(stdout.as_bytes()).unwrap();
-            let b = e.read_stream(stderr.as_bytes()).unwrap();
-            assert!(a.len() <= STDERR_CAP && b.len() <= STDERR_CAP);
+            e.push(0, stdout.as_bytes());
+            e.push(1, stderr.as_bytes());
+            e.finish();
             e.classify(status(code))
         };
         assert_eq!(
@@ -1967,15 +2014,6 @@ mod swift_result_tests {
 
     #[test]
     fn streaming_swift_markers_cross_chunks_and_oversized_lines() {
-        struct Tiny<'a>(&'a [u8]);
-        impl std::io::Read for Tiny<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.0.len().min(buf.len()).min(3);
-                buf[..n].copy_from_slice(&self.0[..n]);
-                self.0 = &self.0[n..];
-                Ok(n)
-            }
-        }
         let passed = "Test Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\n";
         for marker in ["__qs_rt_fatal:", "No matching test cases were run"] {
             let text = format!(
@@ -1985,15 +2023,22 @@ mod swift_result_tests {
                 "y".repeat(100000)
             );
             let mut e = SwiftEvidence::new("Pkg.Legacy/testAsync");
-            e.read_stream(Tiny(text.as_bytes())).unwrap();
+            for chunk in text.as_bytes().chunks(3) {
+                e.push(0, chunk);
+            }
+            e.finish();
             assert_eq!(e.classify(status(0)), RunStatus::HarnessFault);
         }
         let text = format!("{}\n{passed}", "x".repeat(100000));
         let mut e = SwiftEvidence::new("Pkg.Legacy/testAsync");
-        e.read_stream(Tiny(text.as_bytes())).unwrap();
+        for chunk in text.as_bytes().chunks(3) {
+            e.push(0, chunk);
+        }
+        e.finish();
         assert_eq!(e.classify(status(0)), RunStatus::Passed);
         let mut e = SwiftEvidence::new("Pkg.example()");
-        e.read_stream(b"user text: Test run with 1 test in 0 suites\n\xe2\x9c\x94 Test example() passed after 0.1 seconds.\n".as_slice()).unwrap();
+        e.push(0, b"user text: Test run with 1 test in 0 suites\n\xe2\x9c\x94 Test example() passed after 0.1 seconds.\n");
+        e.finish();
         assert_eq!(e.classify(status(0)), RunStatus::HarnessFault);
     }
 

@@ -161,8 +161,8 @@ serializes access to its build directory. Parameterized cases run together
 as one test. Use `[map] skip-tests` for tests that cannot run on the host.
 A test explicitly skipped by the framework contributes no coverage. The
 same tests must be skipped on the baseline and instrumented builds.
-Quicksilver scans both output streams for the Swift 6 test result and
-retains the last 64 KiB of each stream for diagnostics. A failed baseline
+Quicksilver reads both output streams while the test runs and retains
+the last 64 KiB of each stream for diagnostics. A failed baseline
 or a missing, ambiguous or unrecognized result stops mapping. A single
 line that looks like a test record and exceeds 64 KiB counts as ambiguous.
 
@@ -172,9 +172,9 @@ should arrange their own cleanup.
 
 Swift compiles the captured edits together. A compilation failure stops
 the build and keeps the edits pending. Use `test` to resume an interrupted
-edited run. Quicksilver checks the staged test binaries, resource bundles
-and framework links before resuming. Built-in runs require a fresh run
-and support a limit.
+edited run. Before resuming, Quicksilver checks staged binaries, resource
+bundles and framework links, including execute permissions on runtime
+files. Built-in runs require a fresh run and support a limit.
 Swift omits cross-commit import via `build --from`, built-in `--resume`,
 sharding and `audit-selection`. State lives under
 `.git/quicksilver-swift/<workspace-key>/`. Run `clean` for that package

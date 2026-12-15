@@ -5,6 +5,8 @@ use std::io::Write;
 
 pub mod build;
 pub mod edited;
+#[cfg(unix)]
+mod pipes;
 pub mod process;
 pub mod schema;
 pub mod test;
