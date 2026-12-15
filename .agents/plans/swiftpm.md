@@ -25,6 +25,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:43Z) Validated the shared source-location exclusion and type analysis of staged Swift bindings.
 - [x] (2026-12-15 04:48Z) Reused the mapped target's type summary in Swift capture, checked nested extension scopes and verified the runtime error marker with a failed recorder open.
 - [x] (2026-12-15 04:56Z) Rechecked Autocull in an isolated clone. The revised Swift implementation listed the same 84 AppleKit mutants and 39 UI mutants as the earlier runs.
+- [x] (2026-12-15 13:58Z) Verified the shared Swift toolchain policy and full-stream test classification. Both Swift integrations, 272 active library tests, formatting and Clippy passed.
 
 ## Surprises & Discoveries
 
@@ -55,6 +56,8 @@ On 2026-12-15 Codex chose to store the resolved dependencies with the coverage m
 On 2026-12-15 the user selected a controlled Swift environment. Keep both workflows, pass a fixed set of inherited variables plus configured inputs to Swift commands and include timeout settings in the execution digest. Skip files with explicit #column expressions because inserting the switch moved a probe from column 31 to 125. Merge ignored library payloads into the committed framework tree on setup and validate the complete snapshot on resume.
 
 On 2026-12-15 the user extended the same exclusion to #line and #sourceLocation. A multiline edit returned 5 when compiled directly and 2 when activated in the instrumented binary. Remove newline rewriting, skip explicit location syntax in both workflows, and reject edits introducing it. The 24 production files in the two Autocull targets had no occurrences. Generated bindings can shadow standard types, so analyze the entire SwiftPM target before filtering the sites to tracked files.
+
+On 2026-12-15 the user chose one toolchain environment for Swift builds and tests. Reject test overrides that change tool selection and direct the user to [build-env]. An absolute path to the launcher would still let a wrapper select a different tool through PATH. Scan both complete output streams for test results, with a separate 64 KiB diagnostic tail per stream. Version the runner policy in the execution digest so old maps cannot carry over verdicts reached under different rules.
 
 ## Outcomes & Retrospective
 
@@ -157,3 +160,5 @@ Swift compiler probes also identified two ambiguous cases. An extension through 
 Updated 2026-12-15 after review of the recorder. A package can provide a wrapper with the same signature as a system function. Calling that wrapper from a static site initializer could try to initialize the same site twice. Qualify the recorder's POSIX operations and constants by platform module and include a package-defined close function in the CLI fixture.
 
 The new wrapper also reproduced a Swift 6.4.4 compile failure during map. Its body called fatalError, and adding an explicit return required converting Never to Int32. Preserve direct calls to fatalError and preconditionFailure in single-expression bodies, including their Swift-qualified spellings.
+
+Updated 2026-12-15 after the third design check-in. A passing XCTest writing 102,400 bytes caused a harness fault even with a complete pass record in the retained output. The CLI regression now covers that volume and verifies that a conflicting test PATH fails early with guidance to set the build PATH. Unit tests exercise split markers, separate streams, duplicate terminals and crashes with long logs. A single candidate record longer than 64 KiB still stops classification because its contents are ambiguous.

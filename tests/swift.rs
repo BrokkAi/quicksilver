@@ -209,6 +209,9 @@ import Foundation
 
 final class FixtureTests: XCTestCase {
     @MainActor func testFlag() async throws {
+        let logLine = String(repeating: "x", count: 99) + "\n"
+        FileHandle.standardError.write(Data(String(repeating: logLine, count: 1024).utf8))
+        try await Task.sleep(nanoseconds: 100_000_000)
         let result = try await Store().flag()
         XCTAssertTrue(result)
         _ = platformFlag()
@@ -313,6 +316,23 @@ final class FixtureTests: XCTestCase {
             .unwrap()
     };
     let must = |args: &[&str]| success(run(args), &format!("quicksilver {args:?}"));
+    // A test-only PATH cannot change the toolchain used by SwiftPM.
+    write(
+        &root,
+        "nested/quicksilver.toml",
+        &format!("{fixture_config}PATH = '/fixture/conflicting-path'\n"),
+    );
+    let conflict = run(&["map"]);
+    assert!(
+        !conflict.status.success(),
+        "conflicting test PATH was accepted"
+    );
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        stderr.contains("[test-env]") && stderr.contains("PATH") && stderr.contains("[build-env]"),
+        "{stderr}"
+    );
+    write(&root, "nested/quicksilver.toml", &fixture_config);
     let list = must(&["list"]);
     #[cfg(unix)]
     {
@@ -381,6 +401,10 @@ final class FixtureTests: XCTestCase {
     }
 
     let mapped = must(&["map"]);
+    assert!(
+        mapped.stdout.len() < 64 * 1024 && mapped.stderr.len() < 64 * 1024,
+        "map diagnostics unexpectedly contain test output"
+    );
     check_diagnostics(&mapped);
     #[cfg(unix)]
     {
@@ -526,6 +550,10 @@ final class FixtureTests: XCTestCase {
         matches!(output.status.code(), Some(0 | 1)),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.len() < 64 * 1024 && output.stderr.len() < 64 * 1024,
+        "run diagnostics unexpectedly contain test output"
     );
     let builtins = json(&run_report);
     for (name, replacement) in [("Store.flag()", "false"), ("Counter.value()", "0")] {

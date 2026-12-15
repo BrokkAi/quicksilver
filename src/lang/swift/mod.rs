@@ -32,6 +32,9 @@ pub(crate) fn worker(cfg: &Config, name: &str, commit: &str) -> Result<PathBuf> 
 // Only the digest is persisted, including for configured test variables.
 fn execution_digest(cfg: &Config) -> Result<String> {
     Ok(crate::util::sha256_bytes(&serde_json::to_vec(&(
+        // Bump when changes to test execution or result interpretation
+        // invalidate recorded coverage or verdicts from earlier runners.
+        "swift-runner-v1",
         environment::current().digest(),
         &cfg.test_env,
         &cfg.skip_tests,

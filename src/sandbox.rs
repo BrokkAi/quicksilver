@@ -494,6 +494,9 @@ pub fn current() -> Option<Arc<Settings>> {
 /// `[sandbox] dir` or the system temporary directory, which must be outside
 /// any git repository. Sandboxes of QS processes that are gone are deleted.
 pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
+    if cfg.language == crate::lang::Language::Swift {
+        crate::lang::swift::environment::validate_test_env(&cfg.build_env, &cfg.test_env)?;
+    }
     let records = paths.session.join("sandbox");
     let parent = if let Some(parent) = effective_parent(cfg) {
         if let Some(git_dir) = enclosing_repository(&parent) {
@@ -1155,6 +1158,37 @@ mod tests {
             .any(|(k, v)| k == "CACHE" && v == Some("/x".as_ref())));
         assert!(!cmd.get_envs().any(|(k, _)| k == "HOME"));
         assert_eq!(settings.summary(), None);
+    }
+
+    #[test]
+    fn swift_test_toolchain_conflicts_are_rejected_with_or_without_sandbox() {
+        use clap::Parser;
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        fs::write(tmp.path().join("Package.swift"), "// fixture\n").unwrap();
+        let cli = crate::cli::Cli::parse_from(["qs", "--lang", "swift", "list"]);
+        let mut cfg = crate::config::merge_config(
+            tmp.path().canonicalize().unwrap(),
+            Default::default(),
+            &cli.common,
+            Default::default(),
+        )
+        .unwrap();
+        cfg.build_env.insert("PATH".into(), "/build/bin".into());
+        cfg.test_env.insert("PATH".into(), "/test/bin".into());
+        for enabled in [true, false] {
+            cfg.sandbox = enabled;
+            let error = configure(&cfg, &cfg.paths()).unwrap_err().to_string();
+            assert!(
+                error.contains("PATH") && error.contains("[build-env]"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

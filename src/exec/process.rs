@@ -534,213 +534,304 @@ pub fn run_swift_exact_with_env(
     let mut child = cmd.spawn().context("spawn swift test")?;
     let (wait, cpu) = wait_swift_measured(&mut child, timeout)?;
     let elapsed = started.elapsed();
+    let mut evidence = SwiftEvidence::new(test_name);
     let mut output = String::new();
-    let mut truncated = false;
     for file in [&mut out, &mut err] {
+        // A descendant can retain a descriptor after SwiftPM exits. Read a
+        // fixed snapshot so it cannot keep the scanner running indefinitely.
         let len = file.metadata()?.len();
-        truncated |= len > STDERR_CAP as u64;
-        file.seek(SeekFrom::Start(len.saturating_sub(STDERR_CAP as u64)))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        output.push_str(&String::from_utf8_lossy(&bytes));
+        file.seek(SeekFrom::Start(0))?;
+        let tail = evidence.read_stream(file.take(len))?;
+        output.push_str(&String::from_utf8_lossy(&tail));
         output.push('\n');
     }
     let result = match wait {
         WaitResult::Timeout => RunStatus::Timeout,
-        WaitResult::Exited(_) if truncated => RunStatus::HarnessFault,
-        WaitResult::Exited(exit) => classify_swift_result(test_name, exit, &output),
+        WaitResult::Exited(exit) => evidence.classify(exit),
     };
     Ok((result, elapsed, cpu, output))
 }
 
-fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatus {
-    if output.contains("__qs_rt_fatal:") || output.contains("No matching test cases were run") {
-        return RunStatus::HarnessFault;
-    }
-    if let Some(signal) = swift_test_crash(name, exit, output) {
-        return RunStatus::Error {
-            code: None,
-            signal: Some(signal),
-        };
-    }
-    let (passed, failed, skipped) = if !name.ends_with(')') && name.contains('/') {
-        let (class, method) = name.split_once('/').expect("checked above");
-        let apple = format!("Test Case '-[{class} {method}]' ");
-        let suite = class.rsplit('.').next().unwrap_or(class);
-        let corelibs = format!("Test Case '{suite}.{method}' ");
-        let mut terminals = output.lines().filter_map(|line| {
-            let result = line
-                .strip_prefix(&apple)
-                .or_else(|| line.strip_prefix(&corelibs))?;
-            result
-                .split_whitespace()
-                .next()
-                .filter(|word| matches!(*word, "passed" | "failed" | "skipped"))
-        });
-        let result = terminals.next();
-        if terminals.next().is_some() {
-            return RunStatus::HarnessFault;
-        }
-        (
-            result == Some("passed"),
-            result == Some("failed"),
-            result == Some("skipped"),
-        )
-    } else {
-        // Display names replace the function name in console output. The
-        // exact filter selects the listed ID; the summary confirms one test.
-        if !output.lines().any(|l| l.contains("Test run with 1 test ")) {
-            return RunStatus::HarnessFault;
-        }
-        let mut passed = 0;
-        let mut failed = 0;
-        let mut skipped = 0;
-        for line in output.lines() {
-            if line.starts_with("✔ Test ")
-                && !line.starts_with("✔ Test run with ")
-                && line.contains(" passed after ")
-            {
-                passed += 1;
-            }
-            if line.starts_with("✘ Test ")
-                && !line.starts_with("✘ Test run with ")
-                && line.contains(" failed after ")
-            {
-                failed += 1;
-            }
-            if line.starts_with("➜ Test ") && line.contains(" skipped") {
-                skipped += 1;
-            }
-        }
-        if passed + failed + skipped != 1 {
-            return RunStatus::HarnessFault;
-        }
-        (passed == 1, failed == 1, skipped == 1)
-    };
-    if [passed, failed, skipped].into_iter().filter(|v| *v).count() != 1 {
-        return RunStatus::HarnessFault;
-    }
-    if skipped && exit.success() {
-        RunStatus::Skipped
-    } else if passed && exit.success() {
-        RunStatus::Passed
-    } else if failed && exit.code() == Some(1) {
-        RunStatus::Failed
-    } else {
-        RunStatus::HarnessFault
-    }
+// Each stream is parsed independently. Candidate lines are bounded; an
+// oversized candidate is ambiguous and fails closed, while arbitrary long
+// user output is discarded without retaining it. Markers are recognized over
+// the complete byte stream, including across reads and oversized lines.
+const SWIFT_LINE_CAP: usize = 64 * 1024;
+struct SwiftEvidence<'a> {
+    name: &'a str,
+    xctest: bool,
+    apple: String,
+    corelibs: String,
+    selected_events: usize,
+    selected_starts: usize,
+    corelibs_starts: usize,
+    all_starts: usize,
+    modern_starts: usize,
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    summaries: usize,
+    one_summaries: usize,
+    signals: usize,
+    signal: Option<i32>,
+    bare_signal: bool,
+    invalid_signal: bool,
+    fault: bool,
 }
 
-// SwiftPM itself exits 1 when its test runner dies by signal. Only use the
-// reported signal after the selected test started and before it completed;
-// a runner or coverage failure outside the test remains a harness fault.
-fn swift_test_crash(name: &str, exit: ExitStatus, output: &str) -> Option<i32> {
-    if exit.code() != Some(1) {
-        return None;
+impl<'a> SwiftEvidence<'a> {
+    fn new(name: &'a str) -> Self {
+        let xctest = !name.ends_with(')') && name.contains('/');
+        let (apple, corelibs) = if let Some((class, method)) = name.split_once('/') {
+            let suite = class.rsplit('.').next().unwrap_or(class);
+            (
+                format!("Test Case '-[{class} {method}]' "),
+                format!("Test Case '{suite}.{method}' "),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        Self {
+            name,
+            xctest,
+            apple,
+            corelibs,
+            selected_events: 0,
+            selected_starts: 0,
+            corelibs_starts: 0,
+            all_starts: 0,
+            modern_starts: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            summaries: 0,
+            one_summaries: 0,
+            signals: 0,
+            signal: None,
+            bare_signal: false,
+            invalid_signal: false,
+            fault: false,
+        }
     }
-    let xctest = !name.ends_with(')') && name.contains('/');
-    if xctest {
-        let (class, method) = name.split_once('/')?;
-        let apple = format!("Test Case '-[{class} {method}]' ");
-        let suite = class.rsplit('.').next().unwrap_or(class);
-        let corelibs = format!("Test Case '{suite}.{method}' ");
-        let events: Vec<_> = output
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix(&apple)
-                    .or_else(|| line.strip_prefix(&corelibs))
-            })
-            .collect();
-        let started = |event: &str| {
+
+    fn candidate(&self, line: &[u8]) -> bool {
+        [
+            b"Test Case '".as_slice(),
+            "◇ Test ".as_bytes(),
+            "✔ Test ".as_bytes(),
+            "✘ Test ".as_bytes(),
+            "➜ Test ".as_bytes(),
+            b"error: Process '",
+            b"error: Exited with unexpected signal code ",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p))
+    }
+
+    fn read_stream(&mut self, mut input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+        const MARKERS: [&[u8]; 2] = [b"__qs_rt_fatal:", b"No matching test cases were run"];
+        let mut overlap = Vec::new();
+        let mut line = Vec::new();
+        let mut overflow = false;
+        let mut tail = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let n = match input.read(&mut buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if n == 0 {
+                break;
+            }
+            let bytes = &buffer[..n];
+            tail.extend_from_slice(bytes);
+            if tail.len() > STDERR_CAP * 2 {
+                tail.drain(..tail.len() - STDERR_CAP);
+            }
+            overlap.extend_from_slice(bytes);
+            for marker in MARKERS {
+                if overlap.windows(marker.len()).any(|window| window == marker) {
+                    self.fault = true;
+                }
+            }
+            let keep = MARKERS.iter().map(|m| m.len()).max().unwrap_or(1) - 1;
+            if overlap.len() > keep {
+                overlap.drain(..overlap.len() - keep);
+            }
+            for &byte in bytes {
+                if byte == b'\n' {
+                    if !overflow {
+                        self.line(&line);
+                    }
+                    line.clear();
+                    overflow = false;
+                } else if !overflow {
+                    if line.len() < SWIFT_LINE_CAP {
+                        line.push(byte);
+                    } else {
+                        if self.candidate(&line) {
+                            self.fault = true;
+                        }
+                        overflow = true;
+                    }
+                }
+            }
+        }
+        if !overflow && !line.is_empty() {
+            self.line(&line);
+        }
+        if tail.len() > STDERR_CAP {
+            tail.drain(..tail.len() - STDERR_CAP);
+        }
+        Ok(tail)
+    }
+
+    fn line(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        let line = text.trim_end_matches('\r');
+        let is_start = |event: &str| {
             event == "started."
                 || event
                     .strip_prefix("started at ")
-                    .is_some_and(|time| !time.trim().is_empty())
+                    .is_some_and(|t| !t.trim().is_empty())
         };
-        if events.len() != 1 || !started(events[0]) {
-            return None;
-        }
-    } else {
-        let started = output
-            .lines()
-            .filter(|line| {
-                line.starts_with("◇ Test ")
-                    && line.ends_with(" started.")
-                    && !line.starts_with("◇ Test case ")
-                    && *line != "◇ Test run started."
-            })
-            .count();
-        if started != 1
-            || output.lines().any(|line| {
-                line.contains("Test run with ")
-                    || (line.starts_with("✔ Test ") && line.contains(" passed after "))
-                    || (line.starts_with("✘ Test ") && line.contains(" failed after "))
-                    || (line.starts_with("➜ Test ") && line.contains(" skipped"))
-            })
-        {
-            return None;
-        }
-    }
-    let mut signal = None;
-    for line in output.lines() {
-        let bare_prefix = "error: Exited with unexpected signal code ";
-        let process_prefix = "error: Process '";
-        let number = if let Some(number) = line.strip_prefix(bare_prefix) {
-            // Older SwiftPM versions omit the runner. Restrict this form to
-            // one corelibs XCTest start and no other test process starts.
-            if !xctest {
-                return None;
-            }
-            let (class, method) = name.split_once('/')?;
-            let suite = class.rsplit('.').next()?;
-            let corelibs = format!("Test Case '{suite}.{method}' started at ");
-            let mut starts = output.lines().filter(|line| {
-                (line.starts_with("Test Case '")
-                    && (line.contains("' started at ") || line.ends_with("' started.")))
-                    || (line.starts_with("◇ Test ")
-                        && line.ends_with(" started.")
-                        && *line != "◇ Test run started."
-                        && !line.starts_with("◇ Test case "))
-            });
-            if !starts
-                .next()
-                .is_some_and(|line| line.starts_with(&corelibs))
-                || starts.next().is_some()
-            {
-                return None;
-            }
-            number
-        } else if let Some(process) = line.strip_prefix(process_prefix) {
-            let (command, number) = process.rsplit_once("' exited with unexpected signal code ")?;
-            let runner = if xctest {
-                let apple = command.contains("/xctest -XCTest ")
-                    && command.contains(&format!("-XCTest {name} "));
-                // Non-Darwin SwiftPM executes the .xctest bundle directly,
-                // followed by one exact XCTest specifier.
-                let linux = command
-                    .strip_suffix(&format!(" {name}"))
-                    .is_some_and(|path| path.starts_with('/') && path.ends_with(".xctest"));
-                apple || linux
-            } else {
-                command.contains("/swiftpm-testing-helper ")
-                    && command.contains("--testing-library swift-testing")
-            };
-            if !runner {
-                return None;
-            }
-            number
+        let selected = if self.xctest {
+            line.strip_prefix(&self.apple)
+                .or_else(|| line.strip_prefix(&self.corelibs))
         } else {
-            continue;
+            None
         };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+        if let Some(event) = selected {
+            self.selected_events = (self.selected_events + 1).min(2);
+            if is_start(event) {
+                self.selected_starts = (self.selected_starts + 1).min(2);
+                if line.starts_with(&self.corelibs) && event.starts_with("started at ") {
+                    self.corelibs_starts = (self.corelibs_starts + 1).min(2);
+                }
+            }
+            match event.split_whitespace().next() {
+                Some("passed") => self.passed = (self.passed + 1).min(2),
+                Some("failed") => self.failed = (self.failed + 1).min(2),
+                Some("skipped") => self.skipped = (self.skipped + 1).min(2),
+                _ => {}
+            }
         }
-        let parsed = number.parse::<i32>().ok()?;
-        if !(1..=127).contains(&parsed) || signal.replace(parsed).is_some() {
-            return None;
+        let xstart = line.starts_with("Test Case '")
+            && (line.contains("' started at ") || line.ends_with("' started."));
+        let mstart = line.starts_with("◇ Test ")
+            && line.ends_with(" started.")
+            && line != "◇ Test run started."
+            && !line.starts_with("◇ Test case ");
+        if xstart || mstart {
+            self.all_starts = (self.all_starts + 1).min(2);
+        }
+        if mstart {
+            self.modern_starts = (self.modern_starts + 1).min(2);
+        }
+        let summary = ["✔ Test run with ", "✘ Test run with ", "➜ Test run with "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix));
+        if let Some(rest) = summary {
+            self.summaries = (self.summaries + 1).min(2);
+            if rest.starts_with("1 test ") {
+                self.one_summaries = (self.one_summaries + 1).min(2);
+            }
+        }
+        if !self.xctest && summary.is_none() {
+            if line.starts_with("✔ Test ") && line.contains(" passed after ") {
+                self.passed = (self.passed + 1).min(2);
+            }
+            if line.starts_with("✘ Test ") && line.contains(" failed after ") {
+                self.failed = (self.failed + 1).min(2);
+            }
+            if line.starts_with("➜ Test ") && line.contains(" skipped") {
+                self.skipped = (self.skipped + 1).min(2);
+            }
+        }
+        let bare = "error: Exited with unexpected signal code ";
+        let process = "error: Process '";
+        let number = if let Some(n) = line.strip_prefix(bare) {
+            self.bare_signal = true;
+            Some(n)
+        } else if let Some(p) = line.strip_prefix(process) {
+            match p.rsplit_once("' exited with unexpected signal code ") {
+                Some((command, n)) => {
+                    let runner = if self.xctest {
+                        (command.contains("/xctest -XCTest ")
+                            && command.contains(&format!("-XCTest {} ", self.name)))
+                            || command
+                                .strip_suffix(&format!(" {}", self.name))
+                                .is_some_and(|p| p.starts_with('/') && p.ends_with(".xctest"))
+                    } else {
+                        command.contains("/swiftpm-testing-helper ")
+                            && command.contains("--testing-library swift-testing")
+                    };
+                    if !runner {
+                        self.invalid_signal = true;
+                    }
+                    Some(n)
+                }
+                None => {
+                    self.invalid_signal = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(n) = number {
+            self.signals = (self.signals + 1).min(2);
+            self.signal = if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                n.parse::<i32>().ok().filter(|v| (1..=127).contains(v))
+            } else {
+                None
+            };
+            if self.signal.is_none() {
+                self.invalid_signal = true;
+            }
         }
     }
-    signal
+
+    fn classify(&self, exit: ExitStatus) -> RunStatus {
+        if self.fault {
+            return RunStatus::HarnessFault;
+        }
+        let terminals = self.passed + self.failed + self.skipped;
+        let crash_started = if self.xctest {
+            self.selected_events == 1
+                && self.selected_starts == 1
+                && (!self.bare_signal || (self.corelibs_starts == 1 && self.all_starts == 1))
+        } else {
+            !self.bare_signal && self.modern_starts == 1 && self.summaries == 0 && terminals == 0
+        };
+        if exit.code() == Some(1) && crash_started && self.signals == 1 && !self.invalid_signal {
+            if let Some(signal) = self.signal {
+                return RunStatus::Error {
+                    code: None,
+                    signal: Some(signal),
+                };
+            }
+        }
+        if terminals != 1 || (!self.xctest && (self.one_summaries != 1 || self.summaries != 1)) {
+            return RunStatus::HarnessFault;
+        }
+        if self.skipped == 1 && exit.success() {
+            RunStatus::Skipped
+        } else if self.passed == 1 && exit.success() {
+            RunStatus::Passed
+        } else if self.failed == 1 && exit.code() == Some(1) {
+            RunStatus::Failed
+        } else {
+            RunStatus::HarnessFault
+        }
+    }
+}
+
+#[cfg(test)]
+fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatus {
+    let mut evidence = SwiftEvidence::new(name);
+    evidence.read_stream(output.as_bytes()).unwrap();
+    evidence.classify(exit)
 }
 
 /// Run a single Go test with framed output and bounded diagnostics.
@@ -1693,6 +1784,85 @@ mod swift_result_tests {
     fn status(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
     }
+    #[test]
+    fn streaming_swift_evidence_handles_large_output_and_early_records() {
+        let name = "Pkg.Legacy/testAsync";
+        let passed = "Test Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\n";
+        let started = "Test Case '-[Pkg.Legacy testAsync]' started.\n";
+        let crash = "error: Process '/Xcode/usr/bin/xctest -XCTest Pkg.Legacy/testAsync /tmp/Pkg.xctest' exited with unexpected signal code 5\n";
+        let noise = format!("{}\n", "x".repeat(102400));
+        let classify = |stdout: &str, stderr: &str, code| {
+            let mut e = SwiftEvidence::new(name);
+            let a = e.read_stream(stdout.as_bytes()).unwrap();
+            let b = e.read_stream(stderr.as_bytes()).unwrap();
+            assert!(a.len() <= STDERR_CAP && b.len() <= STDERR_CAP);
+            e.classify(status(code))
+        };
+        assert_eq!(
+            classify(&format!("{noise}{passed}"), "", 0),
+            RunStatus::Passed
+        );
+        assert_eq!(
+            classify(&format!("{started}{noise}"), crash, 1),
+            RunStatus::Error {
+                code: None,
+                signal: Some(5)
+            }
+        );
+        assert_eq!(
+            classify(&format!("__qs_rt_fatal:bad\n{noise}{passed}"), "", 0),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify(&format!("{passed}{noise}{passed}"), "", 0),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify(
+                "Test Case '-[Pkg.Legacy ",
+                "testAsync]' passed (0.001 seconds).\n",
+                0
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify(&format!("{passed}__qs_rt_"), "fatal:bad", 0),
+            RunStatus::Passed
+        );
+    }
+
+    #[test]
+    fn streaming_swift_markers_cross_chunks_and_oversized_lines() {
+        struct Tiny<'a>(&'a [u8]);
+        impl std::io::Read for Tiny<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let passed = "Test Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\n";
+        for marker in ["__qs_rt_fatal:", "No matching test cases were run"] {
+            let text = format!(
+                "{}{}{}\n{passed}",
+                "x".repeat(100000),
+                marker,
+                "y".repeat(100000)
+            );
+            let mut e = SwiftEvidence::new("Pkg.Legacy/testAsync");
+            e.read_stream(Tiny(text.as_bytes())).unwrap();
+            assert_eq!(e.classify(status(0)), RunStatus::HarnessFault);
+        }
+        let text = format!("{}\n{passed}", "x".repeat(100000));
+        let mut e = SwiftEvidence::new("Pkg.Legacy/testAsync");
+        e.read_stream(Tiny(text.as_bytes())).unwrap();
+        assert_eq!(e.classify(status(0)), RunStatus::Passed);
+        let mut e = SwiftEvidence::new("Pkg.example()");
+        e.read_stream(b"user text: Test run with 1 test in 0 suites\n\xe2\x9c\x94 Test example() passed after 0.1 seconds.\n".as_slice()).unwrap();
+        assert_eq!(e.classify(status(0)), RunStatus::HarnessFault);
+    }
+
     #[test]
     fn swift_terminal_results_and_empty_match() {
         let name = "Pkg.Suite/example()";

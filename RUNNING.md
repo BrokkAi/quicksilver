@@ -138,10 +138,14 @@ including `--timeout-floor-ms` and `[test-budget]`.
 Swift commands inherit a limited set of system, locale and toolchain
 variables, including `PATH`, `HOME`, `TMPDIR`, `DEVELOPER_DIR`, `SDKROOT` and
 `TOOLCHAINS`. Quicksilver records a digest of those values in the map.
-Set other inputs in the selected package's `quicksilver.toml`. Use
-`[build-env]` for values needed by the manifest or compiler and `[test-env]`
-for values needed by a test. For example, a package with optional camera
-fixtures can enable them with this setting.
+Set other inputs in the selected package's `quicksilver.toml`. SwiftPM
+launches the tests, so builds and tests share one toolchain. Set `PATH`,
+`DEVELOPER_DIR`, `SDKROOT` and other toolchain selectors in `[build-env]`.
+Quicksilver rejects conflicting values in `[test-env]`. If a test needs an
+extra executable, include its directory in the build's `PATH` too.
+
+Use `[test-env]` for test-specific settings. For example, a package with
+optional camera fixtures can enable them with this setting.
 
 ```toml
 [test-env]
@@ -155,9 +159,10 @@ serializes access to its build directory. Parameterized cases run together
 as one test. Use `[map] skip-tests` for tests that cannot run on the host.
 A test explicitly skipped by the framework contributes no coverage. The
 same tests must be skipped on the baseline and instrumented builds.
-Quicksilver reads the Swift 6 console output. An unrecognized result,
-more than 64 KiB on either output stream, or a failed baseline stops
-mapping.
+Quicksilver scans both output streams for the Swift 6 test result and
+retains the last 64 KiB of each stream for diagnostics. A failed baseline
+or a missing, ambiguous or unrecognized result stops mapping. A single
+line that looks like a test record and exceeds 64 KiB counts as ambiguous.
 
 Swift compiles the captured edits together. A compilation failure stops
 the build and keeps the edits pending. Use `test` to resume an interrupted
