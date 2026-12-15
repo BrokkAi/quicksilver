@@ -25,6 +25,12 @@ public func platformFlag() -> Bool {
     #endif
 }
 
+#if os(macOS)
+public func platformValue() -> Int { 7 }
+#else
+public func platformValue() -> Int { 8 }
+#endif
+
 public actor Counter {
     public init() {}
     public func value() async throws -> Int {
@@ -209,6 +215,12 @@ final class FixtureTests: XCTestCase {
     let must = |args: &[&str]| success(run(args), &format!("quicksilver {args:?}"));
     let list = must(&["list"]);
     let list = String::from_utf8_lossy(&list.stdout);
+    let platform_ids: std::collections::BTreeSet<_> = list
+        .lines()
+        .filter(|line| line.contains("platformValue()"))
+        .filter_map(|line| line.split_once('\t').map(|(id, _)| id))
+        .collect();
+    assert_eq!(platform_ids.len(), 4, "{list}");
     for (name, replacement) in [
         ("Store.flag()", "true"),
         ("Store.flag()", "false"),
@@ -267,8 +279,14 @@ final class FixtureTests: XCTestCase {
 
     // Build each edited mutant separately against the same committed baseline.
     let missed = SOURCE.replace("default: return false", "default: return true");
-    write(&root, source_path, &missed);
-    must(&["build"]);
+    write(
+        &root,
+        source_path,
+        &format!("// outside the function\n{missed}"),
+    );
+    assert_eq!(run(&["build"]).status.code(), Some(2));
+    let captured = must(&["build", "--skip-outside-bodies"]);
+    assert!(String::from_utf8_lossy(&captured.stderr).contains("dropped:"));
     // Replace only the actor body, leaving the Bool function unchanged.
     let caught = SOURCE.replace("return siblingValue()\n", "return siblingValue() + 1\n");
     write(&root, source_path, &caught);

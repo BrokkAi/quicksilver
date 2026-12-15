@@ -67,16 +67,40 @@ pub fn run_command_timeout(mut cmd: Command, timeout: Duration) -> Result<WaitRe
 /// Exactly one waiter owns the pid. Never call Child::wait after wait4.
 #[cfg(unix)]
 fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(WaitResult, f64)> {
+    wait_measured_unix(child, timeout, false)
+}
+
+#[cfg(unix)]
+fn wait_swift_measured(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(WaitResult, f64)> {
+    wait_measured_unix(child, timeout, true)
+}
+
+#[cfg(unix)]
+fn wait_measured_unix(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    interrupt_swift: bool,
+) -> Result<(WaitResult, f64)> {
     use std::os::unix::process::ExitStatusExt;
     let pid = child.id() as libc::pid_t;
     let deadline = Instant::now() + timeout;
     let mut status = 0;
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let mut timed_out = false;
+    let mut interrupt_deadline = None;
+    #[cfg(target_os = "macos")]
+    let mut swift_children_killed = false;
     #[cfg(target_os = "linux")]
     let mut snapshot = None;
     loop {
-        let flags = if timed_out { 0 } else { libc::WNOHANG };
+        let flags = if timed_out && interrupt_deadline.is_none() {
+            0
+        } else {
+            libc::WNOHANG
+        };
         let rc = unsafe { libc::wait4(pid, &mut status, flags, &mut usage) };
         if rc == pid {
             break;
@@ -88,16 +112,39 @@ fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(
             }
             return Err(err.into());
         }
-        if Instant::now() >= deadline {
+        if !timed_out && Instant::now() >= deadline {
             #[cfg(target_os = "linux")]
             {
                 snapshot = group_cpu_secs(pid).ok();
             }
-            kill_tree(child);
             timed_out = true;
+            if interrupt_swift {
+                // SwiftPM starts XCTest in a different process group, but
+                // forwards SIGINT and waits for its child to finish.
+                unsafe {
+                    libc::kill(-pid, libc::SIGINT);
+                }
+                interrupt_deadline = Some(Instant::now() + Duration::from_secs(1));
+            } else {
+                kill_tree(child);
+            }
+        } else if interrupt_deadline.is_some_and(|end| Instant::now() >= end) {
+            #[cfg(target_os = "macos")]
+            if interrupt_swift && !swift_children_killed {
+                // XCTest has its own process group. Kill only direct children
+                // still owned by this SwiftPM process, then let it reap them.
+                kill_swift_children(pid);
+                swift_children_killed = true;
+                interrupt_deadline = Some(Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+            // Keep the timeout bounded if SwiftPM or its test ignores SIGINT.
+            kill_tree(child);
+            interrupt_deadline = None;
         } else {
+            let until = interrupt_deadline.unwrap_or(deadline);
             std::thread::sleep(
-                deadline
+                until
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(10)),
             );
@@ -119,6 +166,49 @@ fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(
     ))
 }
 
+/// Kill only direct children still parented by the live SwiftPM process. The
+/// list API takes a byte capacity but returns a count of pid_t entries.
+#[cfg(target_os = "macos")]
+fn kill_swift_children(parent: libc::pid_t) {
+    let mut pids = vec![0 as libc::pid_t; 64];
+    loop {
+        let bytes = pids.len() * std::mem::size_of::<libc::pid_t>();
+        let count = unsafe {
+            libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), bytes as libc::c_int)
+        };
+        if count <= 0 {
+            return;
+        }
+        let count = count as usize;
+        if count >= pids.len() && pids.len() < 65536 {
+            pids.resize(pids.len() * 2, 0);
+            continue;
+        }
+        for pid in pids.into_iter().take(count) {
+            if pid <= 0 {
+                continue;
+            }
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>();
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size as libc::c_int,
+                )
+            };
+            if read == size as libc::c_int && info.pbi_ppid == parent as u32 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        return;
+    }
+}
+
 #[cfg(not(unix))]
 fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(WaitResult, f64)> {
     use wait_timeout::ChildExt;
@@ -130,6 +220,14 @@ fn wait_measured(child: &mut std::process::Child, timeout: Duration) -> Result<(
             Ok((WaitResult::Timeout, 0.0))
         }
     }
+}
+
+#[cfg(not(unix))]
+fn wait_swift_measured(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(WaitResult, f64)> {
+    wait_measured(child, timeout)
 }
 
 /// Include live descendants as well as CPU already reaped by group members.
@@ -391,7 +489,7 @@ pub fn run_swift_exact_with_env(
     }
     let started = Instant::now();
     let mut child = cmd.spawn().context("spawn swift test")?;
-    let (wait, cpu) = wait_measured(&mut child, timeout)?;
+    let (wait, cpu) = wait_swift_measured(&mut child, timeout)?;
     let elapsed = started.elapsed();
     let mut output = String::new();
     let mut truncated = false;
@@ -415,6 +513,12 @@ pub fn run_swift_exact_with_env(
 fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatus {
     if output.contains("__qs_rt_fatal:") || output.contains("No matching test cases were run") {
         return RunStatus::HarnessFault;
+    }
+    if let Some(signal) = swift_test_crash(name, exit, output) {
+        return RunStatus::Error {
+            code: None,
+            signal: Some(signal),
+        };
     }
     let (passed, failed, skipped) = if !name.ends_with(')') && name.contains('/') {
         let (class, method) = name.split_once('/').expect("checked above");
@@ -482,6 +586,69 @@ fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatu
     } else {
         RunStatus::HarnessFault
     }
+}
+
+// SwiftPM itself exits 1 when its test runner dies by signal. Only use the
+// reported signal after the selected test started and before it completed;
+// a runner or coverage failure outside the test remains a harness fault.
+fn swift_test_crash(name: &str, exit: ExitStatus, output: &str) -> Option<i32> {
+    if exit.code() != Some(1) {
+        return None;
+    }
+    let xctest = !name.ends_with(')') && name.contains('/');
+    if xctest {
+        let (class, method) = name.split_once('/')?;
+        let apple = format!("Test Case '-[{class} {method}]' ");
+        let suite = class.rsplit('.').next().unwrap_or(class);
+        let corelibs = format!("Test Case '{suite}.{method}' ");
+        let events: Vec<_> = output
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(&apple)
+                    .or_else(|| line.strip_prefix(&corelibs))
+            })
+            .collect();
+        if events.len() != 1 || events[0] != "started." {
+            return None;
+        }
+    } else {
+        let started = output
+            .lines()
+            .filter(|line| {
+                line.starts_with("◇ Test ")
+                    && line.ends_with(" started.")
+                    && !line.starts_with("◇ Test case ")
+                    && *line != "◇ Test run started."
+            })
+            .count();
+        if started != 1
+            || output.lines().any(|line| {
+                line.contains("Test run with ")
+                    || (line.starts_with("✔ Test ") && line.contains(" passed after "))
+                    || (line.starts_with("✘ Test ") && line.contains(" failed after "))
+                    || (line.starts_with("➜ Test ") && line.contains(" skipped"))
+            })
+        {
+            return None;
+        }
+    }
+    let mut signals = output.lines().filter_map(|line| {
+        let process = line.strip_prefix("error: Process '")?;
+        let (command, number) = process.rsplit_once("' exited with unexpected signal code ")?;
+        let runner = if xctest {
+            command.contains("/xctest -XCTest ") && command.contains(&format!("-XCTest {name} "))
+        } else {
+            command.contains("/swiftpm-testing-helper ")
+                && command.contains("--testing-library swift-testing")
+        };
+        let signal = number.parse::<i32>().ok()?;
+        (runner && (1..=127).contains(&signal)).then_some(signal)
+    });
+    let signal = signals.next()?;
+    if signals.next().is_some() {
+        return None;
+    }
+    Some(signal)
 }
 
 /// Run a single Go test with framed output and bounded diagnostics.
@@ -1313,6 +1480,55 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swift_timeout_kills_interrupt_resistant_direct_child() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let reaped_file = dir.path().join("reaped");
+        let mut cmd = Command::new("/bin/sh");
+        // Job control places the child in a different process group. The
+        // marker is written only if the parent survives and reaps it.
+        cmd.args(["-c", "set -m; trap '' INT TERM; /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"", "sh"])
+            .arg(&pid_file).arg(&reaped_file).process_group(0).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let start = Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                kill_swift_children(child.id() as i32);
+                kill_tree(&mut child);
+                let _ = child.wait();
+                panic!("test child did not start");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let parent_group = unsafe { libc::getpgid(child.id() as i32) };
+        let child_group = unsafe { libc::getpgid(pid) };
+        let result = wait_swift_measured(&mut child, Duration::from_millis(100));
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let (status, _) = result.unwrap();
+        assert!(matches!(status, WaitResult::Timeout));
+        assert!(
+            parent_group > 0 && child_group > 0 && parent_group != child_group,
+            "test child must be in a separate process group"
+        );
+        assert!(!alive, "interrupt-resistant child survived");
+        assert!(reaped_file.is_file(), "parent did not reap child");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn deadline_kill_is_a_timeout_stopped_by_quicksilver() {
         use std::io::Write;
@@ -1417,6 +1633,101 @@ mod swift_result_tests {
         assert_eq!(
             classify_swift_result("Pkg.example()", status(0), output),
             RunStatus::Passed
+        );
+    }
+    #[test]
+    fn xctest_crash_requires_selected_test_started_and_signal() {
+        let name = "ProbeTests.LegacyTests/testFatalCrash";
+        let started = "Test Case '-[ProbeTests.LegacyTests testFatalCrash]' started.\n";
+        let signal = "error: Process '/Xcode/usr/bin/xctest -XCTest ProbeTests.LegacyTests/testFatalCrash /tmp/ProbeTests.xctest' exited with unexpected signal code 5\n";
+        let output = format!("{started}{signal}");
+        let crash = RunStatus::Error {
+            code: None,
+            signal: Some(5),
+        };
+        assert_eq!(classify_swift_result(name, status(1), &output), crash);
+        assert_eq!(
+            classify_swift_result(name, status(1), signal),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(name, status(1), started),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(name, status(0), &output),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result("ProbeTests.LegacyTests/testOther", status(1), &output),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                &format!("{output}__qs_rt_fatal: coverage broken\n")
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(classify_swift_result(name, status(1), &format!("{started}Test Case '-[ProbeTests.LegacyTests testFatalCrash]' passed (0.01 seconds).\n{signal}")), RunStatus::HarnessFault);
+    }
+    #[test]
+    fn swift_testing_crash_with_display_name_requires_runner_and_no_terminal() {
+        let name = "ProbeTests.modernFatalCrash()";
+        let started = "◇ Test run started.\n◇ Test \"Display name\" started.\n";
+        let signal = "error: Process '/Xcode/swiftpm-testing-helper --test-bundle-path /tmp/bundle --testing-library swift-testing' exited with unexpected signal code 5\n";
+        let output = format!("{started}{signal}");
+        assert_eq!(
+            classify_swift_result(name, status(1), &output),
+            RunStatus::Error {
+                code: None,
+                signal: Some(5)
+            }
+        );
+        assert_eq!(
+            classify_swift_result(name, status(1), &format!("{started}✘ Test \"Display name\" recorded an issue at Probe.swift:1:2\n{signal}")),
+            RunStatus::Error { code: None, signal: Some(5) }
+        );
+        assert_eq!(
+            classify_swift_result(name, status(1), signal),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(name, status(1), started),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                &format!("{output}__qs_rt_fatal: coverage broken\n")
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                &format!("{output}✔ Test \"Display name\" passed after 0.001 seconds.\n")
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                &format!("{output}◇ Test second() started.\n")
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                &output.replace("signal code 5", "signal code 0")
+            ),
+            RunStatus::HarnessFault
         );
     }
     #[test]

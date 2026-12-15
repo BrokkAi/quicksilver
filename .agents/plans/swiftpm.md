@@ -15,7 +15,9 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 03:36Z) Added package discovery, isolated worktrees and syntax-aware switches.
 - [x] (2026-12-15 03:38Z) Ran individual tests, recorded coverage and verified built-in and edited mutants on the fixture.
 - [x] (2026-12-15 03:44Z) Fixed conditional compilation and disabled tests after Autocull smoke runs.
-- [ ] Validate with the CLI fixture, real Apple packages and existing Rust checks.
+- [x] (2026-12-15 03:47Z) Verified the CLI fixture, real Apple packages, formatting, Clippy and library tests.
+- [x] (2026-12-15 03:50Z) Covered conditional declarations, test crashes and mixed edits raised during review.
+- [x] (2026-12-15 03:54Z) Verified termination of a separate XCTest process that ignored interrupts on macOS.
 
 ## Surprises & Discoveries
 
@@ -26,6 +28,8 @@ Autocull uses ignored symbolic links for both the xcframework and generated bind
 
 The AppleKit suite conditionally disables two tests when public camera fixtures are absent. AutocullUI selects a single-expression body with #if os(macOS). The renderer must process each branch independently.
 
+SwiftPM can place xctest in a separate process group. Killing the SwiftPM group during a timeout left two busy XCTest descendants in the image-prefetch run. Both were terminated and their exit verified. The selected XCTest reports a precondition failure as signal 5 from the test runner followed by exit 1 from SwiftPM.
+
 ## Decision Log
 
 
@@ -35,10 +39,14 @@ On 2026-12-15 Codex chose one SwiftPM scratch directory per generation and seque
 
 On 2026-12-15 Codex decided to record explicit baseline skips without coverage. Any change to the skipped set between baseline and instrumented builds invalidates the comparison.
 
+On 2026-12-15 Codex chose to disambiguate duplicate function names with declaration context, preserving identities across ordinary body edits. Require evidence of test execution and process failure before confirming a crash. Respect the existing skip-outside-bodies contract for Swift captures.
+
+On 2026-12-15 Codex chose to interrupt SwiftPM first so that it can forward the signal and reap the test. On macOS, after a one-second grace period, check which direct children still belong to SwiftPM before terminating them. Keep the timeout verdict when the test exits during the grace period.
+
 ## Outcomes & Retrospective
 
 
-The first end-to-end run passed. Autocull exposed a display-name mismatch and an explicit-return switch that the renderer treated as an expression. Both now have dedicated regression coverage in tests/swift.rs.
+Both mutation workflows passed on the mixed-language fixture. The Apple package runs used an isolated local clone of Autocull 148e3d6907b0ebddf9ac9338cc8405315a4be477 and its ignored 347 MB FFI framework and binding. Quicksilver tested the host macOS packages with Swift 6.4.4. Autocull exposed a display-name mismatch and an explicit-return switch that the renderer treated as an expression. Both now have dedicated regression coverage in tests/swift.rs.
 
 ## Context and Orientation
 
@@ -63,11 +71,13 @@ From the Quicksilver repository with Git, Cargo and Swift 6 on PATH, run the fol
     cargo test --locked --lib
     cargo test --locked --test swift
     cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
 
 From a committed Swift project use the absolute path to target/debug/quicksilver in place of quicksilver below.
 
     quicksilver --lang swift --manifest-path apple/Packages/AutocullAppleKit/Package.swift list
     quicksilver --lang swift --manifest-path apple/Packages/AutocullAppleKit/Package.swift run --limit 1
+    quicksilver --lang swift --manifest-path apple/Packages/AutocullAppleKit/Package.swift --file Sources/AutocullAppleKit/ImagePrefetchStore.swift run --limit 2
 
 ## Validation and Acceptance
 
@@ -82,7 +92,18 @@ Repeat map on a clean commit and build after editing a function in the user's ch
 ## Artifacts and Notes
 
 
-Record representative counts from fixture and project validation here.
+The following summaries are from the first complete smoke runs and checks. For the Go environment test on this host use a temporary Go installation on PATH and TMPDIR=/private/tmp. The camera tests depend on an optional external data set.
+
+    cargo test --locked --lib       250 passed, 2 ignored
+    cargo test --locked --test swift       1 passed
+    AutocullAppleKit       92 sites, 23 tests, 2 skipped
+    AutocullUI             33 sites, 13 tests
+
+With run --limit 1 the UI suite caught a FinishConfirmationGate.permits replacement. The AppleKit EventListener.onEvent replacement timed out twice, yielding a timeout verdict. Each campaign used one baseline build and one instrumented build. A separate Swift package at the repository root verified automatic detection, pending, survivors, apply, revert and prove. A passing test on both sides of prove gave the expected missed result and the original source was restored.
+
+The ImagePrefetchStore.setEpoch replacement triggered a precondition failure in XCTest. SwiftPM returned exit code 1 and reported signal 5 for the selected test. Quicksilver classified the crash as caught and confirmed a pass with the mutation inactive. A separate XCTest that ignored SIGINT and SIGTERM exited after the timeout fallback. The probe verified that the test PID was gone.
+
+The final ImagePrefetchStore run caught setEpoch by crash and setVisible by timeout. The latter used 6.80 seconds of CPU against a baseline of 1.18 seconds. No XCTest process from this worktree remained. All 51 test sandboxes were removed. No test entered cancelWaiter.
 
 ## Interfaces and Dependencies
 
@@ -94,3 +115,9 @@ Created 2026-12-15 to connect SwiftPM to both mutation workflows.
 Updated 2026-12-15 after the first real-package runs to cover explicit returns and display names.
 
 Updated 2026-12-15 to record how conditional code and tests affect coverage and compilation.
+
+Updated 2026-12-15 with successful real package launches and review cases.
+
+Updated 2026-12-15 after testing the review fixes and inspecting SwiftPM process behavior.
+
+Updated 2026-12-15 with macOS timeout recovery and the confirmed AppleKit crash verdict.

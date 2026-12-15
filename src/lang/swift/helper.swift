@@ -26,6 +26,7 @@ struct Request: Codable {
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
   var functions: [Function] = []
+  var contexts: [[String]] = []
   var bodies: [Int: (CodeBlockSyntax, Bool)] = [:]
   init(_ source: String) {
     self.lineStarts =
@@ -35,6 +36,7 @@ final class Collector: SyntaxVisitor {
   override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
     guard let body = node.body else { return .skipChildren }
     var scopes: [String] = []
+    var context: [String] = []
     var parent = node.parent
     var local = false
     while let p = parent {
@@ -46,7 +48,17 @@ final class Collector: SyntaxVisitor {
       if let n = p.as(ClassDeclSyntax.self) { scopes.append(n.name.text) }
       if let n = p.as(EnumDeclSyntax.self) { scopes.append(n.name.text) }
       if let n = p.as(ActorDeclSyntax.self) { scopes.append(n.name.text) }
-      if let n = p.as(ExtensionDeclSyntax.self) { scopes.append(n.extendedType.trimmedDescription) }
+      if let n = p.as(ExtensionDeclSyntax.self) {
+        scopes.append(n.extendedType.trimmedDescription)
+        if let constraints = n.genericWhereClause {
+          context.append(
+            "extension " + n.extendedType.trimmedDescription + " " + constraints.trimmedDescription)
+        }
+      }
+      if let clause = p.as(IfConfigClauseSyntax.self) {
+        context.append(
+          clause.poundKeyword.text + (clause.condition.map { " " + $0.trimmedDescription } ?? ""))
+      }
       parent = p.parent
     }
     let labels = node.signature.parameterClause.parameters.map {
@@ -134,6 +146,7 @@ final class Collector: SyntaxVisitor {
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: replacements,
         dropped: reason))
+    contexts.append(Array(context.reversed()))
     if reason == nil { bodies[bs] = (body, isVoid) }
     return .skipChildren
   }
@@ -248,6 +261,24 @@ func run(_ request: Request) throws -> Any {
   let visitor = Collector(request.source)
   visitor.walk(tree)
   if request.cmd == "scan" {
+    // Qualify duplicate declarations without changing unique names.
+    var totals: [String: Int] = [:]
+    for function in visitor.functions { totals[function.name, default: 0] += 1 }
+    var used = Set(visitor.functions.map(\.name))
+    for index in visitor.functions.indices {
+      let base = visitor.functions[index].name
+      guard totals[base, default: 0] > 1 else { continue }
+      let context = visitor.contexts[index].joined(separator: " / ")
+      let key = context.isEmpty ? base : base + " [" + context + "]"
+      var candidate = key
+      var occurrence = 2
+      while used.contains(candidate) {
+        candidate = key + " #" + String(occurrence)
+        occurrence += 1
+      }
+      used.insert(candidate)
+      visitor.functions[index].name = candidate
+    }
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     return try JSONSerialization.jsonObject(with: encoder.encode(visitor.functions))

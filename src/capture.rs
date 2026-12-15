@@ -914,22 +914,43 @@ fn capture_files(
         .with_context(|| format!("{rel} at {} is not UTF-8", map.commit))?;
         if map.language == crate::lang::Language::Swift {
             let session = session.context("Swift capture requires a syntax session")?;
-            match split_swift(&original, &edited, ranges, session) {
-                Ok(bodies) => {
-                    for (site_id, body) in bodies {
-                        let site = map.site(site_id).expect("site from the same map");
-                        edits.push(BodyEdit {
-                            site_id,
-                            package: site.package.clone(),
-                            path: site.path.clone(),
-                            fqn: site.fqn.clone(),
-                            line: site.start_line,
-                            original: original[site.body_start_byte..site.body_end_byte].into(),
-                            body,
-                        });
+            let bodies = match split_swift(&original, &edited, ranges, session) {
+                Ok(bodies) => bodies,
+                Err(why) if opts.skip_outside_bodies => {
+                    // Validate the map and scanner before treating candidate failures as dropped edits.
+                    split_swift(&original, &original, ranges, session)
+                        .with_context(|| format!("`{rel}`: cannot validate Swift map"))?;
+                    let (kept, lines) = keep_hunks(&original, &edited, |candidate| {
+                        split_swift(&original, candidate, ranges, session).is_ok()
+                    });
+                    dropped.push(format!(
+                        "`{rel}`: dropped unsafe or outside-body edits at line(s) {} of the edited file: {why:#}",
+                        lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                    ));
+                    match split_swift(&original, &kept, ranges, session) {
+                        Ok(bodies) => bodies,
+                        Err(why) => {
+                            dropped.push(format!("`{rel}`: dropped incompatible edits: {why:#}"));
+                            continue;
+                        }
                     }
                 }
-                Err(why) => problems.push(format!("`{rel}`: {why:#}")),
+                Err(why) => {
+                    problems.push(format!("`{rel}`: {why:#}"));
+                    continue;
+                }
+            };
+            for (site_id, body) in bodies {
+                let site = map.site(site_id).expect("site from the same map");
+                edits.push(BodyEdit {
+                    site_id,
+                    package: site.package.clone(),
+                    path: site.path.clone(),
+                    fqn: site.fqn.clone(),
+                    line: site.start_line,
+                    original: original[site.body_start_byte..site.body_end_byte].into(),
+                    body,
+                });
             }
             continue;
         }
@@ -1118,6 +1139,16 @@ fn keep_body_hunks_for(
     ranges: &[BodyRange],
     language: crate::lang::Language,
 ) -> (String, Vec<usize>) {
+    keep_hunks(original, edited, |candidate| {
+        split_nested_for(original, candidate, ranges, language).is_ok()
+    })
+}
+
+fn keep_hunks(
+    original: &str,
+    edited: &str,
+    mut accepts: impl FnMut(&str) -> bool,
+) -> (String, Vec<usize>) {
     let hunks = crate::linediff::diff(
         &crate::linediff::lines(original),
         &crate::linediff::lines(edited),
@@ -1126,7 +1157,7 @@ fn keep_body_hunks_for(
     let mut dropped = Vec::new();
     for i in 0..hunks.len() {
         let alone = crate::linediff::apply(original, edited, &hunks, &[i]);
-        if split_nested_for(original, &alone, ranges, language).is_ok() {
+        if accepts(&alone) {
             kept.push(i);
         } else {
             dropped.push(hunks[i].b.start + 1);
@@ -1624,5 +1655,142 @@ mod swift_capture_tests {
             session.path()
         )
         .is_err());
+    }
+    #[test]
+    fn skip_outside_swift_keeps_other_files_and_safe_body_hunks() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let sources = [
+            (
+                "a.swift",
+                "// header\nfunc a() -> Int {\n    return 1\n}\n",
+                "// changed\nfunc a() -> Int {\n    return 2\n}\n",
+            ),
+            (
+                "b.swift",
+                "func b() -> Int {\n    return 1\n}\n",
+                "func b() -> Int {\n    return 2\n}\n",
+            ),
+            (
+                "c.swift",
+                "func c() -> Int {\n    return 1\n}\n",
+                "func c() -> Int {\n    return (\n}\n",
+            ),
+        ];
+        for (path, original, _) in sources {
+            std::fs::write(root.join(path), original).unwrap();
+        }
+        git(&["add", "a.swift", "b.swift", "c.swift"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        let commit = crate::worktree::head(root).unwrap();
+        let session = tempfile::tempdir().unwrap();
+        let sites = sources
+            .iter()
+            .enumerate()
+            .map(|(i, (path, original, _))| {
+                let functions = crate::lang::swift::syntax::scan(session.path(), original).unwrap();
+                let f = &functions[0];
+                crate::sitemap::MapSite {
+                    site_id: i as u32 + 1,
+                    salt: 0,
+                    package: "p".into(),
+                    path: (*path).into(),
+                    fqn: f.name.clone(),
+                    fn_start_byte: f.start_byte,
+                    body_start_byte: f.body_start_byte,
+                    body_end_byte: f.body_end_byte,
+                    start_line: f.start_line,
+                    end_line: f.end_line,
+                    opaque_return: false,
+                    trait_impl: false,
+                    scaffolding: None,
+                }
+            })
+            .collect();
+        let map = SiteMap {
+            language: crate::lang::Language::Swift,
+            go_provenance: None,
+            swift_fingerprint: Some("test".into()),
+            go_runtime_targets: Vec::new(),
+            mutation_target: Default::default(),
+            cargo_features: Default::default(),
+            cargo_profile: Default::default(),
+            version: crate::sitemap::MAP_VERSION,
+            map_id: "test".into(),
+            commit,
+            prefix: "".into(),
+            repo_root: root.into(),
+            target: "".into(),
+            files: BTreeMap::new(),
+            sites,
+            test_lines: Default::default(),
+            dropped: vec![],
+            crate_roots: BTreeMap::new(),
+            test_packages: vec![],
+            build_env: BTreeMap::new(),
+            tests: vec![],
+            hits: BTreeMap::new(),
+            cpu_secs_by_test: BTreeMap::new(),
+            not_green: vec![],
+            baseline_failures: vec![],
+            skipped_tests: vec![],
+            not_green_output: BTreeMap::new(),
+            property_tests: Default::default(),
+            worker: "".into(),
+            run_dir: "".into(),
+            map_secs: 0.0,
+        };
+        let files = sources
+            .iter()
+            .map(|(path, _, edited)| ((*path).into(), (*edited).into()))
+            .collect();
+        let result = capture_files(
+            &map,
+            root,
+            files,
+            vec![],
+            CaptureOptions {
+                skip_outside_bodies: true,
+            },
+            Some(session.path()),
+        )
+        .unwrap();
+        assert!(result.problems.is_empty());
+        assert_eq!(result.mutants.len(), 2);
+        assert!(result
+            .mutants
+            .iter()
+            .all(|m| m.edits[0].body.contains("return 2")));
+        assert_eq!(result.dropped.len(), 2);
+        assert!(result.dropped.iter().any(|d| d.contains("a.swift")));
+        assert!(result.dropped.iter().any(|d| d.contains("c.swift")));
     }
 }
