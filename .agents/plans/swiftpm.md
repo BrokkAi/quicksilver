@@ -20,6 +20,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 03:54Z) Verified termination of a separate XCTest process that ignored interrupts on macOS.
 - [x] (2026-12-15 04:05Z) Checked pinned SwiftPM dependencies, staged resources, source locations, custom targets, configured toolchain selection and simulated Linux process handling.
 - [x] (2026-12-15 04:16Z) Validated the controlled Swift environment, timeout changes, explicit source columns and partially tracked frameworks.
+- [x] (2026-12-15 04:22Z) Verified slow baseline timing, directory boundaries, untracked worker inputs and Linux XCTest diagnostics in library tests.
 
 ## Surprises & Discoveries
 
@@ -100,7 +101,7 @@ Repeat map on a clean commit and build after editing a function in the user's ch
 
 The following summaries are from the first complete smoke runs and checks. For the Go environment test on this host use a temporary Go installation on PATH and TMPDIR=/private/tmp. The camera tests depend on an optional external data set.
 
-    cargo test --locked --lib       261 passed, 2 ignored
+    cargo test --locked --lib       265 passed, 2 ignored
     cargo test --locked --test swift       1 passed
     AutocullAppleKit       92 sites, 23 tests, 2 skipped
     AutocullUI             33 sites, 13 tests
@@ -110,6 +111,8 @@ With run --limit 1 the UI suite caught a FinishConfirmationGate.permits replacem
 The ImagePrefetchStore.setEpoch replacement triggered a precondition failure in XCTest. SwiftPM returned exit code 1 and reported signal 5 for the selected test. Quicksilver classified the crash as caught and confirmed a pass with the mutation inactive. A separate XCTest that ignored SIGINT and SIGTERM exited after the timeout fallback. The probe verified that the test PID was gone.
 
 The final ImagePrefetchStore run caught setEpoch by crash and setVisible by timeout. The latter used 6.80 seconds of CPU against a baseline of 1.18 seconds. No XCTest process from this worktree remained. All 51 test sandboxes were removed. No test entered cancelWaiter.
+
+After controlling the process environment, AutocullUI also passed with its framework and generated binding behind ignored symlinks in an isolated clone. The test for unavailable Trash caught the selected mutation. Quicksilver removed all 29 test sandboxes.
 
 An isolated SwiftPM package with an external file URL and no committed lockfile resolved version 1.0.0 during map. After tagging 1.0.1 in the dependency, the edited generation retained the 1.0.0 revision. Its test failed twice with the edit active and passed without it. The Linux timeout fallback was checked against a simulated proc filesystem on macOS. A native Linux run remains unverified.
 
@@ -133,3 +136,5 @@ Updated 2026-12-15 with macOS timeout recovery and the confirmed AppleKit crash 
 Updated 2026-12-15 to record dependency pinning and the second review checks.
 
 Updated 2026-12-15 after the design check-in. The Swift CLI fixture confirmed that the manifest and tests received configured variables while unrelated inherited variables stayed out. Changing the timeout floor invalidated saved results. An edited test retry rejected a modified Package.resolved. A separate local xcframework fixture failed before the fix because libNative.a was ignored. After the fix its staged library had the same SHA-256 as the source, and the test caught the mutation.
+
+Updated 2026-12-15 after review of saved worker inputs and baseline timing. Include untracked fixtures in the receipt, count directory children in the artifact hash and retain the maximum observed wall time and CPU time independently. Verify Linux XCTest diagnostics with example output on macOS.

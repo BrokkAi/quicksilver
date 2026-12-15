@@ -651,7 +651,13 @@ fn swift_test_crash(name: &str, exit: ExitStatus, output: &str) -> Option<i32> {
                     .or_else(|| line.strip_prefix(&corelibs))
             })
             .collect();
-        if events.len() != 1 || events[0] != "started." {
+        let started = |event: &str| {
+            event == "started."
+                || event
+                    .strip_prefix("started at ")
+                    .is_some_and(|time| !time.trim().is_empty())
+        };
+        if events.len() != 1 || !started(events[0]) {
             return None;
         }
     } else {
@@ -675,23 +681,66 @@ fn swift_test_crash(name: &str, exit: ExitStatus, output: &str) -> Option<i32> {
             return None;
         }
     }
-    let mut signals = output.lines().filter_map(|line| {
-        let process = line.strip_prefix("error: Process '")?;
-        let (command, number) = process.rsplit_once("' exited with unexpected signal code ")?;
-        let runner = if xctest {
-            command.contains("/xctest -XCTest ") && command.contains(&format!("-XCTest {name} "))
+    let mut signal = None;
+    for line in output.lines() {
+        let bare_prefix = "error: Exited with unexpected signal code ";
+        let process_prefix = "error: Process '";
+        let number = if let Some(number) = line.strip_prefix(bare_prefix) {
+            // Older SwiftPM versions omit the runner. Restrict this form to
+            // one corelibs XCTest start and no other test process starts.
+            if !xctest {
+                return None;
+            }
+            let (class, method) = name.split_once('/')?;
+            let suite = class.rsplit('.').next()?;
+            let corelibs = format!("Test Case '{suite}.{method}' started at ");
+            let mut starts = output.lines().filter(|line| {
+                (line.starts_with("Test Case '")
+                    && (line.contains("' started at ") || line.ends_with("' started.")))
+                    || (line.starts_with("◇ Test ")
+                        && line.ends_with(" started.")
+                        && *line != "◇ Test run started."
+                        && !line.starts_with("◇ Test case "))
+            });
+            if !starts
+                .next()
+                .is_some_and(|line| line.starts_with(&corelibs))
+                || starts.next().is_some()
+            {
+                return None;
+            }
+            number
+        } else if let Some(process) = line.strip_prefix(process_prefix) {
+            let (command, number) = process.rsplit_once("' exited with unexpected signal code ")?;
+            let runner = if xctest {
+                let apple = command.contains("/xctest -XCTest ")
+                    && command.contains(&format!("-XCTest {name} "));
+                // Non-Darwin SwiftPM executes the .xctest bundle directly,
+                // followed by one exact XCTest specifier.
+                let linux = command
+                    .strip_suffix(&format!(" {name}"))
+                    .is_some_and(|path| path.starts_with('/') && path.ends_with(".xctest"));
+                apple || linux
+            } else {
+                command.contains("/swiftpm-testing-helper ")
+                    && command.contains("--testing-library swift-testing")
+            };
+            if !runner {
+                return None;
+            }
+            number
         } else {
-            command.contains("/swiftpm-testing-helper ")
-                && command.contains("--testing-library swift-testing")
+            continue;
         };
-        let signal = number.parse::<i32>().ok()?;
-        (runner && (1..=127).contains(&signal)).then_some(signal)
-    });
-    let signal = signals.next()?;
-    if signals.next().is_some() {
-        return None;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let parsed = number.parse::<i32>().ok()?;
+        if !(1..=127).contains(&parsed) || signal.replace(parsed).is_some() {
+            return None;
+        }
     }
-    Some(signal)
+    signal
 }
 
 /// Run a single Go test with framed output and bounded diagnostics.
@@ -1737,6 +1786,39 @@ mod swift_result_tests {
         );
         assert_eq!(classify_swift_result(name, status(1), &format!("{started}Test Case '-[ProbeTests.LegacyTests testFatalCrash]' passed (0.01 seconds).\n{signal}")), RunStatus::HarnessFault);
     }
+    #[test]
+    fn linux_xctest_crashes_require_matching_started_test_and_runner() {
+        let name = "Pkg.ExampleTests/testExample";
+        let suite = "Test Suite 'ExamplePackageTests.xctest' started at 2025-01-01 12:00:00.000\n";
+        let started = "Test Case 'ExampleTests.testExample' started at 2025-01-01 12:00:00.001\n";
+        let process = "error: Process '/tmp/build path/ExamplePackageTests.xctest Pkg.ExampleTests/testExample' exited with unexpected signal code 4\n";
+        let bare = "error: Exited with unexpected signal code 4\n";
+        let crash = RunStatus::Error {
+            code: None,
+            signal: Some(4),
+        };
+        assert_eq!(
+            classify_swift_result(name, status(1), &format!("{suite}{started}{process}")),
+            crash
+        );
+        assert_eq!(
+            classify_swift_result(name, status(1), &format!("{started}{bare}")),
+            crash
+        );
+        for bad in [
+            format!("{suite}{process}"),
+            format!("{suite}{started}{}", process.replace("testExample'", "testOther'")),
+            format!("{suite}{started}{}", process.replace("ExamplePackageTests.xctest", "not-a-test-binary")),
+            format!("{suite}{started}{}", process.replace("signal code 4", "signal code 0")),
+            format!("{suite}{started}{}", process.replace("signal code 4", "signal code 4 junk")),
+            format!("{suite}{started}{process}{bare}"),
+            format!("{suite}{started}Test Case 'ExampleTests.testExample' passed (0.01 seconds).\n{process}"),
+            format!("{started}Test Case 'OtherTests.testOther' started at 2025-01-01 12:00:00.002\n{bare}"),
+            format!("{started}◇ Test other() started.\n{bare}"),
+            format!("{started}__qs_rt_fatal:bad recording\n{bare}"),
+        ] { assert_eq!(classify_swift_result(name, status(1), &bad), RunStatus::HarnessFault, "{bad}"); }
+    }
+
     #[test]
     fn swift_testing_crash_with_display_name_requires_runner_and_no_terminal() {
         let name = "ProbeTests.modernFatalCrash()";

@@ -305,6 +305,19 @@ pub(crate) fn compile(
     Ok(recording)
 }
 
+// Neither the recording timeout nor the runaway CPU threshold should shrink
+// because the last successful sample happened to be the fastest one.
+fn retain_slowest(tests: &mut [TestInfo], sample: &SiteRecording) {
+    for test in tests {
+        if let Some(secs) = sample.recorded_secs(test) {
+            test.duration_secs = test.duration_secs.max(secs);
+        }
+        if let Some(cpu) = sample.recorded_cpu_secs(test) {
+            test.cpu_secs = Some(test.cpu_secs.unwrap_or_default().max(cpu));
+        }
+    }
+}
+
 fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Result<()> {
     eprintln!("checking Swift baseline in {}", map.worker.display());
     map.tests = test_run::build_and_list(cfg, &map.worker, &map.run_dir)?;
@@ -314,11 +327,7 @@ fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Re
     for _ in 0..cfg.baseline_runs.max(1) {
         let baseline =
             green(cfg, &map.worker, &map.run_dir, &map.tests).context("Swift baseline failed")?;
-        for test in &mut map.tests {
-            if let Some(secs) = baseline.recorded_secs(test) {
-                test.duration_secs = secs;
-            }
-        }
+        retain_slowest(&mut map.tests, &baseline);
         ensure!(
             skipped.as_ref().is_none_or(|ids| *ids == baseline.skipped),
             "Swift skipped a different set of tests between baseline runs"
@@ -335,13 +344,12 @@ fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Re
         map.tests.len()
     );
     let recording = compile(cfg, map, &map.worker, &map.run_dir, arms)?;
-    for test in &mut map.tests {
-        if let Some(secs) = recording.recorded_secs(test) {
-            test.duration_secs = secs;
-        }
-        test.cpu_secs = recording.recorded_cpu_secs(test);
-    }
-    map.cpu_secs_by_test = recording.cpu_secs_by_test.into_iter().collect();
+    retain_slowest(&mut map.tests, &recording);
+    map.cpu_secs_by_test = map
+        .tests
+        .iter()
+        .filter_map(|test| Some((test.id.clone(), test.cpu_secs?)))
+        .collect();
     map.hits = recording
         .sites_by_test
         .into_iter()
@@ -357,4 +365,32 @@ pub(crate) fn build_map(cfg: &Config) -> Result<SiteMap> {
     map.map_secs = started.elapsed().as_secs_f64();
     map.save(&cfg.paths())?;
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swift_budgets_keep_the_slowest_green_samples() {
+        let mut tests = [TestInfo {
+            id: "id".into(),
+            name: "test".into(),
+            package: String::new(),
+            binary_id: String::new(),
+            binary_name: String::new(),
+            binary_rel: String::new(),
+            cwd_rel: String::new(),
+            duration_secs: 0.001,
+            cpu_secs: None,
+        }];
+        for (wall, cpu) in [(30.0, 0.1), (4.0, 2.0), (1.0, 0.5)] {
+            let mut sample = SiteRecording::default();
+            sample.secs_by_test.insert("id".into(), wall);
+            sample.cpu_secs_by_test.insert("id".into(), cpu);
+            retain_slowest(&mut tests, &sample);
+        }
+        assert_eq!(tests[0].duration_secs, 30.0);
+        assert_eq!(tests[0].cpu_secs, Some(2.0));
+    }
 }

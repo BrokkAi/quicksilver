@@ -44,7 +44,7 @@ fn relative(base: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 // Hash the completed snapshot, rejecting symlinks outside the worker tree.
-fn artifact(src: &Path, root: &Path, hash: &mut Sha256, depth: usize) -> Result<()> {
+pub(super) fn artifact(src: &Path, root: &Path, hash: &mut Sha256, depth: usize) -> Result<()> {
     if depth > 64 {
         bail!("artifact nesting or symlink cycle: {}", src.display());
     }
@@ -57,6 +57,7 @@ fn artifact(src: &Path, root: &Path, hash: &mut Sha256, depth: usize) -> Result<
     if resolved.is_dir() {
         hash.update(b"directory\0");
         let mut entries = std::fs::read_dir(&resolved)?.collect::<std::io::Result<Vec<_>>>()?;
+        hash.update((entries.len() as u64).to_le_bytes());
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name();
@@ -502,6 +503,23 @@ pub(crate) fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn framework_digest_distinguishes_siblings_from_nested_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir(root.join("A"))?;
+        std::fs::write(root.join("B"), b"library")?;
+        let digest = || -> Result<_> {
+            let mut hash = Sha256::new();
+            artifact(&root, &root, &mut hash, 0)?;
+            Ok(hash.finalize())
+        };
+        let siblings = digest()?;
+        std::fs::rename(root.join("B"), root.join("A/B"))?;
+        assert_ne!(siblings, digest()?);
+        Ok(())
+    }
 
     #[test]
     fn detects_source_control_and_registry_dependencies() {

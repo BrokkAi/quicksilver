@@ -416,6 +416,24 @@ final class FixtureTests: XCTestCase {
         "{}",
         String::from_utf8_lossy(&stale.stderr)
     );
+    // A staged binary must not run against modified worker inputs.
+    let session = map_path.parent().unwrap().parent().unwrap();
+    let state = json(&session.join("state/edited.json"));
+    let generation = state["generation"].as_u64().unwrap();
+    let receipt = json(&session.join(format!(
+        "runs/edited/gen-{generation}/swift-generation.json"
+    )));
+    let worker = Path::new(receipt["worker"].as_str().unwrap());
+    let untracked = worker.join("fixture-untracked.txt");
+    fs::write(&untracked, "changed input").unwrap();
+    let tampered = run(&["test"]);
+    assert!(!tampered.status.success(), "test accepted a changed worker");
+    assert!(
+        String::from_utf8_lossy(&tampered.stderr).contains("Swift generation worker changed"),
+        "{}",
+        String::from_utf8_lossy(&tampered.stderr)
+    );
+    fs::remove_file(untracked).unwrap();
     let edited_report = tmp.path().join("edited.json");
     must(&["--json", edited_report.to_str().unwrap(), "test"]);
     let edited = json(&edited_report);

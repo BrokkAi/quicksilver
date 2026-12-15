@@ -133,8 +133,9 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
 
 fn swift_worker_diff_hash(worker: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
+    let root = crate::worktree::repo_of(worker)?.toplevel.canonicalize()?;
     let output = std::process::Command::new("git")
-        .current_dir(worker)
+        .current_dir(&root)
         .args(["diff", "--binary", "HEAD", "--"])
         .output()
         .context("inspect Swift generation worker")?;
@@ -142,7 +143,63 @@ fn swift_worker_diff_hash(worker: &Path) -> Result<String> {
         output.status.success(),
         "cannot inspect Swift generation worker"
     );
-    Ok(crate::util::hex(&Sha256::digest(&output.stdout)))
+    // Do not use --exclude-standard: ignored fixtures are runtime inputs too.
+    let untracked = std::process::Command::new("git")
+        .current_dir(&root)
+        .args([
+            "ls-files",
+            "--others",
+            "-z",
+            "--exclude=.build/",
+            "--exclude=.quicksilver/",
+        ])
+        .output()
+        .context("list Swift generation worker inputs")?;
+    anyhow::ensure!(
+        untracked.status.success(),
+        "cannot list Swift generation worker inputs"
+    );
+    let mut names: Vec<_> = untracked
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(b"swift-worker-inputs-v2\0");
+    hash.update((output.stdout.len() as u64).to_le_bytes());
+    hash.update(output.stdout);
+    for raw in names {
+        let name = std::str::from_utf8(raw).context("non-UTF8 Swift worker input path")?;
+        let path = root.join(name.trim_end_matches('/'));
+        let metadata = std::fs::symlink_metadata(&path)?;
+        // Git reports nested repositories as directory entries. They are a
+        // separate source tree, not files to scan here.
+        if metadata.file_type().is_dir() {
+            continue;
+        }
+        hash.update((raw.len() as u64).to_le_bytes());
+        hash.update(raw);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111
+        };
+        #[cfg(not(unix))]
+        let mode = 0u32;
+        hash.update(mode.to_le_bytes());
+        if metadata.file_type().is_symlink() {
+            hash.update(b"link\0");
+            let target = std::fs::read_link(&path)?;
+            let target = target.as_os_str().as_encoded_bytes();
+            hash.update((target.len() as u64).to_le_bytes());
+            hash.update(target);
+        } else {
+            hash.update(b"file\0");
+        }
+        super::package::artifact(&path, &root, &mut hash, 0)?;
+    }
+    Ok(crate::util::hex(&hash.finalize()))
 }
 
 pub(crate) fn validate_generation(
@@ -288,6 +345,58 @@ pub(crate) fn build(
 mod tests {
     use super::*;
     use crate::exec::test::{BinariesManifest, ManifestTest};
+
+    #[test]
+    fn swift_worker_hash_tracks_untracked_and_ignored_fixtures() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let git = |args: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        std::fs::write(root.join(".gitignore"), "*.json\n")?;
+        std::fs::write(root.join("tracked"), "base")?;
+        git(&["add", ".gitignore", "tracked"])?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ])?;
+        let package = root.join("packages/app");
+        let sibling = root.join("packages/dependency");
+        std::fs::create_dir_all(&package)?;
+        std::fs::create_dir_all(&sibling)?;
+        let before = swift_worker_diff_hash(&package)?;
+        std::fs::write(package.join("Foo.json"), "fixture")?;
+        let added = swift_worker_diff_hash(&package)?;
+        assert_ne!(before, added);
+        std::fs::write(package.join("Foo.json"), "changed")?;
+        assert_ne!(added, swift_worker_diff_hash(&package)?);
+        std::fs::remove_file(package.join("Foo.json"))?;
+        assert_eq!(before, swift_worker_diff_hash(&package)?);
+        std::fs::write(sibling.join("fixture.txt"), "sibling")?;
+        assert_ne!(before, swift_worker_diff_hash(&package)?);
+        let with_sibling = swift_worker_diff_hash(&package)?;
+        std::fs::create_dir_all(package.join(".build"))?;
+        std::fs::write(package.join(".build/cache"), "generated")?;
+        std::fs::create_dir_all(root.join(".quicksilver"))?;
+        std::fs::write(root.join(".quicksilver/state"), "generated")?;
+        assert_eq!(with_sibling, swift_worker_diff_hash(&package)?);
+        Ok(())
+    }
 
     #[test]
     fn swift_resource_bundles_detect_changes_and_removal() -> Result<()> {
