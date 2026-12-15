@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub fn repo_root_from_cli(manifest: &Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = manifest {
-        if ["Cargo.toml", "go.mod", "go.work"]
+        if ["Cargo.toml", "go.mod", "go.work", "Package.swift"]
             .iter()
             .any(|name| p.ends_with(name))
         {

@@ -1,0 +1,232 @@
+//! Edited Swift generations and validation of their staged artifacts.
+use crate::capture::EditedMutant;
+use crate::config::Config;
+use crate::exec::edited::{generation_dir, BuildReport, State, Status};
+use crate::schema::qs_mutants_env;
+use crate::sitemap::SiteMap;
+use crate::types::Paths;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+// Swift builds in a separate worktree for each generation. The receipt ties
+// the staged binaries and their working directory to the map and generation.
+#[derive(Serialize, Deserialize)]
+struct SwiftGeneration {
+    map_id: String,
+    commit: String,
+    generation: u32,
+    worker: PathBuf,
+    manifest_sha256: String,
+    worker_diff_sha256: String,
+    binaries: BTreeMap<String, String>,
+}
+
+fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
+    fn collect(root: &Path, path: &Path, hashes: &mut BTreeMap<String, String>) -> Result<()> {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(root, &path, hashes)?;
+            } else if kind.is_file() {
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    entry.metadata()?.permissions().mode() & 0o111 != 0
+                };
+                #[cfg(not(unix))]
+                let executable = false;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if executable
+                    || name.ends_with(".so")
+                    || name.ends_with(".dylib")
+                    || name.ends_with(".xctest")
+                {
+                    let relative = path.strip_prefix(root)?.to_string_lossy().into_owned();
+                    hashes.insert(relative, crate::util::sha256_file(&path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+    let manifest: crate::exec::test::BinariesManifest =
+        serde_json::from_slice(&std::fs::read(run_dir.join("manifest.json"))?)?;
+    anyhow::ensure!(
+        manifest.language == crate::lang::Language::Swift,
+        "generation manifest is not Swift"
+    );
+    let mut binaries = BTreeMap::new();
+    let names: BTreeSet<_> = manifest.tests.iter().map(|test| &test.binary).collect();
+    for name in names {
+        let binary = run_dir.join(name);
+        if binary.is_dir() {
+            collect(run_dir, &binary, &mut binaries)?;
+        } else {
+            let hash = crate::util::sha256_file(&binary)
+                .with_context(|| format!("missing Swift test binary {}", binary.display()))?;
+            binaries.insert(name.clone(), hash);
+        }
+    }
+    anyhow::ensure!(
+        manifest.tests.is_empty() || !binaries.is_empty(),
+        "Swift test artifacts are missing"
+    );
+    Ok(binaries)
+}
+
+fn swift_worker_diff_hash(worker: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let output = std::process::Command::new("git")
+        .current_dir(worker)
+        .args(["diff", "--binary", "HEAD", "--"])
+        .output()
+        .context("inspect Swift generation worker")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot inspect Swift generation worker"
+    );
+    Ok(crate::util::hex(&Sha256::digest(&output.stdout)))
+}
+
+pub(crate) fn validate_generation(
+    cfg: &Config,
+    map: &SiteMap,
+    run_dir: &Path,
+    generation: u32,
+) -> Result<PathBuf> {
+    let receipt: SwiftGeneration = serde_json::from_slice(
+        &std::fs::read(run_dir.join("swift-generation.json"))
+            .context("missing Swift generation receipt; run `quicksilver build --rebuild`")?,
+    )?;
+    anyhow::ensure!(
+        receipt.map_id == map.map_id
+            && receipt.commit == map.commit
+            && receipt.generation == generation,
+        "Swift generation does not match the map; run `quicksilver build --rebuild`"
+    );
+    anyhow::ensure!(receipt.worker.is_dir() && crate::worktree::head(&receipt.worker)? == map.commit,
+        "Swift generation worker is missing or at a different commit; run `quicksilver build --rebuild`");
+    super::verify(cfg, map, &receipt.worker)?;
+    anyhow::ensure!(
+        swift_worker_diff_hash(&receipt.worker)? == receipt.worker_diff_sha256,
+        "Swift generation worker changed; run `quicksilver build --rebuild`"
+    );
+    anyhow::ensure!(
+        crate::util::sha256_file(&run_dir.join("manifest.json"))? == receipt.manifest_sha256
+            && swift_binary_hashes(run_dir)? == receipt.binaries,
+        "Swift generation binaries changed; run `quicksilver build --rebuild`"
+    );
+    Ok(receipt.worker)
+}
+
+pub(crate) fn build(
+    cfg: &Config,
+    paths: &Paths,
+    map: &SiteMap,
+    state: &mut State,
+    set: &[EditedMutant],
+    report: &mut BuildReport,
+) -> Result<()> {
+    anyhow::ensure!(
+        crate::worktree::head(&cfg.repo_root)? == map.commit,
+        "Swift map is not for HEAD; run `quicksilver map` again"
+    );
+    let generation = state
+        .generation
+        .checked_add(1)
+        .context("Swift generation overflow")?;
+    let run_dir = generation_dir(paths, generation);
+    let mut next_index = BTreeMap::<u32, u32>::new();
+    let mut activation = BTreeMap::<String, Vec<(u32, u32)>>::new();
+    for mutant in set {
+        let mut seen = BTreeSet::new();
+        for edit in &mutant.edits {
+            anyhow::ensure!(
+                map.site(edit.site_id).is_some() && seen.insert(edit.site_id),
+                "mutant {} has an unknown or repeated Swift site",
+                mutant.id
+            );
+            let index = next_index.entry(edit.site_id).or_default();
+            activation
+                .entry(mutant.id.clone())
+                .or_default()
+                .push((edit.site_id, *index));
+            *index = index.checked_add(1).context("too many Swift variants")?;
+        }
+    }
+    let mut arms = Vec::new();
+    for mutant in set {
+        let active = qs_mutants_env(
+            activation
+                .get(&mutant.id)
+                .context("Swift mutant has no edits")?,
+        )
+        .1;
+        for edit in &mutant.edits {
+            arms.push((edit.site_id, active.clone(), edit.body.clone()));
+        }
+    }
+    // A failed or interrupted attempt must never leave an old Built status
+    // pointing to a worker that a retry may replace.
+    for record in &mut state.records {
+        if activation.contains_key(&record.mutant.id) {
+            record.status = Status::Pending;
+        }
+    }
+    state.save(paths)?;
+    if run_dir.exists() {
+        std::fs::remove_dir_all(&run_dir)?;
+    }
+    // Independent scratch sessions may share a repository's worktree root.
+    // Include the state directory in the worker name so their generations
+    // cannot reset each other's source trees.
+    let scratch = crate::util::sha256_bytes(paths.state.as_os_str().as_encoded_bytes());
+    let worker_name = |number| format!("edited-{}-{number}", &scratch[..16]);
+    let worker = super::worker(cfg, &worker_name(generation), &map.commit)?;
+    super::verify(cfg, map, &worker)?;
+    super::compile(cfg, map, &worker, &run_dir, &arms)?;
+    let receipt = SwiftGeneration {
+        map_id: map.map_id.clone(),
+        commit: map.commit.clone(),
+        generation,
+        worker_diff_sha256: swift_worker_diff_hash(&worker)?,
+        worker,
+        manifest_sha256: crate::util::sha256_file(&run_dir.join("manifest.json"))?,
+        binaries: swift_binary_hashes(&run_dir)?,
+    };
+    crate::util::write_atomic(
+        &run_dir.join("swift-generation.json"),
+        serde_json::to_vec_pretty(&receipt)?,
+    )?;
+    for record in &mut state.records {
+        if let Some(active) = activation.remove(&record.mutant.id) {
+            record.status = Status::Built {
+                generation,
+                activation: active,
+                direct: false,
+            };
+            report
+                .results
+                .push((record.mutant.clone(), record.status.clone()));
+        }
+    }
+    state.generation = generation;
+    state.save(paths)?;
+    // Only the current generation can be re-tested. Reclaim its predecessor
+    // after publishing the new receipt and state.
+    if generation > 1 {
+        let previous = generation - 1;
+        let _ = std::fs::remove_dir_all(generation_dir(paths, previous));
+        if let Ok(repo) = crate::worktree::repo_of(&cfg.repo_root) {
+            let old_worker = paths.workers.join(worker_name(previous));
+            crate::worktree::remove_for(&repo, &old_worker, false);
+        }
+    }
+    report.generation = generation;
+    report.builds = 1;
+    Ok(())
+}

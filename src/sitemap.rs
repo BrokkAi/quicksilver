@@ -52,6 +52,8 @@ pub struct SiteMap {
     pub language: crate::lang::Language,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_provenance: Option<crate::lang::GoProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swift_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_runtime_targets: Vec<crate::lang::GoRuntimeTarget>,
     #[serde(default)]
@@ -105,8 +107,7 @@ pub struct SiteMap {
     /// Tolerated failures of the original suite, excluded before recording.
     #[serde(default)]
     pub baseline_failures: Vec<crate::types::BaselineFailure>,
-    /// Tests `[map] skip-tests` left out: never run, so neither green nor
-    /// not green.
+    /// Tests excluded by configuration or explicitly skipped by Swift.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_tests: Vec<String>,
     /// The end of each not-green test's output (stdout, then stderr).
@@ -174,6 +175,10 @@ impl SiteMap {
             (map.language == crate::lang::Language::Go) == map.go_provenance.is_some(),
             "{}: map language and Go provenance disagree",
             p.display()
+        );
+        anyhow::ensure!(
+            (map.language == crate::lang::Language::Swift) == map.swift_fingerprint.is_some(),
+            "map language and Swift build inputs disagree"
         );
         for target in &map.go_runtime_targets {
             let path = std::path::Path::new(&target.generated_rel_path);
@@ -629,6 +634,13 @@ pub fn sites_from_functions(fns: &[FnDecl]) -> Result<(Vec<MapSite>, Vec<Dropped
 /// (`git ls-files --cached --others --exclude-standard`), keyed by
 /// repository-relative path with forward slashes. `target/` is skipped.
 pub fn tracked_file_hashes(root: &Path) -> Result<BTreeMap<String, String>> {
+    tracked_file_hashes_except(root, |_| false)
+}
+
+pub(crate) fn tracked_file_hashes_except(
+    root: &Path,
+    skip: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>> {
     let out = std::process::Command::new("git")
         .args([
             "-c",
@@ -654,7 +666,7 @@ pub fn tracked_file_hashes(root: &Path) -> Result<BTreeMap<String, String>> {
             continue;
         }
         let rel = String::from_utf8_lossy(rel).into_owned();
-        if rel == "target" || rel.starts_with("target/") {
+        if rel == "target" || rel.starts_with("target/") || skip(&rel) {
             continue;
         }
         let path = root.join(&rel);
@@ -764,6 +776,7 @@ mod tests {
         let map = SiteMap {
             language: Default::default(),
             go_provenance: None,
+            swift_fingerprint: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
@@ -833,6 +846,7 @@ mod tests {
         let mut map = SiteMap {
             language: Default::default(),
             go_provenance: None,
+            swift_fingerprint: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),

@@ -154,8 +154,11 @@ fn status_at(
         commit,
         cache,
         edit,
-        crate::lang::Language::Rust,
-        None,
+        crate::locate::LanguageLocator {
+            language: crate::lang::Language::Rust,
+            helper: None,
+            session: None,
+        },
     )
 }
 
@@ -165,15 +168,15 @@ fn status_at_for(
     commit: &str,
     cache: &mut FileCache,
     edit: &crate::capture::BodyEdit,
-    language: crate::lang::Language,
-    helper: Option<&crate::lang::go::helper::GoHelper>,
+    locator: crate::locate::LanguageLocator<'_>,
 ) -> AtStatus {
     let key = format!("{}{}", prefix, edit.path);
     let file = cache.entry(key.clone()).or_insert_with(|| {
         match crate::worktree::show(root, commit, &key) {
             Err(_) => Some((String::new(), vec![])),
             Ok(bytes) => String::from_utf8(bytes).ok().and_then(|src| {
-                crate::locate::functions_for(&src, language, helper)
+                locator
+                    .functions(&src)
                     .ok()
                     .map(|functions| (src, functions))
             }),
@@ -184,9 +187,11 @@ fn status_at_for(
     };
     let matches: Vec<_> = functions
         .iter()
-        .filter(|f| f.matches_for(&edit.fqn, language))
+        .filter(|f| f.matches_for(&edit.fqn, locator.language))
         .collect();
-    if matches.is_empty() {
+    if locator.language == crate::lang::Language::Swift && matches.len() > 1 {
+        AtStatus::Unknown
+    } else if matches.is_empty() {
         AtStatus::Gone
     } else if matches
         .iter()
@@ -206,7 +211,19 @@ pub fn collect(
     packages: &[String],
     files: Option<&globset::GlobSet>,
 ) -> Vec<Survivor> {
-    collect_for(map, state, root, head, packages, files, None)
+    collect_for(
+        map,
+        state,
+        root,
+        head,
+        packages,
+        files,
+        crate::locate::LanguageLocator {
+            language: map.language,
+            helper: None,
+            session: None,
+        },
+    )
 }
 
 fn collect_for(
@@ -216,7 +233,7 @@ fn collect_for(
     head: &str,
     packages: &[String],
     files: Option<&globset::GlobSet>,
-    helper: Option<&crate::lang::go::helper::GoHelper>,
+    locator: crate::locate::LanguageLocator<'_>,
 ) -> Vec<Survivor> {
     let mut cache = BTreeMap::new();
     let mut out = Vec::new();
@@ -264,15 +281,7 @@ fn collect_for(
                 ),
             })
             .collect();
-        let at_status = status_at_for(
-            &map.prefix,
-            root,
-            head,
-            &mut cache,
-            first,
-            map.language,
-            helper,
-        );
+        let at_status = status_at_for(&map.prefix, root, head, &mut cache, first, locator);
         let at_head = match at_status {
             AtStatus::Unchanged | AtStatus::Changed => Some(true),
             AtStatus::Gone => Some(false),
@@ -397,7 +406,11 @@ pub fn run(common: &CommonOpts, args: SurvivorsArgs) -> Result<i32> {
         &head,
         &packages,
         files.as_ref(),
-        helper.as_ref(),
+        crate::locate::LanguageLocator {
+            language: map.language,
+            helper: helper.as_ref(),
+            session: Some(&paths.session),
+        },
     );
     let gone = records
         .iter()

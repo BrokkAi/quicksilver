@@ -70,8 +70,11 @@ pub fn apply(
         mutant,
         commit,
         revert,
-        crate::lang::Language::Rust,
-        None,
+        crate::locate::LanguageLocator {
+            language: crate::lang::Language::Rust,
+            helper: None,
+            session: None,
+        },
     )
 }
 
@@ -81,8 +84,7 @@ fn apply_for(
     mutant: &EditedMutant,
     commit: &str,
     revert: bool,
-    language: crate::lang::Language,
-    helper: Option<&crate::lang::go::helper::GoHelper>,
+    locator: crate::locate::LanguageLocator<'_>,
 ) -> Result<Vec<String>> {
     require_checkout(root, worktree_root)?;
     ensure!(
@@ -106,12 +108,18 @@ fn apply_for(
             );
         }
         let file = files.get_mut(&path).unwrap();
-        let functions =
-            crate::locate::functions_named_for(&file.original, &edit.fqn, language, helper)
-                .with_context(|| format!("parse {}", path.display()))?;
+        let functions = locator
+            .named(&file.original, &edit.fqn)
+            .with_context(|| format!("parse {}", path.display()))?;
         ensure!(
             !functions.is_empty(),
             "{}: no function named {}",
+            edit.path,
+            edit.fqn
+        );
+        ensure!(
+            locator.language != crate::lang::Language::Swift || functions.len() == 1,
+            "{}: ambiguous Swift function {}",
             edit.path,
             edit.fqn
         );
@@ -203,8 +211,7 @@ struct RevertGuard<'a> {
     mutant: &'a EditedMutant,
     commit: &'a str,
     armed: bool,
-    language: crate::lang::Language,
-    helper: Option<&'a crate::lang::go::helper::GoHelper>,
+    locator: crate::locate::LanguageLocator<'a>,
 }
 impl RevertGuard<'_> {
     fn restore(&mut self) -> Result<()> {
@@ -214,8 +221,7 @@ impl RevertGuard<'_> {
             self.mutant,
             self.commit,
             true,
-            self.language,
-            self.helper,
+            self.locator,
         )?;
         self.armed = false;
         for message in messages {
@@ -262,8 +268,11 @@ pub fn prove(
         mutant,
         commit,
         argv,
-        crate::lang::Language::Rust,
-        None,
+        crate::locate::LanguageLocator {
+            language: crate::lang::Language::Rust,
+            helper: None,
+            session: None,
+        },
     )
 }
 
@@ -273,20 +282,18 @@ fn prove_for(
     mutant: &EditedMutant,
     commit: &str,
     argv: &[String],
-    language: crate::lang::Language,
-    helper: Option<&crate::lang::go::helper::GoHelper>,
+    locator: crate::locate::LanguageLocator<'_>,
 ) -> Result<(i32, String)> {
     ensure!(!argv.is_empty(), "prove requires a command after --");
     let stop = crate::engine::install_ctrlc();
-    let messages = apply_for(root, managed, mutant, commit, false, language, helper)?;
+    let messages = apply_for(root, managed, mutant, commit, false, locator)?;
     let mut guard = RevertGuard {
         root,
         managed,
         mutant,
         commit,
         armed: true,
-        language,
-        helper,
+        locator,
     };
     for message in messages {
         println!("{message}");
@@ -341,10 +348,12 @@ pub fn run_apply(common: &CommonOpts, args: ApplyArgs) -> Result<i32> {
     );
     state.mutation_target.require_match(&cfg.mutation_target)?;
     let mutant = resolve_mutant(&state, &args.id)?;
+    if cfg.language == crate::lang::Language::Rust {
+        crate::production::require_physical_target(&cfg, mutant)?;
+    }
     let helper = if cfg.language == crate::lang::Language::Go {
         Some(crate::lang::go::helper::GoHelper::for_config(&cfg)?)
     } else {
-        crate::production::require_physical_target(&cfg, mutant)?;
         None
     };
     for message in apply_for(
@@ -353,8 +362,11 @@ pub fn run_apply(common: &CommonOpts, args: ApplyArgs) -> Result<i32> {
         mutant,
         &state.commit,
         args.revert,
-        cfg.language,
-        helper.as_ref(),
+        crate::locate::LanguageLocator {
+            language: cfg.language,
+            helper: helper.as_ref(),
+            session: Some(&cfg.paths().session),
+        },
     )? {
         println!("{message}");
     }
@@ -375,10 +387,12 @@ pub fn run_prove(common: &CommonOpts, args: ProveArgs) -> Result<i32> {
         state.cargo_profile.require_match(&cfg.cargo_profile)?;
         state.mutation_target.require_match(&cfg.mutation_target)?;
         let mutant = resolve_mutant(&state, &args.id)?;
+        if cfg.language == crate::lang::Language::Rust {
+            crate::production::require_physical_target(&cfg, mutant)?;
+        }
         let helper = if cfg.language == crate::lang::Language::Go {
             Some(crate::lang::go::helper::GoHelper::for_config(&cfg)?)
         } else {
-            crate::production::require_physical_target(&cfg, mutant)?;
             None
         };
         prove_for(
@@ -387,8 +401,11 @@ pub fn run_prove(common: &CommonOpts, args: ProveArgs) -> Result<i32> {
             mutant,
             &state.commit,
             &args.command,
-            cfg.language,
-            helper.as_ref(),
+            crate::locate::LanguageLocator {
+                language: cfg.language,
+                helper: helper.as_ref(),
+                session: Some(&cfg.paths().session),
+            },
         )
     })();
     match result {
@@ -650,8 +667,11 @@ mod tests {
                 mutant: &m,
                 commit: "abc",
                 armed: true,
-                language: crate::lang::Language::Rust,
-                helper: None,
+                locator: crate::locate::LanguageLocator {
+                    language: crate::lang::Language::Rust,
+                    helper: None,
+                    session: None,
+                },
             };
             panic!("command setup panicked");
         });

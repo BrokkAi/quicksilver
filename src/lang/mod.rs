@@ -1,4 +1,5 @@
 pub mod go;
+pub(crate) mod swift;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ pub enum Language {
     #[default]
     Rust,
     Go,
+    Swift,
 }
 
 impl Language {
@@ -115,6 +117,12 @@ pub fn detect_language(
     let rust = project_root.join("Cargo.toml").is_file();
     let go = project_root.join("go.mod").is_file()
         || std::fs::symlink_metadata(project_root.join("go.work")).is_ok();
+    if project_root.join("Package.swift").is_file() {
+        if rust || go {
+            bail!("multiple project manifests including Package.swift exist; select --lang or config language");
+        }
+        return Ok(Language::Swift);
+    }
     match (rust, go) {
         (true, false) => Ok(Language::Rust),
         (false, true) => Ok(Language::Go),
@@ -122,7 +130,7 @@ pub fn detect_language(
             bail!("both Cargo.toml and go.mod or go.work exist; select --lang or config language")
         }
         (false, false) => bail!(
-            "no Cargo.toml, go.mod, or go.work found in {}",
+            "no Cargo.toml, go.mod, go.work, or Package.swift found in {}",
             project_root.display()
         ),
     }
@@ -154,6 +162,10 @@ mod tests {
         std::fs::remove_file(root.join("go.mod")).unwrap();
         std::fs::write(root.join("go.work"), "").unwrap();
         assert_eq!(detect_language(root, None, None).unwrap(), Language::Go);
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+        assert!(detect_language(root, None, None).is_err());
+        std::fs::remove_file(root.join("go.work")).unwrap();
+        assert_eq!(detect_language(root, None, None).unwrap(), Language::Swift);
         assert_eq!(workspace_key(""), "root");
         assert_eq!(
             workspace_key("example/"),

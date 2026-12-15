@@ -7,7 +7,8 @@
 //! each compiled mutant against the tests that entered its sites.
 
 use crate::capture::{
-    capture_checkout, capture_patch, CaptureOptions, CaptureOutcome, EditedMutant,
+    capture_checkout_with_session, capture_patch_with_session, CaptureOptions, CaptureOutcome,
+    EditedMutant,
 };
 use crate::cargo_cmd::{build_tests_captured, BuiltExe};
 use crate::config::Config;
@@ -309,7 +310,8 @@ impl State {
             kept: self.records.len(),
             ..Reconciled::default()
         };
-        if self.language != map.language
+        if (map.language == crate::lang::Language::Swift && self.map_id != map.map_id)
+            || self.language != map.language
             || self.go_provenance != map.go_provenance
             || self.cargo_features != map.cargo_features
             || self.cargo_profile != map.cargo_profile
@@ -390,7 +392,7 @@ struct JournalEntry {
 }
 
 /// Generation run directory: `runs/edited/gen-N`.
-fn generation_dir(paths: &Paths, generation: u32) -> PathBuf {
+pub(crate) fn generation_dir(paths: &Paths, generation: u32) -> PathBuf {
     paths.runs.join("edited").join(format!("gen-{generation}"))
 }
 fn language_generation_dir(
@@ -734,7 +736,7 @@ fn representative(map: &SiteMap, m: &EditedMutant) -> Mutant {
     }
 }
 
-fn all_tests_planned(map_tests: &[TestInfo]) -> PlannedMutant {
+pub(crate) fn all_tests_planned(map_tests: &[TestInfo]) -> PlannedMutant {
     PlannedMutant {
         mutant: Mutant {
             id: "map".into(),
@@ -959,6 +961,7 @@ fn build_map_with_failures(
     let map = SiteMap {
         language: Default::default(),
         go_provenance: None,
+        swift_fingerprint: None,
         go_runtime_targets: Vec::new(),
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
@@ -1313,7 +1316,11 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
     if cfg.language == crate::lang::Language::Go {
         bail!("Go build support is not yet wired");
     }
-    let _target_lease = crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?;
+    let _target_lease = if map.language == crate::lang::Language::Swift {
+        None
+    } else {
+        crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?
+    };
     if !sources.from.is_empty() || sources.rebuild {
         let head = crate::worktree::head(&cfg.repo_root)?;
         anyhow::ensure!(
@@ -1336,11 +1343,18 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
         captures.push((source.display().to_string(), outcome));
     }
     if let Some(checkout) = &sources.checkout {
-        let outcome = capture_checkout(&map, checkout, sources.options)?;
+        let outcome =
+            capture_checkout_with_session(&map, checkout, sources.options, Some(&paths.session))?;
         captures.push((checkout.display().to_string(), outcome));
     }
     for patch in &sources.patches {
-        let outcome = capture_patch(&map, &cfg.repo_root, &patch.patch, sources.options)?;
+        let outcome = capture_patch_with_session(
+            &map,
+            &cfg.repo_root,
+            &patch.patch,
+            sources.options,
+            Some(&paths.session),
+        )?;
         captures.push((patch.patch.display().to_string(), outcome));
     }
     if !cfg.mutation_target.is_default() {
@@ -1472,6 +1486,11 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
         .map(|r| r.mutant.clone())
         .collect();
     if set.is_empty() {
+        report.secs = started.elapsed().as_secs_f64();
+        return Ok(report);
+    }
+    if map.language == crate::lang::Language::Swift {
+        crate::lang::swift::edited::build(cfg, paths, &map, &mut state, &set, &mut report)?;
         report.secs = started.elapsed().as_secs_f64();
         return Ok(report);
     }
@@ -1929,7 +1948,11 @@ fn prepare_again(
             })
             .is_some_and(|manifest| {
                 !manifest.tests.is_empty()
-                    && manifest.tests.iter().all(|t| dir.join(&t.binary).is_file())
+                    && manifest.tests.iter().all(|t| {
+                        let path = dir.join(&t.binary);
+                        path.is_file()
+                            || (manifest.language == crate::lang::Language::Swift && path.is_dir())
+                    })
             })
     };
     let mut changed = 0;
@@ -1999,7 +2022,33 @@ pub fn test(
     map.cargo_features.require_match(&cfg.cargo_features)?;
     map.cargo_profile.require_match(&cfg.cargo_profile)?;
     map.mutation_target.require_match(&cfg.mutation_target)?;
+    if map.language == crate::lang::Language::Swift {
+        crate::lang::swift::check_inputs(cfg, &map)?;
+    }
     let mut state = State::load_for(paths, map.language)?;
+    let swift_worker = if map.language == crate::lang::Language::Swift
+        && state.map_id == map.map_id
+        && state.commit == map.commit
+        && state.records.iter().any(|r| {
+            (only.is_empty() || only.iter().any(|id| r.mutant.id.starts_with(id)))
+                && match &r.status {
+                    Status::Built { generation, .. } => *generation == state.generation,
+                    Status::Tested {
+                        verdict,
+                        built: Some(built),
+                    } => built.generation == state.generation && again_matches(verdict, again),
+                    _ => false,
+                }
+        }) {
+        Some(crate::lang::swift::edited::validate_generation(
+            cfg,
+            &map,
+            &generation_dir(paths, state.generation),
+            state.generation,
+        )?)
+    } else {
+        None
+    };
     if map.language == crate::lang::Language::Go {
         let provenance = map
             .go_provenance
@@ -2036,16 +2085,20 @@ pub fn test(
         }
     }
     let reconciled = state.reconcile(&map);
-    let _target_lease = if map.language == crate::lang::Language::Go {
+    let _target_lease = if matches!(
+        map.language,
+        crate::lang::Language::Go | crate::lang::Language::Swift
+    ) {
         None
     } else {
         crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?
     };
     let again_changed = prepare_again(&mut state, paths, only, again);
-    if state
-        .records
-        .iter()
-        .any(|r| matches!(r.status, Status::Built { .. }))
+    if map.language != crate::lang::Language::Swift
+        && state
+            .records
+            .iter()
+            .any(|r| matches!(r.status, Status::Built { .. }))
     {
         crate::exec::test::validate_children(
             &language_generation_dir(paths, state.generation, map.language),
@@ -2100,6 +2153,11 @@ pub fn test(
             run_dir.display()
         );
     }
+    let test_worker = if map.language == crate::lang::Language::Swift {
+        swift_worker.context("Swift generation worker was not validated")?
+    } else {
+        map.worker.clone()
+    };
     let policy = TestRunPolicy {
         floor: cfg.timeout_floor,
         slowdown: 1.0,
@@ -2130,7 +2188,12 @@ pub fn test(
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let progress = crate::progress::Progress::new("testing", Some(set.len() as u64), cfg.quiet);
     std::thread::scope(|scope| {
-        for _ in 0..cfg.test_jobs.max(1).min(set.len()) {
+        let jobs = if map.language == crate::lang::Language::Swift {
+            1
+        } else {
+            cfg.test_jobs.max(1).min(set.len())
+        };
+        for _ in 0..jobs {
             scope.spawn(|| loop {
                 if stop.load(Ordering::SeqCst) {
                     stopping.call_once(|| {
@@ -2172,7 +2235,7 @@ pub fn test(
                                 &planned,
                                 &direct_dir(paths, generation, &m.id),
                                 Some(&run_dir),
-                                &map.worker,
+                                &test_worker,
                                 &policy,
                                 &env,
                                 false,
@@ -2183,7 +2246,7 @@ pub fn test(
                             run_mutant_tests_observed(
                                 &planned,
                                 &run_dir,
-                                &map.worker,
+                                &test_worker,
                                 &policy,
                                 &env,
                                 false,
@@ -2491,6 +2554,7 @@ mod tests {
         SiteMap {
             language: Default::default(),
             go_provenance: None,
+            swift_fingerprint: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
@@ -2627,6 +2691,20 @@ mod tests {
                 (r.mutant.id.clone(), s)
             })
             .collect()
+    }
+
+    #[test]
+    fn swift_remap_resets_all_retained_results() {
+        let mut map = map_of("old", "c1", &["p"]);
+        map.language = crate::lang::Language::Swift;
+        let mut state = state_for(&map);
+        map.map_id = "new".into();
+        let done = state.reconcile(&map);
+        assert_eq!(done.recompile, 4);
+        assert!(state
+            .records
+            .iter()
+            .all(|r| matches!(r.status, Status::Pending)));
     }
 
     #[test]

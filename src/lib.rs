@@ -97,15 +97,18 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
-    let go_lock = lock_go_workspace(&cfg)?;
-    if go_lock.is_some() {
+    let workspace_lock = lock_workspace(&cfg)?;
+    if cfg.language == lang::Language::Go {
         exec::test::set_test_budgets(&cfg.test_budget);
     } else {
         engine::configure_execution(&cfg)?;
     }
     let paths = cfg.paths();
-    let map = if let Some(lock) = go_lock.as_ref() {
+    let map = if cfg.language == lang::Language::Go {
+        let lock = workspace_lock.as_ref().expect("Go lock");
         lang::go::edited::build_map(&cfg, &paths, lock)?
+    } else if cfg.language == lang::Language::Swift {
+        lang::swift::build_map(&cfg)?
     } else {
         exec::edited::build_map(&cfg, &paths)?
     };
@@ -120,7 +123,12 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         entered.len(),
         map.map_secs
     );
-    if !map.skipped_tests.is_empty() {
+    if !map.skipped_tests.is_empty() && cfg.language == lang::Language::Swift {
+        eprintln!(
+            "{} test(s) skipped by configuration or Swift",
+            map.skipped_tests.len()
+        );
+    } else if !map.skipped_tests.is_empty() {
         eprintln!(
             "{} test(s) left out by [map] skip-tests: not run, not counted as not green",
             map.skipped_tests.len()
@@ -134,7 +142,7 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         "map written to {}",
         sitemap::SiteMap::path(&paths).display()
     );
-    let tool = if cfg.language == lang::Language::Go {
+    let tool = if !cfg.language.uses_mbx() {
         "quicksilver"
     } else {
         "cargo quicksilver"
@@ -155,14 +163,14 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
-    let go_lock = lock_go_workspace(&cfg)?;
-    if go_lock.is_some() {
+    let workspace_lock = lock_workspace(&cfg)?;
+    if cfg.language == lang::Language::Go {
         exec::test::set_test_budgets(&cfg.test_budget);
     } else {
         engine::configure_execution(&cfg)?;
     }
     let paths = cfg.paths();
-    if go_lock.is_none() {
+    if cfg.language != lang::Language::Go {
         paths.ensure()?;
     }
     let sources = exec::edited::CaptureSources {
@@ -183,7 +191,8 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
             None => Default::default(),
         },
     };
-    let report = if let Some(lock) = go_lock.as_ref() {
+    let report = if cfg.language == lang::Language::Go {
+        let lock = workspace_lock.as_ref().expect("Go lock");
         lang::go::edited::build(&cfg, &paths, &sources, lock)?
     } else {
         exec::edited::build(&cfg, &paths, &sources)?
@@ -238,10 +247,10 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         unviable,
         report.generation,
         report.builds,
-        if cfg.language == lang::Language::Go { "Go build" } else { "cargo" },
+        match cfg.language { lang::Language::Go => "Go build", lang::Language::Swift => "SwiftPM", lang::Language::Rust => "cargo" },
         report.secs
     );
-    let tool = if cfg.language == lang::Language::Go {
+    let tool = if !cfg.language.uses_mbx() {
         "quicksilver"
     } else {
         "cargo quicksilver"
@@ -342,6 +351,8 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
         .collect();
     let (no_callers, go_ranked) = if let Some(ws) = &go_ws {
         ws.analyze(&cfg, &map, &shown, &mapped)?
+    } else if map.language == lang::Language::Swift {
+        Default::default()
     } else {
         (
             sitemap::without_callers(&map, &cfg.repo_root, &shown).unwrap_or_else(|err| {
@@ -425,14 +436,14 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
 
 fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli_unconfigured(common, ConfigExtras::default())?;
-    let go_lock = lock_go_workspace(&cfg)?;
-    if go_lock.is_some() {
+    let workspace_lock = lock_workspace(&cfg)?;
+    if cfg.language == lang::Language::Go {
         exec::test::set_test_budgets(&cfg.test_budget);
     } else {
         engine::configure_execution(&cfg)?;
     }
     let paths = cfg.paths();
-    if go_lock.is_none() {
+    if cfg.language != lang::Language::Go {
         paths.ensure()?;
     }
     if let Some(map) = sitemap::SiteMap::load(&paths)? {
@@ -441,7 +452,8 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
             types::baseline_failure_summary(&map.baseline_failures)
         );
     }
-    let results = if let Some(lock) = go_lock.as_ref() {
+    let results = if cfg.language == lang::Language::Go {
+        let lock = workspace_lock.as_ref().expect("Go lock");
         lang::go::edited::test(
             &cfg,
             &paths,
@@ -473,7 +485,7 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     tested.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     if results.is_empty() {
         if tested.is_empty() {
-            let tool = if cfg.language == lang::Language::Go {
+            let tool = if !cfg.language.uses_mbx() {
                 "quicksilver"
             } else {
                 "cargo quicksilver"
@@ -519,12 +531,13 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn lock_go_workspace(cfg: &config::Config) -> Result<Option<worktree::GoWorkspaceLock>> {
-    if cfg.language == lang::Language::Go {
+fn lock_workspace(cfg: &config::Config) -> Result<Option<worktree::WorkspaceLock>> {
+    if !cfg.language.uses_mbx() {
         let repo = worktree::repo_of(&cfg.repo_root)?;
-        Ok(Some(worktree::GoWorkspaceLock::acquire(
+        Ok(Some(worktree::WorkspaceLock::acquire_for(
             &repo,
             &cfg.prefix,
+            cfg.language,
         )?))
     } else {
         Ok(None)
@@ -533,9 +546,9 @@ fn lock_go_workspace(cfg: &config::Config) -> Result<Option<worktree::GoWorkspac
 
 fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli_unconfigured(common, ConfigExtras::default())?;
-    let _go_lock = lock_go_workspace(&cfg)?;
+    let _workspace_lock = lock_workspace(&cfg)?;
     let repo = worktree::repo_of(&cfg.repo_root)?;
-    if cfg.language == lang::Language::Go {
+    if !cfg.language.uses_mbx() {
         let root = worktree::root_for(&repo, cfg.language, &cfg.prefix);
         for tree in worktree::list_ours_in(&repo, &root)? {
             worktree::remove_for(&repo, &tree, false);
@@ -580,7 +593,10 @@ fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
 
 fn cmd_list(common: &cli::CommonOpts) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
-    let mutants = if cfg.language == lang::Language::Go {
+    let mutants = if cfg.language == lang::Language::Swift {
+        let _lock = lock_workspace(&cfg)?;
+        lang::swift::discover(&cfg, "list")?.1
+    } else if cfg.language == lang::Language::Go {
         let repo = worktree::repo_of(&cfg.repo_root)?;
         lang::go::toolchain::warn_nested_modules(
             &repo.toplevel,
@@ -610,8 +626,13 @@ fn cmd_run(common: &cli::CommonOpts, args: cli::RunArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli(common, extras)?;
+    if cfg.language == lang::Language::Swift {
+        anyhow::ensure!(!args.skip_baseline, "Swift requires a green baseline");
+        let _lock = lock_workspace(&cfg)?;
+        return lang::swift::builtin::run(&cfg, args.limit);
+    }
     if cfg.language == lang::Language::Go {
-        let lock = lock_go_workspace(&cfg)?.expect("Go lock");
+        let lock = lock_workspace(&cfg)?.expect("Go lock");
         let prepared = engine::prepare_go(cfg, &lock)?;
         let exec = exec::schema::execute_go(
             &prepared,
@@ -702,8 +723,12 @@ fn cmd_audit_selection(common: &cli::CommonOpts, args: cli::AuditSelectionArgs) 
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli(common, extras)?;
+    anyhow::ensure!(
+        cfg.language != lang::Language::Swift,
+        "audit-selection is unavailable for Swift"
+    );
     if cfg.language == lang::Language::Go {
-        let lock = lock_go_workspace(&cfg)?.expect("Go lock");
+        let lock = lock_workspace(&cfg)?.expect("Go lock");
         let mut prepared = engine::prepare_go(cfg, &lock)?;
         prepared.cfg.resume = false;
         let audit = prepared.paths.session.join("audit");

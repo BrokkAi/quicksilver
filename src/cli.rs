@@ -13,7 +13,7 @@ pub struct Cli {
 #[derive(Args, Debug, Clone)]
 pub struct CommonOpts {
     /// Project language (otherwise detected from the project root).
-    #[arg(long, global = true, value_parser = ["rust", "go"])]
+    #[arg(long, global = true, value_parser = ["rust", "go", "swift"])]
     pub lang: Option<String>,
     #[arg(long, global = true, value_delimiter = ',')]
     pub go_tags: Vec<String>,
@@ -101,7 +101,7 @@ pub struct CommonOpts {
     #[arg(long, global = true, hide = true)]
     pub shard: Option<String>,
 
-    /// Workspace root (directory containing Cargo.toml).
+    /// Project directory or path to Cargo.toml, go.mod or Package.swift.
     #[arg(long, alias = "project-root", global = true)]
     pub manifest_path: Option<PathBuf>,
 

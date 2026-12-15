@@ -12,8 +12,9 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 
 
 - [x] (2026-12-15 03:32Z) Mapped the existing execution flow and found the host SwiftSyntax libraries.
-- [ ] Add package discovery, isolated worktrees, and syntax-aware switches.
-- [ ] Run individual tests, record coverage, execute built-in and edited mutants.
+- [x] (2026-12-15 03:36Z) Added package discovery, isolated worktrees and syntax-aware switches.
+- [x] (2026-12-15 03:38Z) Ran individual tests, recorded coverage and verified built-in and edited mutants on the fixture.
+- [x] (2026-12-15 03:44Z) Fixed conditional compilation and disabled tests after Autocull smoke runs.
 - [ ] Validate with the CLI fixture, real Apple packages and existing Rust checks.
 
 ## Surprises & Discoveries
@@ -21,15 +22,23 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 
 The Swift Testing identifier printed by swift test list can give zero matches with an anchored filter ending immediately after the function name. The tool exits successfully even in that case. Check execution evidence before assigning a verdict.
 
+Autocull uses ignored symbolic links for both the xcframework and generated binding. The worktree needs both inputs. Swift Testing replaces function names with custom display names in terminal messages. The runner checks the one-test summary and terminal status together with the exact filter.
+
+The AppleKit suite conditionally disables two tests when public camera fixtures are absent. AutocullUI selects a single-expression body with #if os(macOS). The renderer must process each branch independently.
+
 ## Decision Log
 
 
 On 2026-12-15 Codex chose a small Swift helper compiled from embedded source using the Swift toolchain's parser. Syntax trees preserve exact UTF-8 body ranges and identify implicit returns. The Rust side retains the existing confirmation, selection and reporting logic. Each manifest gets a separate worktree root so cleaning one package preserves other languages and packages.
 
+On 2026-12-15 Codex chose one SwiftPM scratch directory per generation and sequential filtered launches because SwiftPM locks the directory. Keep the generation worker for later test commands. Hash its staged binaries and tracked changes before reusing results.
+
+On 2026-12-15 Codex decided to record explicit baseline skips without coverage. Any change to the skipped set between baseline and instrumented builds invalidates the comparison.
+
 ## Outcomes & Retrospective
 
 
-Initial probe established that exact filtering needs separate handling for each framework. Validation is pending.
+The first end-to-end run passed. Autocull exposed a display-name mismatch and an explicit-return switch that the renderer treated as an expression. Both now have dedicated regression coverage in tests/swift.rs.
 
 ## Context and Orientation
 
@@ -41,7 +50,7 @@ src/lib.rs dispatches CLI commands. src/lang/mod.rs and src/config.rs resolve th
 
 First add Swift detection and workspace locking. In src/lang/swift/package.rs use SwiftPM metadata to find production source files and relative dependencies in a checkout of HEAD. Copy required ignored local binaries from the source repository. In syntax.rs and helper.swift scan functions with SwiftSyntax and inject switches that record site numbers and select replacement bodies. Verify list returns production functions in the nested fixture.
 
-Next add test_run.rs and integrate with src/exec/test.rs. Build a catalog with swift test list. Launch one filtered test per isolated process, with a dedicated home and temporary directory. Check the original suite and the instrumented suite with all switches off. Record hits in SiteMap. Use the same machinery in builtin.rs for run and edited.rs for build and test. Pin edited builds to the map, commit and package inputs. Test a caught and a surviving edit and verify that test failures repeat with the mutant active and pass without it.
+Next add test_run.rs and integrate with src/exec/test.rs. Build a catalog with swift test list. Launch one filtered test per isolated process, with a dedicated home and temporary directory. Check the original suite and the instrumented suite with all switches off. Record hits in SiteMap. Use the same machinery in src/lang/swift/builtin.rs for run and src/lang/swift/edited.rs for build and test. Pin edited builds to the map, commit and package inputs. Test a caught and a surviving edit and verify that test failures repeat with the mutant active and pass without it.
 
 Finally run real Apple package checks where the package and its local binaries are available and document the supported scope in README.md.
 
@@ -81,3 +90,7 @@ Record representative counts from fixture and project validation here.
 Expose Language::Swift. In src/lang/swift/mod.rs discover returns a SiteMap and built-in Mutant values. record populates per-test hits. compile accepts a slice of site numbers, activation strings and body replacements. The embedded helper reads source over standard input. QS_RECORD_SITES names a file with one decimal site per line and QS_MUTANT names the active replacement. The host swiftc must supply SwiftSyntax and SwiftParser.
 
 Created 2026-12-15 to connect SwiftPM to both mutation workflows.
+
+Updated 2026-12-15 after the first real-package runs to cover explicit returns and display names.
+
+Updated 2026-12-15 to record how conditional code and tests affect coverage and compilation.

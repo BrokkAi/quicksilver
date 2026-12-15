@@ -1,6 +1,6 @@
 # cargo-quicksilver
 
-**Agentic mutation testing for Rust and Go.**
+**Agentic mutation testing for Rust, Go and Swift.**
 
 Quicksilver changes your code on purpose, runs your tests, and reports the
 changes your tests did not notice. Each change is a *mutant*. A mutant that
@@ -76,6 +76,9 @@ For a pure Go project, the installed standalone `quicksilver` binary needs
 git and Go 1.21 or newer on `PATH`; it does not need mbx or cargo-nextest.
 `--go-race` and CGo also need a host C toolchain. Installing quicksilver
 from source with Cargo requires Rust; a prebuilt binary does not.
+
+For Swift packages, use Git and a Swift 6 toolchain with SwiftPM,
+SwiftParser and SwiftSyntax. On macOS, select Xcode's command-line tools.
 
 
 ## Results on real projects
@@ -238,6 +241,22 @@ managed worktrees under `.git/quicksilver-go/<workspace-key>/`, separately
 from Rust's `.git/quicksilver/`. See
 [Go projects in RUNNING.md](RUNNING.md#go-projects) for configuration,
 binary integration tests, workspace rules and Go-specific limits.
+
+## Swift packages
+
+Run `quicksilver` beside a committed `Package.swift`, or select a nested
+package from the root of a mixed repository. For example, to try up to
+five covered mutations and then map the package for hand-written edits, run
+
+```sh
+quicksilver --lang swift --manifest-path apple/Packages/AppKit/Package.swift run --limit 5
+quicksilver --lang swift --manifest-path apple/Packages/AppKit/Package.swift map
+```
+
+Use the same options for `build` after editing function bodies, then for
+`test` and `survivors`. Quicksilver runs XCTest and Swift Testing through
+SwiftPM on the host. See [Swift packages in RUNNING.md](RUNNING.md#swift-packages)
+for local binary dependencies, test selection and limitations.
 
 ## Using quicksilver with a coding agent
 

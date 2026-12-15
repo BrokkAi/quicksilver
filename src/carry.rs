@@ -29,6 +29,10 @@ struct SavedEdit {
 /// the source are never reused. Reject whole mutants, not individual edits.
 /// Rejected entries are reported as dropped, while valid entries proceed.
 pub fn capture_from(map: &SiteMap, repo: &Path, source: &Path) -> Result<CaptureOutcome> {
+    ensure!(
+        map.language != crate::lang::Language::Swift,
+        "carrying Swift mutants is not supported; capture them from a checkout or patch"
+    );
     let json: serde_json::Value = serde_json::from_slice(
         &std::fs::read(source).with_context(|| format!("read {}", source.display()))?,
     )
@@ -231,6 +235,7 @@ mod tests {
         let map = SiteMap {
             language: Default::default(),
             go_provenance: None,
+            swift_fingerprint: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),

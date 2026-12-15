@@ -7,7 +7,7 @@
 //! baseline: the text outside every body must appear verbatim, in order, in
 //! the edited file; whatever lies between two such anchors is the new body.
 
-use crate::sitemap::{tracked_file_hashes, SiteMap};
+use crate::sitemap::SiteMap;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -339,6 +339,9 @@ pub fn braces_balanced_for(body: &str, language: crate::lang::Language) -> bool 
     if language == crate::lang::Language::Rust {
         return braces_balanced(body);
     }
+    if language == crate::lang::Language::Swift {
+        return false; // Swift must be validated using SwiftSyntax, not a Go lexer.
+    }
     let bytes = body.as_bytes();
     if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
         return false;
@@ -573,6 +576,15 @@ pub fn capture_checkout(
     checkout: &Path,
     opts: CaptureOptions,
 ) -> Result<CaptureOutcome> {
+    capture_checkout_with_session(map, checkout, opts, None)
+}
+
+pub fn capture_checkout_with_session(
+    map: &SiteMap,
+    checkout: &Path,
+    opts: CaptureOptions,
+    session: Option<&Path>,
+) -> Result<CaptureOutcome> {
     let head = crate::worktree::head(checkout)?;
     if head != map.commit {
         return Ok(rejected(vec![format!(
@@ -581,7 +593,11 @@ pub fn capture_checkout(
             &map.commit[..12.min(map.commit.len())]
         )]));
     }
-    let mut now = tracked_file_hashes(checkout)?;
+    let mut now = crate::sitemap::tracked_file_hashes_except(checkout, |path| {
+        map.language == crate::lang::Language::Swift
+            && !map.files.contains_key(path)
+            && (path == ".build" || path.starts_with(".build/"))
+    })?;
     for rel in map.files.keys() {
         crate::worktree::repository_path(&map.prefix, rel)?;
         let path = checkout.join(rel);
@@ -613,7 +629,7 @@ pub fn capture_checkout(
             ));
         }
     }
-    capture_files(map, checkout, files, problems, opts)
+    capture_files(map, checkout, files, problems, opts, session)
 }
 
 /// Capture the edits of a patch against the map's commit, with no checkout
@@ -625,6 +641,16 @@ pub fn capture_patch(
     repo_dir: &Path,
     patch: &Path,
     opts: CaptureOptions,
+) -> Result<CaptureOutcome> {
+    capture_patch_with_session(map, repo_dir, patch, opts, None)
+}
+
+pub fn capture_patch_with_session(
+    map: &SiteMap,
+    repo_dir: &Path,
+    patch: &Path,
+    opts: CaptureOptions,
+    session: Option<&Path>,
 ) -> Result<CaptureOutcome> {
     let text = std::fs::read_to_string(patch)
         .with_context(|| format!("read patch {}", patch.display()))?;
@@ -703,7 +729,7 @@ pub fn capture_patch(
                 .with_context(|| format!("read patched {top}"))?;
             files.push((rel.to_string(), edited));
         }
-        capture_files(map, repo_dir, files, problems, opts)
+        capture_files(map, repo_dir, files, problems, opts, session)
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     result
@@ -714,6 +740,82 @@ fn rejected(problems: Vec<String>) -> CaptureOutcome {
         problems,
         ..CaptureOutcome::default()
     }
+}
+
+/// Match parsed Swift bodies and reconstruct the entire file to prove that no
+/// bytes outside mapped bodies changed. Ambiguous overloads fail closed.
+fn split_swift(
+    original: &str,
+    edited: &str,
+    ranges: &[BodyRange],
+    session: &Path,
+) -> Result<Vec<(u32, String)>> {
+    use anyhow::{ensure, Context};
+    let before = crate::lang::swift::syntax::scan(session, original)?;
+    let after = crate::lang::swift::syntax::scan(session, edited)?;
+    let mut pairs = Vec::new();
+    for range in ranges {
+        let source = before
+            .iter()
+            .find(|f| {
+                f.body_start_byte == range.start
+                    && f.body_end_byte == range.end
+                    && f.name == range.fqn
+                    && f.dropped.is_none()
+            })
+            .with_context(|| {
+                format!("map body for {} no longer matches Swift syntax", range.fqn)
+            })?;
+        let matches: Vec<_> = after.iter().filter(|f| f.name == source.name).collect();
+        ensure!(
+            matches.len() == 1,
+            "Swift function {} is missing or ambiguous",
+            range.fqn
+        );
+        let f = matches[0];
+        ensure!(
+            f.dropped.is_none(),
+            "Swift function {} is invalid or unsupported",
+            range.fqn
+        );
+        let body = edited
+            .get(f.body_start_byte..f.body_end_byte)
+            .context("invalid Swift body range")?;
+        ensure!(
+            body.starts_with('{') && body.ends_with('}'),
+            "invalid Swift body for {}",
+            range.fqn
+        );
+        pairs.push((range, f.body_start_byte, f.body_end_byte));
+    }
+    pairs.sort_by_key(|(r, _, _)| r.start);
+    let mut reconstructed = String::new();
+    let mut old_pos = 0;
+    let mut out = Vec::new();
+    for (range, start, end) in pairs {
+        ensure!(range.start >= old_pos, "overlapping Swift bodies");
+        reconstructed.push_str(
+            original
+                .get(old_pos..range.start)
+                .context("invalid map range")?,
+        );
+        let body = edited.get(start..end).context("invalid edited range")?;
+        reconstructed.push_str(body);
+        if original
+            .get(range.start..range.end)
+            .context("invalid map range")?
+            != body
+        {
+            out.push((range.site_id, body.to_string()));
+        }
+        old_pos = range.end;
+    }
+    reconstructed.push_str(original.get(old_pos..).context("invalid map tail")?);
+    ensure!(
+        reconstructed == edited,
+        "changes outside mapped function bodies or ambiguous function boundaries"
+    );
+    Ok(out)
 }
 
 /// A file a patch touches: its old and new paths, `None` for /dev/null.
@@ -763,6 +865,7 @@ fn capture_files(
     files: Vec<(String, String)>,
     mut problems: Vec<String>,
     opts: CaptureOptions,
+    session: Option<&Path>,
 ) -> Result<CaptureOutcome> {
     let mut dropped = Vec::new();
     if opts.skip_outside_bodies {
@@ -809,6 +912,27 @@ fn capture_files(
             &format!("{}{rel}", map.prefix),
         )?)
         .with_context(|| format!("{rel} at {} is not UTF-8", map.commit))?;
+        if map.language == crate::lang::Language::Swift {
+            let session = session.context("Swift capture requires a syntax session")?;
+            match split_swift(&original, &edited, ranges, session) {
+                Ok(bodies) => {
+                    for (site_id, body) in bodies {
+                        let site = map.site(site_id).expect("site from the same map");
+                        edits.push(BodyEdit {
+                            site_id,
+                            package: site.package.clone(),
+                            path: site.path.clone(),
+                            fqn: site.fqn.clone(),
+                            line: site.start_line,
+                            original: original[site.body_start_byte..site.body_end_byte].into(),
+                            body,
+                        });
+                    }
+                }
+                Err(why) => problems.push(format!("`{rel}`: {why:#}")),
+            }
+            continue;
+        }
         let bodies = match split_nested_for(&original, &edited, ranges, map.language) {
             Ok(bodies) => bodies,
             Err(Rejection::BadRanges(why)) => {
@@ -1464,5 +1588,41 @@ mod tests {
             mutant_id(&[e(2, "{ 2 }"), e(1, "{ 1 }")])
         );
         assert_ne!(mutant_id(&[e(1, "{ 1 }")]), mutant_id(&[e(1, "{ 2 }")]));
+    }
+}
+
+#[cfg(test)]
+mod swift_capture_tests {
+    use super::*;
+
+    #[test]
+    fn parses_swift_strings_and_rejects_outside_edits() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let original = "func greet() -> String { return \"}\" }\n";
+        let edited = "func greet() -> String { return #\"{ raw }\"# }\n";
+        let funcs = crate::lang::swift::syntax::scan(session.path(), original).unwrap();
+        let f = &funcs[0];
+        let ranges = [BodyRange {
+            site_id: 1,
+            fqn: f.name.clone(),
+            start: f.body_start_byte,
+            end: f.body_end_byte,
+        }];
+        let result = split_swift(original, edited, &ranges, session.path()).unwrap();
+        assert_eq!(result, vec![(1, "{ return #\"{ raw }\"# }".into())]);
+        assert!(split_swift(
+            original,
+            &format!("// changed\n{edited}"),
+            &ranges,
+            session.path()
+        )
+        .is_err());
     }
 }

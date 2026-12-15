@@ -10,6 +10,7 @@ For a short introduction, see the [README](README.md).
 
 - [Requirements](#requirements)
 - [Go projects](#go-projects)
+- [Swift packages](#swift-packages)
 - [How quicksilver works](#how-quicksilver-works)
 - [Built-in mutants: `run`](#built-in-mutants-run)
 - [Your own mutants: `map`, `build`, `test`](#your-own-mutants-map-build-test)
@@ -71,6 +72,63 @@ There are two ways to use it. `run` writes simple mutants itself and tests
 them in one command. `map`, `build` and `test` let you, or an agent, write
 realistic mutants by editing function bodies.
 
+
+## Swift packages
+
+Use the standalone `quicksilver` executable with Git, `swift` and `swiftc`
+on PATH. The Swift 6 toolchain must include the SwiftParser and SwiftSyntax
+host libraries. Quicksilver compiles a small parser helper once per
+toolchain and source version. SwiftPM builds and tests the package for the
+host. On macOS this exercises the macOS target of a multiplatform package.
+
+Start with a clean commit. In a mixed repository, pass the path to the
+package on every command, or change to its directory. Select `--lang swift`
+when that directory also contains a Cargo or Go manifest.
+
+```sh
+cd apple/Packages/AppKit
+quicksilver list
+quicksilver run --limit 5
+quicksilver map
+quicksilver pending
+# Edit one or more mapped function bodies.
+quicksilver build
+quicksilver test
+quicksilver survivors
+quicksilver clean
+```
+
+`--package` selects a Swift production target. `--file` globs are relative
+to the chosen package. Quicksilver scans tracked Swift library and executable
+sources. It maps functions and methods, including actor methods and
+`async throws` functions. Built-ins cover common numeric, Boolean, string,
+optional and void returns. The map lists unsupported declarations in
+`dropped`. Local functions inside a mapped function belong to its body.
+
+Keep relative package dependencies in the same repository. Prepare any
+ignored local `.xcframework` and generated Swift bindings before running
+Quicksilver. It copies these inputs into its worktrees, including ignored
+Swift files under `Sources/` in packages that declare local binary targets.
+Run `map` again after changing the toolchain, binary inputs or test settings.
+
+Quicksilver checks the original and instrumented tests and records which
+functions each test enters. Each invocation uses `swift test --skip-build
+--filter` with a fresh home and temporary directory by default. SwiftPM
+serializes access to its build directory. Parameterized cases run together
+as one test. Use `[map] skip-tests` for tests that cannot run on the host.
+A test explicitly skipped by the framework contributes no coverage. The
+same tests must be skipped on the baseline and instrumented builds.
+Quicksilver reads the Swift 6 console output. An unrecognized result,
+more than 64 KiB on either output stream, or a failed baseline stops
+mapping.
+
+Swift compiles the captured edits together. A compilation failure stops
+the build and keeps the edits pending. Use `test` to resume an interrupted
+edited run. Built-in runs require a fresh run and support a limit.
+Swift omits cross-commit import via `build --from`, built-in `--resume`,
+sharding and `audit-selection`. State lives under
+`.git/quicksilver-swift/<workspace-key>/`. Run `clean` for that package
+to discard the worktrees, SwiftPM builds and verdicts.
 
 ## Go projects
 

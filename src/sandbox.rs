@@ -51,6 +51,7 @@ pub struct Settings {
     /// Variables every sandboxed process gets, such as the real `CARGO_HOME`.
     fixed: Vec<(String, String)>,
     go_fixed: Vec<(String, String)>,
+    swift_fixed: Vec<(String, String)>,
     /// Files copied into each sandbox: (real file, path under the sandbox).
     copies: Vec<(PathBuf, PathBuf)>,
     /// `[test-env]`, with the placeholder still in the values.
@@ -160,6 +161,10 @@ fn sandbox_vars(dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 impl Settings {
+    pub(crate) fn swift_environment(&self) -> &[(String, String)] {
+        &self.swift_fixed
+    }
+
     pub(crate) fn go_environment(&self) -> &[(String, String)] {
         &self.go_fixed
     }
@@ -209,6 +214,7 @@ impl Settings {
             record: None,
             fixed,
             go_fixed: Vec::new(),
+            swift_fixed: Vec::new(),
             copies,
             test_env,
             next: AtomicU64::new(0),
@@ -504,6 +510,13 @@ pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
     };
     let mut settings = Settings::new(parent, cfg.test_env.clone(), &RealDirs::from_env())?;
     configure_go(&mut settings, cfg)?;
+    if cfg.language == crate::lang::Language::Swift {
+        settings.swift_fixed = cfg
+            .build_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+    }
     settings.record = Some(records.join(std::process::id().to_string()));
     *SETTINGS.write().unwrap() = Some(Arc::new(settings));
     Ok(())
@@ -824,7 +837,7 @@ mod tests {
             "uncovered",
         ]);
         let mut cfg = crate::config::merge_config(
-            tmp.path().to_path_buf(),
+            tmp.path().canonicalize().unwrap(),
             Default::default(),
             &cli.common,
             Default::default(),
@@ -838,6 +851,8 @@ mod tests {
         .unwrap();
         configure_go(&mut settings, &cfg).unwrap();
         let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
+        // Go calls the macOS host "darwin".
+        let host_goos = vars["GOOS"].clone();
         for key in [
             "GOROOT",
             "GOCACHE",
@@ -879,7 +894,7 @@ mod tests {
         cfg.build_env.insert("GOOS".into(), "".into());
         configure_go(&mut settings, &cfg).unwrap();
         let vars: BTreeMap<_, _> = settings.go_fixed.iter().cloned().collect();
-        assert_eq!(vars["GOOS"], std::env::consts::OS);
+        assert_eq!(vars["GOOS"], host_goos);
         cfg.build_env.insert("FC".into(), "fixture-fc".into());
         cfg.build_env.insert("CGO_CFLAGS_ALLOW".into(), ".*".into());
         configure_go(&mut settings, &cfg).unwrap();

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub enum TestExecKind {
     #[default]
     RustLibtest,
+    SwiftTest,
     GoTest {
         short: bool,
         race: bool,
@@ -33,8 +34,8 @@ impl RunStatus {
     pub fn describe(self, wall: Duration) -> String {
         match self {
             Self::Passed => "exit 0".into(),
-            Self::Skipped => "Go test skipped".into(),
-            Self::HarnessFault => "Go test harness fault".into(),
+            Self::Skipped => "test skipped".into(),
+            Self::HarnessFault => "test harness fault".into(),
             Self::Failed => format!("exit {LIBTEST_FAILURE_CODE}"),
             Self::Error { code, signal } => crate::types::describe_exit(code, signal),
             Self::Timeout => format!(
@@ -309,6 +310,180 @@ fn run_capturing(
     Ok((status, elapsed, cpu, stdout, stderr))
 }
 
+/// Run SwiftPM with a single listed test. Swift Testing appends a slash and
+/// source location to the listed identifier, while XCTest matches the ID.
+pub fn run_swift_exact_with_env(
+    scratch: &Path,
+    test_name: &str,
+    cwd: &Path,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<(RunStatus, Duration, f64, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let escaped: String = test_name
+        .chars()
+        .flat_map(|c| {
+            if ".+*?()|[]{}^$\\".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    let filter = format!("^{escaped}($|/)");
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let output_dir = scratch.join(format!(".qs-output-{}-{n}", std::process::id()));
+    std::fs::create_dir(&output_dir)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(output_dir.clone());
+    let mut out = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(output_dir.join("stdout"))?;
+    let mut err = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(output_dir.join("stderr"))?;
+    let mut cmd = Command::new("swift");
+    cmd.current_dir(cwd)
+        .args(["test", "--skip-build", "--scratch-path"])
+        .arg(scratch)
+        .arg("--filter")
+        .arg(filter)
+        .env_remove("QS_MUTANT")
+        .env_remove("QS_RECORD_SITES")
+        .env_remove("CARGO_TARGET_DIR")
+        .stdout(Stdio::from(out.try_clone()?))
+        .stderr(Stdio::from(err.try_clone()?));
+    if let Some(settings) = crate::sandbox::current() {
+        cmd.envs(settings.swift_environment().iter().cloned());
+    }
+    cmd.env_remove("QS_MUTANT").env_remove("QS_RECORD_SITES");
+    let _sandbox = sandbox(&mut cmd)?;
+    if let Some(sandbox) = _sandbox.as_ref() {
+        if !extra_env
+            .iter()
+            .any(|(k, _)| k == "CLANG_MODULE_CACHE_PATH")
+            && !crate::sandbox::current()
+                .is_some_and(|settings| settings.sets("CLANG_MODULE_CACHE_PATH"))
+        {
+            cmd.env(
+                "CLANG_MODULE_CACHE_PATH",
+                sandbox.dir().join("tmp").join("clang-cache"),
+            );
+        }
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().context("spawn swift test")?;
+    let (wait, cpu) = wait_measured(&mut child, timeout)?;
+    let elapsed = started.elapsed();
+    let mut output = String::new();
+    let mut truncated = false;
+    for file in [&mut out, &mut err] {
+        let len = file.metadata()?.len();
+        truncated |= len > STDERR_CAP as u64;
+        file.seek(SeekFrom::Start(len.saturating_sub(STDERR_CAP as u64)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        output.push_str(&String::from_utf8_lossy(&bytes));
+        output.push('\n');
+    }
+    let result = match wait {
+        WaitResult::Timeout => RunStatus::Timeout,
+        WaitResult::Exited(_) if truncated => RunStatus::HarnessFault,
+        WaitResult::Exited(exit) => classify_swift_result(test_name, exit, &output),
+    };
+    Ok((result, elapsed, cpu, output))
+}
+
+fn classify_swift_result(name: &str, exit: ExitStatus, output: &str) -> RunStatus {
+    if output.contains("__qs_rt_fatal:") || output.contains("No matching test cases were run") {
+        return RunStatus::HarnessFault;
+    }
+    let (passed, failed, skipped) = if !name.ends_with(')') && name.contains('/') {
+        let (class, method) = name.split_once('/').expect("checked above");
+        let apple = format!("Test Case '-[{class} {method}]' ");
+        let suite = class.rsplit('.').next().unwrap_or(class);
+        let corelibs = format!("Test Case '{suite}.{method}' ");
+        let mut terminals = output.lines().filter_map(|line| {
+            let result = line
+                .strip_prefix(&apple)
+                .or_else(|| line.strip_prefix(&corelibs))?;
+            result
+                .split_whitespace()
+                .next()
+                .filter(|word| matches!(*word, "passed" | "failed" | "skipped"))
+        });
+        let result = terminals.next();
+        if terminals.next().is_some() {
+            return RunStatus::HarnessFault;
+        }
+        (
+            result == Some("passed"),
+            result == Some("failed"),
+            result == Some("skipped"),
+        )
+    } else {
+        // Display names replace the function name in console output. The
+        // exact filter selects the listed ID; the summary confirms one test.
+        if !output.lines().any(|l| l.contains("Test run with 1 test ")) {
+            return RunStatus::HarnessFault;
+        }
+        let mut passed = 0;
+        let mut failed = 0;
+        let mut skipped = 0;
+        for line in output.lines() {
+            if line.starts_with("✔ Test ")
+                && !line.starts_with("✔ Test run with ")
+                && line.contains(" passed after ")
+            {
+                passed += 1;
+            }
+            if line.starts_with("✘ Test ")
+                && !line.starts_with("✘ Test run with ")
+                && line.contains(" failed after ")
+            {
+                failed += 1;
+            }
+            if line.starts_with("➜ Test ") && line.contains(" skipped") {
+                skipped += 1;
+            }
+        }
+        if passed + failed + skipped != 1 {
+            return RunStatus::HarnessFault;
+        }
+        (passed == 1, failed == 1, skipped == 1)
+    };
+    if [passed, failed, skipped].into_iter().filter(|v| *v).count() != 1 {
+        return RunStatus::HarnessFault;
+    }
+    if skipped && exit.success() {
+        RunStatus::Skipped
+    } else if passed && exit.success() {
+        RunStatus::Passed
+    } else if failed && exit.code() == Some(1) {
+        RunStatus::Failed
+    } else {
+        RunStatus::HarnessFault
+    }
+}
+
 /// Run a single Go test with framed output and bounded diagnostics.
 pub fn run_go_exact_with_env(
     binary: &Path,
@@ -573,7 +748,7 @@ pub(crate) fn run_go_command(
     ))
 }
 
-#[cfg(any(test, not(unix)))]
+#[cfg(any(all(test, target_os = "linux"), not(unix)))]
 fn run_go_command_fallback(
     mut cmd: Command,
     name: &str,
@@ -952,7 +1127,7 @@ mod tests {
 
     #[test]
     fn exit_1_is_error_not_failed() {
-        let mut cmd = Command::new("/bin/false");
+        let mut cmd = Command::new("false");
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::null());
         match run_command_timeout(cmd, Duration::from_secs(5)).unwrap() {
@@ -971,7 +1146,7 @@ mod tests {
 
     #[test]
     fn exit_0_is_passed() {
-        let mut cmd = Command::new("/bin/true");
+        let mut cmd = Command::new("true");
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::null());
         match run_command_timeout(cmd, Duration::from_secs(5)).unwrap() {
@@ -983,7 +1158,7 @@ mod tests {
     #[test]
     fn extra_args_do_not_change_false() {
         let status = run_exact(
-            Path::new("/bin/false"),
+            Path::new("false"),
             "some::test",
             Path::new("/"),
             Duration::from_secs(5),
@@ -1177,6 +1352,107 @@ mod tests {
         assert_eq!(
             status.describe(Duration::from_secs(3)),
             "timed out after 3.00 s (stopped by quicksilver)"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod swift_result_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    fn status(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+    #[test]
+    fn swift_terminal_results_and_empty_match() {
+        let name = "Pkg.Suite/example()";
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "✔ Test example() passed after 0.001 seconds.\n✔ Test run with 1 test in 1 suite passed after 0.001 seconds.\n"
+            ),
+            RunStatus::Passed
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                "✘ Test example() with 3 test cases failed after 0.001 seconds.\n✘ Test run with 1 test in 1 suite failed after 0.001 seconds.\n"
+            ),
+            RunStatus::Failed
+        );
+        assert_eq!(
+            classify_swift_result(name, status(0), "➜ Test example() skipped: reason\n✔ Test run with 1 test in 1 suite passed after 0.001 seconds.\n"),
+            RunStatus::Skipped
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "warning: No matching test cases were run\n"
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "✔ Test example() passed after 0.001 seconds.\n__qs_rt_fatal:broken\n"
+            ),
+            RunStatus::HarnessFault
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                "✔ Test example() passed after 0.001 seconds.\n✔ Test run with 1 test in 1 suite passed after 0.001 seconds.\n"
+            ),
+            RunStatus::HarnessFault
+        );
+    }
+    #[test]
+    fn swift_display_name_is_not_the_source_name() {
+        let output = "◇ Test \"A nice display name\" started.\n✔ Test \"A nice display name\" passed after 0.001 seconds.\n✔ Test run with 1 test in 0 suites passed after 0.001 seconds.\n";
+        assert_eq!(
+            classify_swift_result("Pkg.example()", status(0), output),
+            RunStatus::Passed
+        );
+    }
+    #[test]
+    fn xctest_terminal_results() {
+        let name = "Pkg.Legacy/testAsync";
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "Test Case 'Legacy.testAsync' passed (0.001 seconds)."
+            ),
+            RunStatus::Passed
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "Test Case '-[Pkg.Legacy testAsync]' passed (0.001 seconds).\n"
+            ),
+            RunStatus::Passed
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(1),
+                "Test Case '-[Pkg.Legacy testAsync]' failed (0.001 seconds).\n"
+            ),
+            RunStatus::Failed
+        );
+        assert_eq!(
+            classify_swift_result(
+                name,
+                status(0),
+                "Test Case '-[Pkg.Legacy testAsync]' skipped (0.001 seconds).\n"
+            ),
+            RunStatus::Skipped
         );
     }
 }

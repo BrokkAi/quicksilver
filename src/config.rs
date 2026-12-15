@@ -183,20 +183,31 @@ pub fn merge_config(
     let repo = crate::worktree::repo_of(&repo_root)?;
     let cli_language = cli.lang.as_deref().map(|lang| match lang {
         "go" => crate::lang::Language::Go,
+        "swift" => crate::lang::Language::Swift,
         _ => crate::lang::Language::Rust,
     });
     let language = crate::lang::detect_language(&repo_root, cli_language, file.language)?;
-    if language == crate::lang::Language::Go {
+    if language == crate::lang::Language::Swift {
+        anyhow::ensure!(
+            repo_root.join("Package.swift").is_file(),
+            "Swift requires a Package.swift manifest in {}",
+            repo_root.display()
+        );
+        anyhow::ensure!(cli.bin.is_none() && !cli.reverse_dependents && cli.extra_tests.is_empty() && file.extra_tests.is_empty(),
+            "Swift uses the selected package’s tests and does not support --bin, --reverse-dependents or --extra-tests");
+    }
+    if !language.uses_mbx() {
         anyhow::ensure!(cli.features.is_empty() && !cli.all_features && !cli.no_default_features && cli.cargo_profile.is_none() && !cli.lib,
-            "Cargo-only flags --features, --all-features, --no-default-features, --cargo-profile and --lib cannot be used in Go mode");
-    } else {
+            "Cargo-only flags --features, --all-features, --no-default-features, --cargo-profile and --lib cannot be used in {language:?} mode");
+    }
+    if language != crate::lang::Language::Go {
         anyhow::ensure!(
             cli.go_tags.is_empty()
                 && !cli.go_race
                 && !cli.go_short
                 && cli.go_mod.is_none()
                 && !cli.go_include_generated,
-            "Go-only --go-* flags cannot be used in Rust mode"
+            "Go-only --go-* flags cannot be used in {language:?} mode"
         );
     }
     let go = crate::lang::GoConfig {
@@ -262,6 +273,12 @@ pub fn merge_config(
         mutation_target.validate(&extras.packages)?;
     }
 
+    let (mutation_target, cargo_features, cargo_profile) =
+        if language == crate::lang::Language::Swift {
+            Default::default()
+        } else {
+            (mutation_target, cargo_features, cargo_profile)
+        };
     let mut extra_tests = Vec::new();
     for binary in cli.extra_tests.iter().chain(&file.extra_tests).chain(
         extras

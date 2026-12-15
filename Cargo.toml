@@ -5,14 +5,14 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "Apache-2.0"
-description = "Agentic mutation testing for Rust"
+description = "Agentic mutation testing for Rust, Go and Swift"
 readme = "README.md"
 repository = "https://github.com/BrokkAi/quicksilver"
 keywords = ["mutation-testing", "cargo", "testing"]
 categories = ["development-tools::testing", "command-line-utilities"]
 # Only what builds and documents the tool. Tests, fixtures, research notes
 # and benchmark scripts stay in the repository.
-include = ["src/**/*.rs", "src/**/*.go", "Cargo.toml", "Cargo.lock", "README.md", "RUNNING.md", "LICENSE"]
+include = ["src/**/*.rs", "src/**/*.go", "src/**/*.swift", "Cargo.toml", "Cargo.lock", "README.md", "RUNNING.md", "LICENSE"]
 
 [lib]
 name = "cargo_quicksilver"

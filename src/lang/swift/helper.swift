@@ -1,0 +1,303 @@
+import Foundation
+import SwiftParser
+import SwiftSyntax
+
+struct Function: Codable {
+  var name: String
+  var startByte: Int
+  var bodyStartByte: Int
+  var bodyEndByte: Int
+  var startLine: Int
+  var endLine: Int
+  var replacements: [String]
+  var dropped: String?
+}
+struct Arm: Codable {
+  var key: Int
+  var site: UInt32
+  var variants: [[String]]
+}
+struct Request: Codable {
+  var cmd: String
+  var source: String
+  var arms: [Arm]?
+}
+
+final class Collector: SyntaxVisitor {
+  let lineStarts: [Int]
+  var functions: [Function] = []
+  var bodies: [Int: (CodeBlockSyntax, Bool)] = [:]
+  init(_ source: String) {
+    self.lineStarts =
+      [0] + source.utf8.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil }
+    super.init(viewMode: .sourceAccurate)
+  }
+  override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
+    guard let body = node.body else { return .skipChildren }
+    var scopes: [String] = []
+    var parent = node.parent
+    var local = false
+    while let p = parent {
+      if p.is(FunctionDeclSyntax.self) || p.is(ClosureExprSyntax.self) || p.is(CodeBlockSyntax.self)
+      {
+        local = true
+      }
+      if let n = p.as(StructDeclSyntax.self) { scopes.append(n.name.text) }
+      if let n = p.as(ClassDeclSyntax.self) { scopes.append(n.name.text) }
+      if let n = p.as(EnumDeclSyntax.self) { scopes.append(n.name.text) }
+      if let n = p.as(ActorDeclSyntax.self) { scopes.append(n.name.text) }
+      if let n = p.as(ExtensionDeclSyntax.self) { scopes.append(n.extendedType.trimmedDescription) }
+      parent = p.parent
+    }
+    let labels = node.signature.parameterClause.parameters.map {
+      $0.firstName.text + ": " + $0.type.trimmedDescription
+    }.joined(separator: ", ")
+    let isStatic = node.modifiers.contains { ["static", "class"].contains($0.name.text) }
+    let generic = node.genericParameterClause?.trimmedDescription ?? ""
+    let effects = node.signature.effectSpecifiers.map { " " + $0.trimmedDescription } ?? ""
+    let result = node.signature.returnClause.map { " " + $0.trimmedDescription } ?? ""
+    let constraints = node.genericWhereClause.map { " " + $0.trimmedDescription } ?? ""
+    let member =
+      (isStatic ? "static " : "") + node.name.text + generic + "(" + labels + ")"
+      + effects + result + constraints
+    let name = (scopes.reversed() + [member]).joined(separator: ".")
+    let type = node.signature.returnClause?.type.trimmedDescription ?? "Void"
+    let isVoid = type == "Void" || type == "()" || type == "Swift.Void"
+    let returnType = node.signature.returnClause?.type
+    let identifier = returnType?.as(IdentifierTypeSyntax.self)
+    let memberType = returnType?.as(MemberTypeSyntax.self)
+    let isOptional =
+      returnType?.is(OptionalTypeSyntax.self) == true
+      || (identifier?.name.text == "Optional" && identifier?.genericArgumentClause != nil)
+      || (memberType?.baseType.trimmedDescription == "Swift" && memberType?.name.text == "Optional"
+        && memberType?.genericArgumentClause != nil)
+    var replacements: [String] = []
+    var reason: String? = nil
+    if local {
+      reason = "local function"
+    } else if !node.attributes.isEmpty
+      && node.attributes.contains(where: {
+        !$0.trimmedDescription.hasPrefix("@MainActor")
+          && !$0.trimmedDescription.hasPrefix("@available")
+      })
+    {
+      reason = "unsupported function attribute"
+    } else if node.modifiers.contains(where: {
+      ["distributed"].contains($0.name.text)
+    }) {
+      reason = "unsupported function modifier"
+    } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
+      reason = "rethrows"
+    } else if isVoid {
+      replacements = ["{ return }"]
+    } else if type == "Bool" || type == "Swift.Bool" {
+      replacements = ["{ return true }", "{ return false }"]
+    } else if [
+      "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+      "Float", "Double",
+    ].contains(type) {
+      replacements = ["{ return 0 }", "{ return 1 }"]
+    } else if type == "String" || type == "Swift.String" {
+      replacements = ["{ return \"\" }"]
+    } else if isOptional {
+      replacements = ["{ return nil }"]
+    } else if type == "Never" || type == "Swift.Never" {
+      reason = "non-returning function"
+    } else if type.hasPrefix("some ") {
+      reason = "opaque return type: \(type)"
+    }
+    if node.hasError || body.hasError {
+      reason = "invalid syntax"
+      replacements = []
+    }
+    // Skip built-ins identical to an explicit or implicit constant return.
+    if !replacements.isEmpty {
+      let tokens = body.statements.tokens(viewMode: .sourceAccurate).map(\.text)
+      let value = tokens.dropFirst(tokens.first == "return" ? 1 : 0).joined()
+      let equivalent = value.isEmpty ? "{ return }" : "{ return " + value + " }"
+      replacements.removeAll { $0 == equivalent }
+    }
+    let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
+    let bs = body.leftBrace.positionAfterSkippingLeadingTrivia.utf8Offset
+    let be = body.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
+    func line(_ offset: Int) -> Int {
+      var lo = 0
+      var hi = lineStarts.count
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if lineStarts[mid] <= offset { lo = mid + 1 } else { hi = mid }
+      }
+      return lo
+    }
+    functions.append(
+      Function(
+        name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
+        startLine: line(start), endLine: line(max(bs, be - 1)), replacements: replacements,
+        dropped: reason))
+    if reason == nil { bodies[bs] = (body, isVoid) }
+    return .skipChildren
+  }
+}
+// Returns nested in closures and declarations belong to another scope.
+final class BranchExitFinder: SyntaxAnyVisitor {
+  var found = false
+
+  override func visitAny(_ node: Syntax) -> SyntaxVisitorContinueKind {
+    if node.is(ClosureExprSyntax.self)
+      || (node.is(DeclSyntax.self) && !node.is(IfConfigDeclSyntax.self))
+    {
+      return .skipChildren
+    }
+    if node.is(ReturnStmtSyntax.self) {
+      found = true
+      return .skipChildren
+    }
+    return .visitChildren
+  }
+}
+// Swift permits an implicit return in each conditional compilation clause.
+func returnOffsets(_ items: CodeBlockItemListSyntax) -> [Int] {
+  guard items.count == 1, let item = items.first else { return [] }
+  if let conditional = item.item.as(IfConfigDeclSyntax.self) {
+    return conditional.clauses.flatMap { clause -> [Int] in
+      guard let statements = clause.elements?.as(CodeBlockItemListSyntax.self) else { return [] }
+      return returnOffsets(statements)
+    }
+  }
+  let expr: ExprSyntax?
+  switch item.item {
+  case .expr(let value): expr = value
+  case .stmt(let statement): expr = statement.as(ExpressionStmtSyntax.self)?.expression
+  default: expr = nil
+  }
+  guard let expr else { return [] }
+  if expr.is(IfExprSyntax.self) || expr.is(SwitchExprSyntax.self) {
+    let finder = BranchExitFinder(viewMode: .sourceAccurate)
+    finder.walk(expr)
+    if finder.found { return [] }
+  }
+  return [item.item._syntaxNode.positionAfterSkippingLeadingTrivia.utf8Offset]
+}
+func addReturn(_ body: String, _ isVoid: Bool) -> String {
+  guard !isVoid else { return body }
+  let prefix = "func __qs() -> Int "
+  let tree = Parser.parse(source: prefix + body)
+  guard let fn = tree.statements.first?.item.as(FunctionDeclSyntax.self), let block = fn.body else {
+    return body
+  }
+  var bytes = Array(body.utf8)
+  for position in returnOffsets(block.statements).sorted(by: >) {
+    let offset = position - prefix.utf8.count
+    if offset >= 0 && offset <= bytes.count { bytes.insert(contentsOf: "return ".utf8, at: offset) }
+  }
+  return String(decoding: bytes, as: UTF8.self)
+}
+func runtime(_ arms: [Arm]) -> String {
+  let sites = arms.map { "    nonisolated static let site_\($0.key): Void = record(\($0.site))" }
+    .joined(separator: "\n")
+  return """
+
+    #if canImport(Darwin)
+    import func Darwin.getenv
+    import func Darwin.open
+    import func Darwin.write
+    import func Darwin.close
+    import var Darwin.O_WRONLY
+    import var Darwin.O_APPEND
+    #elseif canImport(Glibc)
+    import func Glibc.getenv
+    import func Glibc.open
+    import func Glibc.write
+    import func Glibc.close
+    import var Glibc.O_WRONLY
+    import var Glibc.O_APPEND
+    #endif
+    private enum __QuicksilverRuntime {
+    \(sites)
+        nonisolated static func record(_ id: UInt32) {
+            guard let path = getenv("QS_RECORD_SITES") else { return }
+            let fd = open(path, O_WRONLY | O_APPEND)
+            guard fd >= 0 else { fatalError("quicksilver: cannot open site record file") }
+            let line = String(id) + "\\n"
+            let written = line.withCString { ptr in write(fd, ptr, line.utf8.count) }
+            guard written == line.utf8.count else { fatalError("quicksilver: cannot write site record") }
+            guard close(fd) == 0 else { fatalError("quicksilver: cannot close site record file") }
+        }
+        nonisolated static func active(_ arm: String) -> Bool {
+            guard let value = getenv("QS_MUTANT") else { return false }
+            return String(cString: value) == arm
+        }
+    }
+    """
+}
+func swiftLiteral(_ value: String) -> String {
+  var result = "\""
+  for scalar in value.unicodeScalars {
+    switch scalar.value {
+    case 34: result += "\\\""
+    case 92: result += "\\\\"
+    case 0...31, 127: result += "\\u{" + String(scalar.value, radix: 16) + "}"
+    default: result.unicodeScalars.append(scalar)
+    }
+  }
+  return result + "\""
+}
+
+func run(_ request: Request) throws -> Any {
+  let tree = Parser.parse(source: request.source)
+  let visitor = Collector(request.source)
+  visitor.walk(tree)
+  if request.cmd == "scan" {
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    return try JSONSerialization.jsonObject(with: encoder.encode(visitor.functions))
+  }
+  guard request.cmd == "render" else { throw NSError(domain: "unknown command", code: 1) }
+  var bytes = Array(request.source.utf8)
+  var edits: [(Int, Int, String)] = []
+  var seen = Set<Int>()
+  for arm in request.arms ?? [] {
+    guard seen.insert(arm.key).inserted, let (block, isVoid) = visitor.bodies[arm.key] else {
+      throw NSError(domain: "unknown or unsupported body offset \(arm.key)", code: 1)
+    }
+    let end = block.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
+    let original = String(decoding: bytes[arm.key..<end], as: UTF8.self)
+    var text = "{\n_ = __QuicksilverRuntime.site_\(arm.key)\n"
+    for (index, variant) in arm.variants.enumerated() {
+      guard variant.count == 2,
+        variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
+        variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}")
+      else { throw NSError(domain: "invalid replacement", code: 1) }
+      let replacement = addReturn(variant[1], isVoid)
+      text +=
+        "\(index == 0 ? "if" : "else if") __QuicksilverRuntime.active(\(swiftLiteral(variant[0]))) \(replacement)\n"
+    }
+    let restored = addReturn(original, isVoid)
+    if arm.variants.isEmpty {
+      text += String(restored.dropFirst().dropLast()) + "\n}"
+    } else {
+      text += "else " + restored + "\n}"
+    }
+    edits.append((arm.key, end, text))
+  }
+  edits.sort { $0.0 > $1.0 }
+  var next = bytes.count
+  for (start, end, replacement) in edits {
+    guard end <= next else { throw NSError(domain: "overlapping bodies", code: 1) }
+    bytes.replaceSubrange(start..<end, with: replacement.utf8)
+    next = start
+  }
+  if !edits.isEmpty { bytes.append(contentsOf: runtime(request.arms ?? []).utf8) }
+  return String(decoding: bytes, as: UTF8.self)
+}
+do {
+  let request = try JSONDecoder().decode(
+    Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
+  let value = try run(request)
+  let data = try JSONSerialization.data(
+    withJSONObject: ["ok": true, "value": value], options: [.fragmentsAllowed])
+  FileHandle.standardOutput.write(data)
+} catch {
+  FileHandle.standardError.write(Data("\(error)\n".utf8))
+  exit(1)
+}

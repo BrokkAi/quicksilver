@@ -690,6 +690,7 @@ pub fn build_map(cfg: &Config, paths: &Paths, lock: &GoWorkspaceLock) -> Result<
     let map = SiteMap {
         language: Language::Go,
         go_provenance: Some(ctx.provenance.clone()),
+        swift_fingerprint: None,
         go_runtime_targets: targets,
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),

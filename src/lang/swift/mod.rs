@@ -1,0 +1,325 @@
+//! SwiftPM owns the test build. Quicksilver selects functions in the primary
+//! package, leaving its dependencies available in the same Git checkout.
+pub(crate) mod builtin;
+pub(crate) mod edited;
+mod package;
+pub(crate) mod syntax;
+pub(crate) mod test_run;
+
+use super::Language;
+use crate::config::Config;
+use crate::exec::test::{record_site_hits, SiteRecording, TestRunPolicy};
+use crate::schema::{assign_unique_u32, default_site_hash, site_seed};
+use crate::sitemap::{self, MapSite, SiteMap};
+use crate::types::{Mutant, TestInfo};
+use crate::worktree;
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub(crate) fn worker(cfg: &Config, name: &str, commit: &str) -> Result<PathBuf> {
+    let repo = worktree::repo_of(&cfg.repo_root)?;
+    let tree = worktree::ensure_clean_in(&repo, &cfg.worktree_root, name, commit)?;
+    let dir = worktree::under(&tree, &cfg.prefix);
+    worktree::checked_source_path(&dir, "Package.swift")
+        .context("Swift requires a committed Package.swift")?;
+    Ok(dir)
+}
+
+// Include test policy in the input digest. Persist no environment values.
+fn fingerprint(cfg: &Config, package: &package::Package) -> Result<String> {
+    Ok(crate::util::sha256_bytes(&serde_json::to_vec(&(
+        &package.fingerprint,
+        &cfg.test_env,
+        &cfg.skip_tests,
+        cfg.sandbox,
+        include_str!("helper.swift"),
+    ))?))
+}
+
+pub(crate) fn verify(cfg: &Config, map: &SiteMap, worker: &Path) -> Result<()> {
+    ensure!(
+        worktree::head(&cfg.repo_root)? == map.commit && cfg.prefix == map.prefix,
+        "Swift map is for a different checkout or commit, run quicksilver map again"
+    );
+    let package = package::prepare(cfg, worker)?;
+    ensure!(
+        map.swift_fingerprint.as_ref() == Some(&fingerprint(cfg, &package)?),
+        "Swift toolchain, local artifacts or test settings changed, run quicksilver map again"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_inputs(cfg: &Config, map: &SiteMap) -> Result<()> {
+    let dir = worker(cfg, worktree::MAIN, &map.commit)?;
+    verify(cfg, map, &dir)
+}
+
+pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>)> {
+    let commit = worktree::require_committed(&cfg.repo_root)?;
+    let worker = worker(cfg, worktree::MAIN, &commit)?;
+    let paths = cfg.paths();
+    paths.ensure()?;
+    let files = sitemap::tracked_file_hashes(&worker)?;
+    let package = package::prepare(cfg, &worker)?;
+    for target in &cfg.packages {
+        ensure!(
+            package.sources.contains_key(target),
+            "unknown Swift production target {target}"
+        );
+    }
+    let globs = crate::discover::file_globset(&cfg.files)?;
+    let diff = cfg
+        .in_diff
+        .as_deref()
+        .map(|spec| crate::discover::diff_lines(&cfg.repo_root, spec))
+        .transpose()?;
+    let mut sites = Vec::new();
+    let mut dropped = Vec::new();
+    let mut mutants = Vec::new();
+    let mut seeds = Vec::new();
+    for (target, sources) in &package.sources {
+        if !cfg.packages.is_empty() && !cfg.packages.contains(target) {
+            continue;
+        }
+        for path in sources {
+            if globs.as_ref().is_some_and(|g| !g.is_match(path)) {
+                continue;
+            }
+            let source = std::fs::read_to_string(worktree::checked_source_path(&worker, path)?)?;
+            for f in
+                syntax::scan(&paths.session, &source).with_context(|| format!("scan {path}"))?
+            {
+                if diff
+                    .as_ref()
+                    .is_some_and(|d| !d.selects(path, f.start_line, f.end_line))
+                {
+                    continue;
+                }
+                if let Some(reason) = f.dropped {
+                    dropped.push((path.clone(), f.name, reason));
+                    continue;
+                }
+                seeds.push(site_seed(target, path, &f.name, f.body_start_byte));
+                for replacement in f.replacements {
+                    mutants.push(Mutant {
+                        id: crate::discover::mutant_id(target, path, &f.name, &replacement),
+                        package: target.clone(),
+                        path: path.clone(),
+                        fqn: f.name.clone(),
+                        start_byte: f.start_byte,
+                        end_byte: f.body_end_byte,
+                        body_start_byte: f.body_start_byte,
+                        body_end_byte: f.body_end_byte,
+                        start_line: f.start_line,
+                        end_line: f.end_line,
+                        replacement,
+                        return_kind: "swift".into(),
+                    });
+                }
+                sites.push(MapSite {
+                    site_id: 0,
+                    salt: 0,
+                    package: target.clone(),
+                    path: path.clone(),
+                    fqn: f.name,
+                    fn_start_byte: f.start_byte,
+                    body_start_byte: f.body_start_byte,
+                    body_end_byte: f.body_end_byte,
+                    start_line: f.start_line,
+                    end_line: f.end_line,
+                    opaque_return: false,
+                    trait_impl: false,
+                    scaffolding: None,
+                });
+            }
+        }
+    }
+    for (site, (id, salt)) in sites
+        .iter_mut()
+        .zip(assign_unique_u32(&seeds, default_site_hash)?)
+    {
+        site.site_id = id;
+        site.salt = salt;
+    }
+    let map = SiteMap {
+        language: Language::Swift,
+        swift_fingerprint: Some(fingerprint(cfg, &package)?),
+        go_provenance: None,
+        go_runtime_targets: vec![],
+        version: sitemap::MAP_VERSION,
+        map_id: sitemap::random_id(),
+        commit,
+        prefix: cfg.prefix.clone(),
+        repo_root: cfg.repo_root.clone(),
+        target: package.target,
+        files,
+        sites,
+        dropped,
+        cargo_features: Default::default(),
+        cargo_profile: Default::default(),
+        mutation_target: Default::default(),
+        test_lines: Default::default(),
+        crate_roots: Default::default(),
+        test_packages: vec![],
+        build_env: Default::default(),
+        tests: vec![],
+        hits: Default::default(),
+        cpu_secs_by_test: Default::default(),
+        not_green: vec![],
+        baseline_failures: vec![],
+        skipped_tests: vec![],
+        not_green_output: Default::default(),
+        property_tests: Default::default(),
+        worker,
+        run_dir: paths.runs.join(name),
+        map_secs: 0.0,
+    };
+    Ok((map, mutants))
+}
+
+fn green(cfg: &Config, worker: &Path, run_dir: &Path, tests: &[TestInfo]) -> Result<SiteRecording> {
+    ensure!(!tests.is_empty(), "no Swift tests selected");
+    let policy = TestRunPolicy {
+        floor: cfg.timeout_floor,
+        slowdown: 1.0,
+        confirm: false,
+        unusable: Default::default(),
+    };
+    // SwiftPM takes an exclusive lock on its scratch directory.
+    let recording = record_site_hits(
+        &crate::exec::edited::all_tests_planned(tests),
+        run_dir,
+        worker,
+        &policy,
+        1,
+        None,
+    )?;
+    if let Some((id, reason)) = recording.not_green.first() {
+        anyhow::bail!(
+            "Swift test {id} {reason}\n{}",
+            recording
+                .not_green_output
+                .get(id)
+                .map_or("", String::as_str)
+        );
+    }
+    ensure!(
+        !recording.sites_by_test.is_empty(),
+        "Swift skipped every selected test"
+    );
+    Ok(recording)
+}
+
+/// Insert every mapped site even when it has no variants. This checks the
+/// same source transformations in the map and each edited generation.
+pub(crate) fn compile(
+    cfg: &Config,
+    map: &SiteMap,
+    worker: &Path,
+    run_dir: &Path,
+    arms: &[(u32, String, String)],
+) -> Result<SiteRecording> {
+    let mut by_site = BTreeMap::<_, Vec<_>>::new();
+    for (site, key, body) in arms {
+        by_site
+            .entry(*site)
+            .or_default()
+            .push((key.clone(), body.clone()));
+    }
+    let mut files = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for site in &map.sites {
+        let variants = by_site.remove(&site.site_id).unwrap_or_default();
+        files
+            .entry(&site.path)
+            .or_default()
+            .insert(site.body_start_byte, (site.site_id, variants));
+    }
+    ensure!(by_site.is_empty(), "unknown Swift mutation site");
+    for (path, edits) in files {
+        let file = worktree::checked_source_path(worker, path)?;
+        let source = std::fs::read_to_string(&file)?;
+        ensure!(
+            map.files.get(path) == Some(&crate::util::sha256_bytes(source.as_bytes())),
+            "Swift source changed before instrumentation: {path}"
+        );
+        let rendered = syntax::render(&cfg.paths().session, &source, &edits)
+            .with_context(|| format!("instrument {path}"))?;
+        std::fs::write(file, rendered)?;
+    }
+    let mut tests = test_run::build_and_list(cfg, worker, run_dir)?;
+    let configured = crate::index::drop_skipped(cfg, &mut tests)?;
+    tests.sort_by(|a, b| a.id.cmp(&b.id));
+    ensure!(
+        tests
+            .iter()
+            .map(|t| &t.id)
+            .eq(map.tests.iter().map(|t| &t.id)),
+        "Swift test catalog changed after instrumentation, run quicksilver map again"
+    );
+    let recording = green(cfg, worker, run_dir, &map.tests)
+        .context("instrumented Swift suite failed with all mutants off")?;
+    ensure!(
+        configured
+            .iter()
+            .chain(&recording.skipped)
+            .eq(&map.skipped_tests),
+        "Swift skipped a different set of tests after instrumentation"
+    );
+    Ok(recording)
+}
+
+fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Result<()> {
+    eprintln!("checking Swift baseline in {}", map.worker.display());
+    map.tests = test_run::build_and_list(cfg, &map.worker, &map.run_dir)?;
+    map.skipped_tests = crate::index::drop_skipped(cfg, &mut map.tests)?;
+    map.tests.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut skipped = None;
+    for _ in 0..cfg.baseline_runs.max(1) {
+        let baseline =
+            green(cfg, &map.worker, &map.run_dir, &map.tests).context("Swift baseline failed")?;
+        for test in &mut map.tests {
+            if let Some(secs) = baseline.recorded_secs(test) {
+                test.duration_secs = secs;
+            }
+        }
+        ensure!(
+            skipped.as_ref().is_none_or(|ids| *ids == baseline.skipped),
+            "Swift skipped a different set of tests between baseline runs"
+        );
+        skipped = Some(baseline.skipped);
+    }
+    for id in skipped.unwrap_or_default() {
+        eprintln!("Swift baseline skipped {id}");
+        map.skipped_tests.push(id);
+    }
+    eprintln!(
+        "recording {} Swift sites with {} tests",
+        map.sites.len(),
+        map.tests.len()
+    );
+    let recording = compile(cfg, map, &map.worker, &map.run_dir, arms)?;
+    for test in &mut map.tests {
+        if let Some(secs) = recording.recorded_secs(test) {
+            test.duration_secs = secs;
+        }
+        test.cpu_secs = recording.recorded_cpu_secs(test);
+    }
+    map.cpu_secs_by_test = recording.cpu_secs_by_test.into_iter().collect();
+    map.hits = recording
+        .sites_by_test
+        .into_iter()
+        .map(|(test, sites)| (test, sites.into_iter().collect()))
+        .collect();
+    Ok(())
+}
+
+pub(crate) fn build_map(cfg: &Config) -> Result<SiteMap> {
+    let started = Instant::now();
+    let (mut map, _) = discover(cfg, "map")?;
+    record(cfg, &mut map, &[])?;
+    map.map_secs = started.elapsed().as_secs_f64();
+    map.save(&cfg.paths())?;
+    Ok(map)
+}

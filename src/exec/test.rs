@@ -1,6 +1,6 @@
 use crate::exec::process::{
-    run_exact_capture_output_with_env, run_exact_with_env, run_go_exact_with_env, RunStatus,
-    TestExecKind,
+    run_exact_capture_output_with_env, run_exact_with_env, run_go_exact_with_env,
+    run_swift_exact_with_env, RunStatus, TestExecKind,
 };
 use crate::types::{Outcome, PlannedMutant, TestObservation, TestVerdict};
 use crate::util::duration_from_secs;
@@ -410,6 +410,15 @@ pub fn run_mutant_tests_against(
             };
             return Ok((status, wall, cpu, output));
         }
+        if spec.kind == TestExecKind::SwiftTest {
+            return run_swift_exact_with_env(
+                &spec.binary,
+                &spec.test_name,
+                &spec.cwd,
+                spec.timeout,
+                &spec.env,
+            );
+        }
         if spec.capture {
             run_exact_capture_output_with_env(
                 &spec.binary,
@@ -443,6 +452,8 @@ pub fn run_mutant_tests_against(
 /// with no mutant active and `QS_RECORD_SITES` pointing at a per-test file.
 #[derive(Debug, Default)]
 pub struct SiteRecording {
+    /// Tests the harness explicitly reported as disabled on this host.
+    pub skipped: Vec<String>,
     /// Test id (name when the manifest has no id) -> site ids it entered.
     pub sites_by_test: std::collections::HashMap<String, std::collections::BTreeSet<u32>>,
     /// Test id (or name) -> wall seconds of its green run under the schema
@@ -564,8 +575,9 @@ fn record_all(
                 recording.secs_by_test.insert(key.clone(), secs);
                 recording.sites_by_test.insert(key, sites);
             }
+            Err((RecordFailure::Skipped, _)) => recording.skipped.push(key),
             Err((RecordFailure::Fatal(why), output)) => {
-                anyhow::bail!("Go site recording {}: {why}: {output}", t.name)
+                anyhow::bail!("site recording {}: {why}: {output}", t.name)
             }
             Err((why, output)) => {
                 if !output.trim().is_empty() {
@@ -577,6 +589,7 @@ fn record_all(
             }
         }
     }
+    recording.skipped.sort();
     recording.not_green.sort();
     Ok(recording)
 }
@@ -656,6 +669,7 @@ fn record_pass(
 /// Why a test selects nothing.
 #[derive(Debug)]
 enum RecordFailure {
+    Skipped,
     TimedOut(Duration),
     Other(String),
     Fatal(String),
@@ -664,6 +678,7 @@ enum RecordFailure {
 impl std::fmt::Display for RecordFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            RecordFailure::Skipped => f.write_str("skipped"),
             RecordFailure::TimedOut(after) => f.write_str(&RunStatus::Timeout.describe(*after)),
             RecordFailure::Other(why) | RecordFailure::Fatal(why) => f.write_str(why),
         }
@@ -689,6 +704,10 @@ fn record_one(t: &ResolvedTest, index: usize, dir: &Path, timeout: Duration) -> 
         TestExecKind::RustLibtest => {
             run_exact_capture_output_with_env(&t.binary, &t.name, &t.cwd, timeout, &env)
                 .map_err(|err| other(format!("{err:#}")))?
+        }
+        TestExecKind::SwiftTest => {
+            run_swift_exact_with_env(&t.binary, &t.name, &t.cwd, timeout, &env)
+                .map_err(|err| (RecordFailure::Fatal(format!("{err:#}")), String::new()))?
         }
         TestExecKind::GoTest { short, .. } => {
             let (result, elapsed, cpu, output) =
@@ -724,19 +743,28 @@ fn record_one(t: &ResolvedTest, index: usize, dir: &Path, timeout: Duration) -> 
             )))
         }
         RunStatus::Timeout => return failed(RecordFailure::TimedOut(timeout)),
+        RunStatus::Skipped if t.kind == TestExecKind::SwiftTest => {
+            return failed(RecordFailure::Skipped)
+        }
         RunStatus::Skipped | RunStatus::HarnessFault => {
             return failed(RecordFailure::Fatal(status.describe(elapsed)))
         }
     }
     let text = fs::read_to_string(&path).map_err(|err| {
         let message = format!("read {}: {err}", path.display());
-        if matches!(t.kind, TestExecKind::GoTest { .. }) {
+        if matches!(
+            t.kind,
+            TestExecKind::GoTest { .. } | TestExecKind::SwiftTest
+        ) {
             (RecordFailure::Fatal(message), String::new())
         } else {
             other(message)
         }
     })?;
-    let sites = if matches!(t.kind, TestExecKind::GoTest { .. }) {
+    let sites = if matches!(
+        t.kind,
+        TestExecKind::GoTest { .. } | TestExecKind::SwiftTest
+    ) {
         if !text.is_empty() && !text.ends_with('\n') {
             return Err((
                 RecordFailure::Fatal("truncated site recording".into()),
@@ -777,6 +805,12 @@ fn resolve_tests(
     // name (`test_parse` in tests/test_version.rs and tests/test_identifier.rs);
     // a name match must never shadow a later exact id match.
     let find = |want: &crate::types::TestInfo| -> Option<&ManifestTest> {
+        if manifest.language == crate::lang::Language::Swift {
+            return manifest
+                .tests
+                .iter()
+                .find(|t| !want.id.is_empty() && t.id == want.id);
+        }
         if manifest.language == crate::lang::Language::Go {
             return manifest
                 .tests
@@ -795,7 +829,10 @@ fn resolve_tests(
             .or_else(|| manifest.tests.iter().find(|t| t.name == want.name))
     };
     let tests: Vec<&ManifestTest> = if planned.tests.is_empty() {
-        if manifest.language == crate::lang::Language::Go {
+        if matches!(
+            manifest.language,
+            crate::lang::Language::Go | crate::lang::Language::Swift
+        ) {
             Vec::new()
         } else {
             manifest.tests.iter().collect()
@@ -805,8 +842,8 @@ fn resolve_tests(
         for wanted in &planned.tests {
             let Some(t) = find(wanted) else {
                 anyhow::ensure!(
-                    manifest.language != crate::lang::Language::Go,
-                    "Go manifest is missing test {} in package {}",
+                    manifest.language == crate::lang::Language::Rust,
+                    "manifest is missing test {} in package {}",
                     wanted.id,
                     wanted.package
                 );
@@ -818,10 +855,16 @@ fn resolve_tests(
         }
         picked
     };
-    let tests = if tests.is_empty() && manifest.language != crate::lang::Language::Go {
+    let tests = if tests.is_empty() && manifest.language == crate::lang::Language::Rust {
         manifest.tests.iter().collect::<Vec<_>>()
     } else {
         tests
+    };
+
+    let binary_root = if manifest.language == crate::lang::Language::Swift {
+        run_dir.canonicalize()?
+    } else {
+        run_dir.to_path_buf()
     };
 
     Ok(tests
@@ -843,6 +886,8 @@ fn resolve_tests(
                         short: manifest.go_provenance.as_ref().is_some_and(|p| p.short),
                         race: manifest.go_provenance.as_ref().is_some_and(|p| p.race),
                     }
+                } else if manifest.language == crate::lang::Language::Swift {
+                    TestExecKind::SwiftTest
                 } else {
                     TestExecKind::RustLibtest
                 },
@@ -851,11 +896,11 @@ fn resolve_tests(
                     .unwrap_or(0.001),
                 id: t.id.clone(),
                 name: t.name.clone(),
-                binary: run_dir.join(&t.binary),
-                env: if manifest.language == crate::lang::Language::Go {
-                    Vec::new()
-                } else {
+                binary: binary_root.join(&t.binary),
+                env: if manifest.language == crate::lang::Language::Rust {
                     nextest_like_env(&manifest, &t.package, &cwd)
+                } else {
+                    Vec::new()
                 },
                 cwd,
                 duration_secs: planned

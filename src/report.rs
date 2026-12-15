@@ -77,10 +77,10 @@ pub fn print_outcomes_for_language(
     language: crate::lang::Language,
     build_invocations: u64,
 ) {
-    let tool = if language == crate::lang::Language::Go {
-        "go"
-    } else {
-        "cargo"
+    let tool = match language {
+        crate::lang::Language::Go => "go",
+        crate::lang::Language::Swift => "swift",
+        crate::lang::Language::Rust => "cargo",
     };
     let c = OutcomeCounts::from_outcomes(outcomes);
     eprintln!(
@@ -164,6 +164,8 @@ pub fn write_json_with_metadata(
         go_provenance
             .as_ref()
             .map(|p| format!("{}-{}", p.goos, p.goarch))
+    } else if language == Some(crate::lang::Language::Swift) {
+        None
     } else {
         crate::target::host_triple(Path::new(".")).ok()
     };

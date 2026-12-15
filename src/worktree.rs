@@ -112,6 +112,10 @@ pub fn root(repo: &Repo) -> PathBuf {
 pub fn root_for(repo: &Repo, language: crate::lang::Language, prefix: &str) -> PathBuf {
     match language {
         crate::lang::Language::Rust => root(repo),
+        crate::lang::Language::Swift => repo
+            .common_dir
+            .join("quicksilver-swift")
+            .join(crate::lang::workspace_key(prefix)),
         crate::lang::Language::Go => repo
             .common_dir
             .join("quicksilver-go")
@@ -120,12 +124,25 @@ pub fn root_for(repo: &Repo, language: crate::lang::Language, prefix: &str) -> P
 }
 
 /// An exclusive workspace lock stored outside the trees removed by clean.
-pub struct GoWorkspaceLock(std::fs::File);
+pub struct WorkspaceLock(std::fs::File);
 
-impl GoWorkspaceLock {
+pub type GoWorkspaceLock = WorkspaceLock;
+
+impl WorkspaceLock {
     pub fn acquire(repo: &Repo, prefix: &str) -> Result<Self> {
+        Self::acquire_for(repo, prefix, crate::lang::Language::Go)
+    }
+
+    pub(crate) fn acquire_for(
+        repo: &Repo,
+        prefix: &str,
+        language: crate::lang::Language,
+    ) -> Result<Self> {
         use std::os::fd::AsRawFd;
-        let dir = repo.common_dir.join("quicksilver-go").join(".locks");
+        let dir = root_for(repo, language, prefix)
+            .parent()
+            .context("missing workspace root")?
+            .join(".locks");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.lock", crate::lang::workspace_key(prefix)));
         let file = std::fs::OpenOptions::new()
@@ -137,13 +154,13 @@ impl GoWorkspaceLock {
             .with_context(|| format!("open workspace lock {}", path.display()))?;
         // SAFETY: file owns a valid descriptor for the lifetime of the guard.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("lock Go workspace");
+            return Err(std::io::Error::last_os_error()).context("lock language workspace");
         }
         Ok(Self(file))
     }
 }
 
-impl Drop for GoWorkspaceLock {
+impl Drop for WorkspaceLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
         // SAFETY: the descriptor is still owned by the guard.
@@ -198,7 +215,7 @@ pub fn ensure_in(repo: &Repo, root: &Path, name: &str, commit: &str) -> Result<P
     Ok(path)
 }
 
-/// Refresh a Go worker and remove generated source while retaining its state.
+/// Refresh a worker and remove generated source while retaining its state.
 pub fn ensure_clean_in(repo: &Repo, root: &Path, name: &str, commit: &str) -> Result<PathBuf> {
     let path = ensure_in(repo, root, name, commit)?;
     git(&path, &["clean", "-ffdx", "-e", "/.quicksilver"])?;
