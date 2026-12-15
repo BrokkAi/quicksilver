@@ -104,15 +104,17 @@ sources. It maps functions and methods, including actor methods and
 `async throws` functions. Built-ins cover common numeric, Boolean, string,
 optional and void returns. The map lists unsupported declarations in
 `dropped`. Local functions inside a mapped function belong to its body.
-Quicksilver checks the target's tracked sources for declarations and generic
-parameters that shadow standard types. It can omit literal replacements
-when a type name is ambiguous. SwiftSyntax cannot resolve types imported
-from other modules.
-Instrumentation can change column numbers, so Quicksilver reports and
-skips files containing an explicit Swift `#column` expression. Comments
-and ordinary strings mentioning `#column` are safe. Calls to a function
-whose default argument uses `#column` in another file may still see a
-different column.
+Quicksilver checks the target's SwiftPM sources, including staged bindings,
+for declarations and generic parameters that shadow standard types. It can
+omit literal replacements when a type name is ambiguous. SwiftSyntax cannot
+resolve types imported from other modules.
+
+Instrumentation can move source lines and columns. Both workflows report
+and skip files containing explicit `#line`, `#column` or `#sourceLocation`
+syntax. Quicksilver also rejects edits that introduce those expressions or
+directives. Comments and ordinary strings mentioning them are safe. Calls
+whose default arguments use source locations declared elsewhere may still
+observe a different line or column.
 
 Keep relative package dependencies in the same repository. Prepare any
 ignored local `.xcframework` and generated Swift bindings before running

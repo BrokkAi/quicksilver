@@ -109,7 +109,8 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
             continue;
         }
         // An extension can use a generic parameter declared in another
-        // source file, even when --file selects only the extension.
+        // source file, and a staged binding can shadow a standard type.
+        // Limit mutations only after analyzing the entire compiled target.
         let contents = sources
             .iter()
             .map(|path| {
@@ -120,7 +121,8 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
             .collect::<Result<Vec<_>>>()?;
         let types = syntax::target_types(&paths.session, &contents)?;
         for (path, source) in sources.iter().zip(contents) {
-            if globs.as_ref().is_some_and(|g| !g.is_match(path)) {
+            if !package.tracked.contains(path) || globs.as_ref().is_some_and(|g| !g.is_match(path))
+            {
                 continue;
             }
             let functions = syntax::scan_with_types(&paths.session, &source, Some(&types))
@@ -128,7 +130,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
             if let Some(reason) = functions
                 .first()
                 .and_then(|f| f.dropped.as_deref())
-                .filter(|reason| reason.contains("#column"))
+                .filter(|reason| reason.starts_with("file contains #"))
             {
                 eprintln!("skipping {path}: {reason}");
             }

@@ -30,16 +30,22 @@ struct Request: Codable {
 }
 
 // Inspect the entire file, including signatures, closures, and inactive #if clauses.
-final class ColumnFinder: SyntaxVisitor {
-  var found = false
+final class LocationFinder: SyntaxVisitor {
+  var found: String?
   override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind {
-    if node.macroName.text == "column" { found = true }
+    if found == nil && ["line", "column"].contains(node.macroName.text) {
+      found = "#" + node.macroName.text
+    }
+    return .visitChildren
+  }
+  override func visit(_ node: PoundSourceLocationSyntax) -> SyntaxVisitorContinueKind {
+    if found == nil { found = "#sourceLocation" }
     return .visitChildren
   }
 }
 
-func containsColumn(_ tree: some SyntaxProtocol) -> Bool {
-  let finder = ColumnFinder(viewMode: .sourceAccurate)
+func locationUse(_ tree: some SyntaxProtocol) -> String? {
+  let finder = LocationFinder(viewMode: .sourceAccurate)
   finder.walk(tree)
   return finder.found
 }
@@ -387,11 +393,11 @@ func run(_ request: Request) throws -> Any {
   typeNames.walk(tree)
   let visitor = Collector(request.source, typeNames)
   visitor.walk(tree)
-  let hasColumn = containsColumn(tree)
+  let location = locationUse(tree)
   if request.cmd == "scan" {
-    if hasColumn {
+    if let location {
       for index in visitor.functions.indices {
-        visitor.functions[index].dropped = "file contains #column"
+        visitor.functions[index].dropped = "file contains \(location)"
         visitor.functions[index].replacements = []
       }
     }
@@ -418,8 +424,8 @@ func run(_ request: Request) throws -> Any {
     return try JSONSerialization.jsonObject(with: encoder.encode(visitor.functions))
   }
   guard request.cmd == "render" else { throw NSError(domain: "unknown command", code: 1) }
-  guard !hasColumn || (request.arms ?? []).isEmpty else {
-    throw NSError(domain: "cannot instrument file containing #column", code: 1)
+  if let location, !(request.arms ?? []).isEmpty {
+    throw NSError(domain: "cannot instrument file containing \(location)", code: 1)
   }
   var bytes = Array(request.source.utf8)
   var edits: [(Int, Int, String)] = []
@@ -430,8 +436,6 @@ func run(_ request: Request) throws -> Any {
     }
     let end = block.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
     let original = String(decoding: bytes[arm.key..<end], as: UTF8.self)
-    // Swift treats a bare carriage return as a lexical newline, but counts only
-    // line feeds in #line. Generated lines must not shift the original source.
     var text = "{ _ = __QuicksilverRuntime.site_\(arm.key); "
     for (index, variant) in arm.variants.enumerated() {
       guard variant.count == 2,
@@ -439,12 +443,10 @@ func run(_ request: Request) throws -> Any {
         variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}")
       else { throw NSError(domain: "invalid replacement", code: 1) }
       let variantTree = Parser.parse(source: "func __qs() " + variant[1])
-      guard !containsColumn(variantTree) else {
-        throw NSError(domain: "replacement contains #column", code: 1)
+      if let location = locationUse(variantTree) {
+        throw NSError(domain: "replacement contains \(location)", code: 1)
       }
       let replacement = addReturn(variant[1], isVoid)
-        .replacingOccurrences(of: "\r\n", with: "\r")
-        .replacingOccurrences(of: "\n", with: "\r")
       text +=
         "\(index == 0 ? "if" : "else if") __QuicksilverRuntime.active(\(swiftLiteral(variant[0]))) \(replacement) "
     }

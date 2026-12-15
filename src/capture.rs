@@ -775,11 +775,12 @@ fn split_swift(
             range.fqn
         );
         let f = matches[0];
-        ensure!(
-            f.dropped.is_none(),
-            "Swift function {} is invalid or unsupported",
-            range.fqn
-        );
+        if let Some(reason) = &f.dropped {
+            anyhow::bail!(
+                "Swift function {} is invalid or unsupported: {reason}",
+                range.fqn
+            );
+        }
         let body = edited
             .get(f.body_start_byte..f.body_end_byte)
             .context("invalid Swift body range")?;

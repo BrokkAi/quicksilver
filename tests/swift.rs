@@ -7,8 +7,8 @@ use std::{
 
 const SOURCE: &str = r##"import Sibling
 
-// #column in a comment and a string is not a source-location expression.
-private let columnText = "#column"
+// #column #line #sourceLocation in a comment are not source-location expressions.
+private let columnText = "#column #line #sourceLocation"
 
 public struct Store {
     public init() {}
@@ -27,8 +27,6 @@ public struct GenericBox<Bool> {
     public init(_ item: Bool) { self.item = item }
     public func unwrap() -> Bool { item }
 }
-
-public func sourceLine() -> Int { return #line }
 
 public func platformFlag() -> Bool {
     #if os(macOS)
@@ -52,6 +50,11 @@ public actor Counter {
 }
 "##;
 
+const LINE_SOURCE: &str = "public func sourceLine() -> Int { return #line }\n";
+const LOCATION_SOURCE: &str = r#"#sourceLocation(file: "FixtureOriginal.swift", line: 700)
+public func relocatedValue() -> Int { return 7 }
+#sourceLocation()
+"#;
 const COLUMN_SOURCE: &str = "public func sourceColumn() -> Int { return #column }\npublic func excludedValue() -> Int { return 9 }\n";
 
 fn write(root: &Path, path: &str, content: &str) {
@@ -181,6 +184,8 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
     let source_path = "nested/target/Fixture.swift";
     write(&root, source_path, SOURCE);
     write(&root, "nested/target/Column.swift", COLUMN_SOURCE);
+    write(&root, "nested/target/Line.swift", LINE_SOURCE);
+    write(&root, "nested/target/Location.swift", LOCATION_SOURCE);
     write(
         &root,
         "nested/target/GenericExtension.swift",
@@ -204,6 +209,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertTrue(GenericBox(true).extendedValue())
         XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
         XCTAssertEqual(sourceColumn(), __SOURCE_COLUMN__)
+        XCTAssertEqual(relocatedValue(), 7)
         XCTAssertNil(ProcessInfo.processInfo.environment["FIXTURE_INHERITED"])
         XCTAssertEqual(ProcessInfo.processInfo.environment["FIXTURE_TEST"], "test-ok")
     }
@@ -220,9 +226,9 @@ final class FixtureTests: XCTestCase {
 "#
         .replace(
             "__SOURCE_LINE__",
-            &(SOURCE
+            &(LINE_SOURCE
                 .lines()
-                .position(|line| line.contains("public func sourceLine()"))
+                .position(|line| line.contains("#line"))
                 .unwrap()
                 + 1)
             .to_string(),
@@ -316,15 +322,26 @@ final class FixtureTests: XCTestCase {
         );
         fs::write(&compiler_log, "").unwrap();
     }
-    assert!(
-        String::from_utf8_lossy(&list.stderr)
-            .contains("skipping target/Column.swift: file contains #column"),
-        "{}",
-        String::from_utf8_lossy(&list.stderr)
-    );
+    let check_diagnostics = |out: &Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for (file, marker) in [
+            ("Column.swift", "#column"),
+            ("Line.swift", "#line"),
+            ("Location.swift", "#sourceLocation"),
+        ] {
+            assert!(
+                stderr.contains(&format!("skipping target/{file}: file contains {marker}")),
+                "{stderr}"
+            );
+        }
+    };
+    check_diagnostics(&list);
     let list = String::from_utf8_lossy(&list.stdout);
     assert!(
-        !list.contains("sourceColumn()") && !list.contains("excludedValue()"),
+        !list.contains("sourceColumn()")
+            && !list.contains("excludedValue()")
+            && !list.contains("sourceLine()")
+            && !list.contains("relocatedValue()"),
         "{list}"
     );
     assert!(
@@ -353,7 +370,8 @@ final class FixtureTests: XCTestCase {
         );
     }
 
-    must(&["map"]);
+    let mapped = must(&["map"]);
+    check_diagnostics(&mapped);
     #[cfg(unix)]
     {
         let invocations = fs::read_to_string(&compiler_log).unwrap();
@@ -368,9 +386,13 @@ final class FixtureTests: XCTestCase {
     let map = json(&map_path);
     let sites = map["sites"].as_array().unwrap();
     assert!(
-        !sites.iter().any(|s| s["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("Column.swift"))),
+        !sites.iter().any(|s| s["path"].as_str().is_some_and(|p| [
+            "Column.swift",
+            "Line.swift",
+            "Location.swift"
+        ]
+        .iter()
+        .any(|file| p.ends_with(file)))),
         "{map}"
     );
     let site = |name: &str| {
@@ -410,6 +432,21 @@ final class FixtureTests: XCTestCase {
         includes("checksCounter", &value) && !includes("checksCounter", &flag),
         "{map}"
     );
+
+    let location_edit =
+        SOURCE.replace("return siblingValue()\n", "return siblingValue() + #line\n");
+    write(&root, source_path, &location_edit);
+    let refused = run(&["build"]);
+    assert!(
+        !refused.status.success(),
+        "build accepted a location-sensitive edit"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("file contains #line"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    write(&root, source_path, SOURCE);
 
     // Build each edited mutant separately against the same committed baseline.
     let missed = SOURCE.replace("default: return false", "default: return true");

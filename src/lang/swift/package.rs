@@ -8,7 +8,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(crate) struct Package {
+    // SwiftPM compiles staged bindings too. Only tracked source files can
+    // supply mutation sites, but every source contributes type declarations.
     pub sources: BTreeMap<String, Vec<String>>,
+    pub tracked: BTreeSet<String>,
     pub fingerprint: String,
     pub target: String,
     pub resolution: Option<Vec<u8>>,
@@ -483,23 +486,18 @@ pub(crate) fn prepare(
                 .strip_prefix(&selected_rel)
                 .context("source escapes package")?;
             let repo_path = package_path.to_str().context("non-UTF8 source path")?;
-            if tracked.contains(repo_path) {
-                let full = tree.join(&path).canonicalize()?;
-                if !full.starts_with(&selected) {
-                    bail!("source escapes package: {}", repo_path);
-                }
-                files.push(
-                    path.strip_prefix(&selected_rel)?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+            let full = tree.join(&path).canonicalize()?;
+            if !full.starts_with(&selected) {
+                bail!("source escapes package: {}", repo_path);
             }
+            files.push(repo_path.to_owned());
         }
         files.sort();
         sources.insert(name.to_owned(), files);
     }
     Ok(Package {
         sources,
+        tracked,
         target,
         resolution,
         fingerprint: format!("{:x}", hash.finalize()),

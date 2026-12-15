@@ -22,6 +22,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:16Z) Validated the controlled Swift environment, timeout changes, explicit source columns and partially tracked frameworks.
 - [x] (2026-12-15 04:22Z) Verified slow baseline timing, directory boundaries, untracked worker inputs and Linux XCTest diagnostics in library tests.
 - [x] (2026-12-15 04:33Z) Verified function, enclosing type and cross-file generic shadows, plus changes to executable permissions on local Swift artifacts.
+- [x] (2026-12-15 04:43Z) Validated the shared source-location exclusion and type analysis of staged Swift bindings.
 
 ## Surprises & Discoveries
 
@@ -51,6 +52,8 @@ On 2026-12-15 Codex chose to store the resolved dependencies with the coverage m
 
 On 2026-12-15 the user selected a controlled Swift environment. Keep both workflows, pass a fixed set of inherited variables plus configured inputs to Swift commands and include timeout settings in the execution digest. Skip files with explicit #column expressions because inserting the switch moved a probe from column 31 to 125. Merge ignored library payloads into the committed framework tree on setup and validate the complete snapshot on resume.
 
+On 2026-12-15 the user extended the same exclusion to #line and #sourceLocation. A multiline edit returned 5 when compiled directly and 2 when activated in the instrumented binary. Remove newline rewriting, skip explicit location syntax in both workflows, and reject edits introducing it. The 24 production files in the two Autocull targets had no occurrences. Generated bindings can shadow standard types, so analyze the entire SwiftPM target before filtering the sites to tracked files.
+
 ## Outcomes & Retrospective
 
 
@@ -78,6 +81,7 @@ From the Quicksilver repository with Git, Cargo and Swift 6 on PATH, run the fol
     cargo build --locked --bin quicksilver
     cargo test --locked --lib
     cargo test --locked --test swift
+    cargo test --locked --test swift_binding
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
 
@@ -141,3 +145,5 @@ Updated 2026-12-15 after the design check-in. The Swift CLI fixture confirmed th
 Updated 2026-12-15 after review of saved worker inputs and baseline timing. Include untracked fixtures in the receipt, count directory children in the artifact hash and retain the maximum observed wall time and CPU time independently. Verify Linux XCTest diagnostics with example output on macOS.
 
 Updated 2026-12-15 to treat execute permissions as part of the shared file hash. A generic type parameter can have the same name as a standard Swift type. In that scope, replacing a generic return value with an integer or Boolean literal could break the entire instrumented build.
+
+Updated 2026-12-15 after the second design check-in. The Swift CLI fixture skipped all three explicit location constructs and rejected an edit introducing #line. The separate macOS arm64 binding fixture retained the tracked Boolean mutation and suppressed both invalid integer replacements without making the ignored binding a mutation target.
