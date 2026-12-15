@@ -27,7 +27,7 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 22:37Z) Simplified capture and verified the native regression for separate #else branches with proof for either declaration. The Swift CLI and staged-binding tests also passed after the index changes.
 - [x] (2026-12-15 22:39Z) Verified edited capture across separate #else branches in the CLI fixture. The library tests passed with two ignored.
 - [x] (2026-12-15 22:42Z) Batched the selected targets by index store so each compilation unit is opened once per discovery.
-- [ ] Review, publish and verify the resulting commits.
+- [x] (2026-12-15 22:45Z) The multi-target regression passed. Review cleared 515dc4f..abea214. Pushed the implementation to origin/master and verified the remote commit with git ls-remote.
 
 
 ## Surprises & Discoveries
@@ -84,6 +84,8 @@ Two separate conditional blocks can each have an #else branch that defines the s
 
 
 The design limits behavior changes to Swift and its saved inputs. The CLI fixture recovered both Boolean mutations of Item.isEmpty and ordinary Void methods. Both built-in and edited variants were caught by the test suite. Implicit builder bodies still produced 13 and removing the explicit return on a witness was rejected. Unknown or ambiguous methods retain the existing drop reason. Ordinary non-builder protocol witnesses without an explicit return remain a conservative exclusion.
+
+Validation on macOS with Swift 6.4.4 passed the native Swift helper tests, strict Swift formatting checks, Cargo formatting, Clippy with warnings denied, 297 library tests (two ignored), and the swift, swift_binding and swift_index CLI tests. The two-target fixture confirmed caught mutations in both modules. A separate probe requested valid modules alongside a missing module and a missing file. Both valid modules retained their matches. The Cargo package listing included helper.swift, index.swift and index.h. Linux was not exercised locally.
 
 
 ## Context and Orientation
@@ -164,3 +166,5 @@ Revision 5, 2026-12-15. Moved name matching onto the tokens from discovery to su
 Revision 6, 2026-12-15. Reused the qualified names from discovery during edited capture to distinguish methods in separate fallback branches.
 
 Revision 7, 2026-12-15. Shared the unit inventory across targets within a single discovery and added a second indexed production module to the CLI fixture.
+
+Revision 8, 2026-12-15. Recorded final validation and verified publication of the reviewed implementation.
