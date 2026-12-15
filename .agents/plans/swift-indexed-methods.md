@@ -1,0 +1,116 @@
+# Recover ordinary Swift methods on conforming types
+
+
+This living ExecPlan follows `.agents/PLANS.md`.
+
+
+## Purpose / Big Picture
+
+
+Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is `{ count == 0 }` and Item conforms to Codable. Adding a protocol or superclass should leave unrelated handwritten methods available for mutation. Swift can also infer a result builder from a protocol requirement. A result builder combines expressions in a body and can change the value of even one expression. Inserting a return can silently turn off that transformation. Use the compiler index to identify ordinary methods safely.
+
+
+## Progress
+
+
+- [x] (2026-12-15 21:04Z) Probed Swift 6.4.4 on macOS with an imported builder protocol, separate extension conformance, ordinary helpers and the Codable reproduction.
+- [x] (2026-12-15 21:40Z) Assigned the index reader, SwiftPM build support, SwiftSyntax policy, capture and CLI tests to parallel workers.
+- [ ] Connect compiler evidence to discovery, recorded maps, capture and rendering.
+- [ ] Verify native tests and actual SwiftPM workflows including conservative fallback.
+- [ ] Review, publish and verify the resulting commits.
+
+
+## Surprises & Discoveries
+
+
+An index store contains records for files and units that describe which records belong to a compilation. An incremental build leaves old records on disk. A method can implement a requirement through a conformance declared in another file. The compiler can record that relationship at the extension instead of at the method definition. Joining the records for the current target by the compiler's stable symbol identifier handles that case.
+
+The Swift symbol graph option for skipping protocol implementations still emitted a documented builder witness in a probe. Searching a dumped syntax tree for builder temporaries missed an empty body and caught unrelated nested closures.
+
+
+## Decision Log
+
+
+- Decision: Keep SwiftSyntax in charge of declarations and replacements. Use a native reader of the selected Swift toolchain's libIndexStore to supply ordinary method name offsets for each target and file.
+  Rationale: Synthesized members have no handwritten declaration. The compiler can resolve imported requirements in the actual build, including when an explicit return has suppressed result builder inference.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Use an isolated SwiftPM index for the unmodified build. For list, build only when the current scanner reports potential implicit builder witnesses.
+  Rationale: Stale or incomplete index data cannot safely identify ordinary methods. The existing baseline build can produce the index for map and run. A list failure to obtain evidence leaves the previous conservative behavior in place.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Keep potentially affected witnesses excluded if no unconditional function-scope return is present. Apply evidence only to the same declaration when its body shifts.
+  Rationale: A witness relation does not tell us which requirement carries a result builder. An edited body may remove the return that suppressed inference in the original.
+  Date/Author: 2026-12-15, Codex.
+
+
+## Outcomes & Retrospective
+
+
+The design limits changes to Swift and its saved inputs. Unknown or ambiguous methods retain the existing drop reason. Ordinary non-builder protocol witnesses without an explicit return remain a conservative exclusion.
+
+
+## Context and Orientation
+
+
+At 515dc4f the SwiftSyntax visitor in `src/lang/swift/helper.swift` always supplies the default unknown builder context. `src/lang/swift/mod.rs` discovers declarations, creates a map from sites to tests and compiles instrumented originals. `src/lang/swift/test_run.rs` invokes SwiftPM. `src/lang/swift/syntax.rs` compiles and invokes the embedded Swift helper. `src/sitemap.rs` stores SwiftInputs. `src/capture.rs` and `src/lang/swift/capture.rs` rescan the original and edited bodies and require all bytes elsewhere to agree.
+
+
+## Plan of Work
+
+
+### Milestone 1. Native evidence
+
+
+In `src/lang/swift/index.swift` read current Swift compilation units, definitions and protocol implementation or override relationships. Use a small imported C header for the index string type. Test against SwiftPM scratch builds and match source files by absolute path. A missing definition or a witness must never gain permission to bypass the guard.
+
+
+### Milestone 2. Consistent policy
+
+
+Pass original UTF-8 name positions through the helper's discover, render and paired scan requests. Persist the positions by target and file alongside type shadows. Check the helper source fingerprint and all map inputs before reuse. Run the native script and capture tests to check changed body lengths and edits that remove an explicit return.
+
+
+### Milestone 3. CLI coverage
+
+
+Use SwiftPM's index during the baseline build. Keep listing usable when no index can be read. Exercise local and imported builders, ordinary methods and generated members with tracked Swift fixtures. Ensure a real builder produces 13 for the original and for the instrumented baseline. Document the cost of listing ambiguous methods and remaining exclusions.
+
+
+## Concrete Steps
+
+
+From the repository root with the pinned Rust toolchain and Swift 6 host libraries, run
+
+    scripts/test-swift-helper.sh
+    cargo fmt --all --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked --lib
+    cargo test --locked --test swift --test swift_binding
+    cargo package --locked --list
+
+Include the new index integration test target when separate. Check that the Swift reader and header are in the package. Use the default Cargo setup and leave the Rust build cache configuration unchanged.
+
+
+## Validation and Acceptance
+
+
+From a committed Swift package containing the reproduction, `quicksilver --lang swift list` should print two Boolean choices for isEmpty. Map and run must agree with list. A Void helper should be instrumented. For a real builder, skip implicit bodies and reject edits that remove the explicit return which made the mapped method safe. Missing or ambiguous evidence must preserve the original reason. Keep explicit attributes and generated members subject to the existing exclusions.
+
+
+## Idempotence and Recovery
+
+
+Use new temporary fixtures and isolated scratch builds. Never infer an ordinary method from a missing record alone. On an unavailable index return to the syntax policy. Rebuild a stale Swift map with quicksilver map after the embedded helper changes.
+
+
+## Artifacts and Notes
+
+
+In the initial probe, both Item.isEmpty and a Void helper had only the parent relation on their definitions. An imported requirement had an override relation before and after removing its explicit return. These probes used the macOS Swift 6.4.4 toolchain.
+
+
+## Interfaces and Dependencies
+
+
+The Swift function `ordinaryMethods(library:store:module:files:)` returns one array of byte offsets per input file. The Rust adapter validates the shape. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
+
+Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation before integration.
