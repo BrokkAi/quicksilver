@@ -10,6 +10,10 @@ const SOURCE: &str = r##"import Sibling
 // #column #line #sourceLocation in a comment are not source-location expressions.
 private let columnText = "#column #line #sourceLocation"
 
+func close(_ fd: Int32) -> Int32 {
+    fatalError("package close should never be called by the recorder")
+}
+
 public struct Store {
     public init() {}
     @MainActor public func flag() async throws -> Bool {

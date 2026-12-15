@@ -24,6 +24,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:33Z) Verified function, enclosing type and cross-file generic shadows, plus changes to executable permissions on local Swift artifacts.
 - [x] (2026-12-15 04:43Z) Validated the shared source-location exclusion and type analysis of staged Swift bindings.
 - [x] (2026-12-15 04:48Z) Reused the mapped target's type summary in Swift capture, checked nested extension scopes and verified the runtime error marker with a failed recorder open.
+- [x] (2026-12-15 04:56Z) Rechecked Autocull in an isolated clone. The revised Swift implementation listed the same 84 AppleKit mutants and 39 UI mutants as the earlier runs.
 
 ## Surprises & Discoveries
 
@@ -152,3 +153,7 @@ Updated 2026-12-15 after the second design check-in. The Swift CLI fixture skipp
 Updated 2026-12-15 to keep extension lookup consistent across mapping, capture and rendering. The nested extension fixture uses an outer generic parameter named Int. The capture fixture uses a generic parameter named Void declared in a sibling file. Recorder I/O failures must stop coverage collection even when a test runner reports the process trap as a crash.
 
 Swift compiler probes also identified two ambiguous cases. An extension through a type alias can inherit a generic parameter with a different spelling from the one on the alias. A declaration named Swift can shadow the module used by the recorder. Store alias names in the target summary and avoid assuming the underlying type in alias extensions. Treat escaped identifiers the same as their plain spelling during lookup.
+
+Updated 2026-12-15 after review of the recorder. A package can provide a wrapper with the same signature as a system function. Calling that wrapper from a static site initializer could try to initialize the same site twice. Qualify the recorder's POSIX operations and constants by platform module and include a package-defined close function in the CLI fixture.
+
+The new wrapper also reproduced a Swift 6.4.4 compile failure during map. Its body called fatalError, and adding an explicit return required converting Never to Int32. Preserve direct calls to fatalError and preconditionFailure in single-expression bodies, including their Swift-qualified spellings.

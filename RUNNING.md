@@ -107,10 +107,14 @@ optional and void returns. The map lists unsupported declarations in
 Quicksilver checks the target's SwiftPM sources, including staged bindings,
 for declarations and generic parameters that shadow standard types. It
 omits literal replacements when a type name is ambiguous, including in
-extensions of type aliases. A declaration named `Swift` can prevent
-instrumentation of the target because the recorder uses the standard
-library by module name. SwiftSyntax cannot resolve types imported from
-other modules.
+extensions of type aliases. A type declaration named `Swift` or sharing
+the host's system module name (`Darwin` or `Glibc`) can prevent
+instrumentation of the target because the recorder uses those modules
+by name. SwiftSyntax cannot resolve types imported from other modules.
+When rewriting implicit returns, Quicksilver treats direct calls to
+`fatalError` and `preconditionFailure` as terminating the function.
+Custom overloads that return a value and other calls that return `Never`
+can cause an instrumented build to fail.
 
 Instrumentation can move source lines and columns. Both workflows report
 and skip files containing explicit `#line`, `#column` or `#sourceLocation`

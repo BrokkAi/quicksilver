@@ -51,11 +51,20 @@ func locationUse(_ tree: some SyntaxProtocol) -> String? {
   return finder.found
 }
 
+#if canImport(Darwin)
+  let posixModule = "Darwin"
+#elseif canImport(Glibc)
+  let posixModule = "Glibc"
+#else
+  #error("Swift helper requires Darwin or Glibc")
+#endif
+
 // File-local declarations may shadow standard library type spellings. Conservatively
 // consider declarations in any scope; generic parameters are tracked per enclosing type.
 let builtinTypeNames: Set<String> = [
   "Void", "Never", "Optional", "Bool", "Int", "Int8", "Int16", "Int32", "Int64",
   "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Double", "String", "Swift",
+  posixModule,
 ]
 
 func identifierName(_ token: TokenSyntax) -> String {
@@ -229,6 +238,8 @@ final class Collector: SyntaxVisitor {
     var reason: String? = nil
     if typeNames.names.contains("Swift") {
       reason = "Swift module is shadowed by a type declaration"
+    } else if typeNames.names.contains(posixModule) {
+      reason = "\(posixModule) module is shadowed by a type declaration"
     } else if (genericNames.contains("Swift") || throughAlias) && qualifiedName != nil {
       reason = "Swift-qualified return type may be shadowed"
     } else if local {
@@ -334,6 +345,21 @@ func returnOffsets(_ items: CodeBlockItemListSyntax) -> [Int] {
   default: expr = nil
   }
   guard let expr else { return [] }
+  if let call = expr.as(FunctionCallExprSyntax.self) {
+    let callee = call.calledExpression
+    let name: String?
+    if let reference = callee.as(DeclReferenceExprSyntax.self) {
+      name = identifierName(reference.baseName)
+    } else if let member = callee.as(MemberAccessExprSyntax.self),
+      let base = member.base?.as(DeclReferenceExprSyntax.self),
+      identifierName(base.baseName) == "Swift"
+    {
+      name = identifierName(member.declName.baseName)
+    } else {
+      name = nil
+    }
+    if name == "fatalError" || name == "preconditionFailure" { return [] }
+  }
   if expr.is(IfExprSyntax.self) || expr.is(SwitchExprSyntax.self) {
     let finder = BranchExitFinder(viewMode: .sourceAccurate)
     finder.walk(expr)
@@ -362,34 +388,25 @@ func runtime(_ arms: [Arm]) -> String {
   .joined(separator: "\n")
   return """
 
-    #if canImport(Darwin)
-    import func Darwin.getenv
-    import func Darwin.open
-    import func Darwin.write
-    import func Darwin.close
-    import var Darwin.O_WRONLY
-    import var Darwin.O_APPEND
-    #elseif canImport(Glibc)
-    import func Glibc.getenv
-    import func Glibc.open
-    import func Glibc.write
-    import func Glibc.close
-    import var Glibc.O_WRONLY
-    import var Glibc.O_APPEND
-    #endif
+    import func \(posixModule).getenv
+    import func \(posixModule).open
+    import func \(posixModule).write
+    import func \(posixModule).close
+    import var \(posixModule).O_WRONLY
+    import var \(posixModule).O_APPEND
     private enum __QuicksilverRuntime {
     \(sites)
         nonisolated static func record(_ id: Swift.UInt32) {
-            guard let path = getenv("QS_RECORD_SITES") else { return }
-            let fd = open(path, O_WRONLY | O_APPEND)
+            guard let path = \(posixModule).getenv("QS_RECORD_SITES") else { return }
+            let fd = \(posixModule).open(path, \(posixModule).O_WRONLY | \(posixModule).O_APPEND)
             guard fd >= 0 else { Swift.fatalError("__qs_rt_fatal: cannot open site record file") }
             let line = Swift.String(id) + "\\n"
-            let written = line.withCString { ptr in write(fd, ptr, line.utf8.count) }
+            let written = line.withCString { ptr in \(posixModule).write(fd, ptr, line.utf8.count) }
             guard written == line.utf8.count else { Swift.fatalError("__qs_rt_fatal: cannot write site record") }
-            guard close(fd) == 0 else { Swift.fatalError("__qs_rt_fatal: cannot close site record file") }
+            guard \(posixModule).close(fd) == 0 else { Swift.fatalError("__qs_rt_fatal: cannot close site record file") }
         }
         nonisolated static func active(_ arm: Swift.String) -> Swift.Bool {
-            guard let value = getenv("QS_MUTANT") else { return false }
+            guard let value = \(posixModule).getenv("QS_MUTANT") else { return false }
             return Swift.String(cString: value) == arm
         }
     }
