@@ -23,6 +23,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:22Z) Verified slow baseline timing, directory boundaries, untracked worker inputs and Linux XCTest diagnostics in library tests.
 - [x] (2026-12-15 04:33Z) Verified function, enclosing type and cross-file generic shadows, plus changes to executable permissions on local Swift artifacts.
 - [x] (2026-12-15 04:43Z) Validated the shared source-location exclusion and type analysis of staged Swift bindings.
+- [x] (2026-12-15 04:48Z) Reused the mapped target's type summary in Swift capture, checked nested extension scopes and verified the runtime error marker with a failed recorder open.
 
 ## Surprises & Discoveries
 
@@ -147,3 +148,7 @@ Updated 2026-12-15 after review of saved worker inputs and baseline timing. Incl
 Updated 2026-12-15 to treat execute permissions as part of the shared file hash. A generic type parameter can have the same name as a standard Swift type. In that scope, replacing a generic return value with an integer or Boolean literal could break the entire instrumented build.
 
 Updated 2026-12-15 after the second design check-in. The Swift CLI fixture skipped all three explicit location constructs and rejected an edit introducing #line. The separate macOS arm64 binding fixture retained the tracked Boolean mutation and suppressed both invalid integer replacements without making the ignored binding a mutation target.
+
+Updated 2026-12-15 to keep extension lookup consistent across mapping, capture and rendering. The nested extension fixture uses an outer generic parameter named Int. The capture fixture uses a generic parameter named Void declared in a sibling file. Recorder I/O failures must stop coverage collection even when a test runner reports the process trap as a crash.
+
+Swift compiler probes also identified two ambiguous cases. An extension through a type alias can inherit a generic parameter with a different spelling from the one on the alias. A declaration named Swift can shadow the module used by the recorder. Store alias names in the target summary and avoid assuming the underlying type in alias extensions. Treat escaped identifiers the same as their plain spelling during lookup.

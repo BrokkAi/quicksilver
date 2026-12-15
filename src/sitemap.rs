@@ -47,10 +47,11 @@ pub struct MapSite {
 }
 
 /// Standard type spellings shadowed by declarations in a Swift target.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SwiftShadows {
     pub names: Vec<String>,
     pub generics: BTreeMap<String, Vec<String>>,
+    pub aliases: Vec<String>,
 }
 
 /// Keep the exact resolution with its coverage, including when the package

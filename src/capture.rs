@@ -751,10 +751,12 @@ fn split_swift(
     edited: &str,
     ranges: &[BodyRange],
     session: &Path,
+    shadows: &crate::sitemap::SwiftShadows,
 ) -> Result<Vec<(u32, String)>> {
+    use crate::lang::swift::syntax::scan_with_types;
     use anyhow::{ensure, Context};
-    let before = crate::lang::swift::syntax::scan(session, original)?;
-    let after = crate::lang::swift::syntax::scan(session, edited)?;
+    let before = scan_with_types(session, original, Some(shadows))?;
+    let after = scan_with_types(session, edited, Some(shadows))?;
     let mut pairs = Vec::new();
     for range in ranges {
         let source = before
@@ -917,20 +919,27 @@ fn capture_files(
         .with_context(|| format!("{rel} at {} is not UTF-8", map.commit))?;
         if map.language == crate::lang::Language::Swift {
             let session = session.context("Swift capture requires a syntax session")?;
-            let bodies = match split_swift(&original, &edited, ranges, session) {
+            let site = map.site(ranges[0].site_id).expect("site from the same map");
+            let shadows = map
+                .swift_inputs
+                .as_ref()
+                .and_then(|inputs| inputs.shadows.get(&site.package))
+                .with_context(|| format!("missing Swift type information for {}", site.package))?;
+            let split =
+                |candidate: &str| split_swift(&original, candidate, ranges, session, shadows);
+            let bodies = match split(&edited) {
                 Ok(bodies) => bodies,
                 Err(why) if opts.skip_outside_bodies => {
                     // Validate the map and scanner before treating candidate failures as dropped edits.
-                    split_swift(&original, &original, ranges, session)
+                    split(&original)
                         .with_context(|| format!("`{rel}`: cannot validate Swift map"))?;
-                    let (kept, lines) = keep_hunks(&original, &edited, |candidate| {
-                        split_swift(&original, candidate, ranges, session).is_ok()
-                    });
+                    let (kept, lines) =
+                        keep_hunks(&original, &edited, |candidate| split(candidate).is_ok());
                     dropped.push(format!(
                         "`{rel}`: dropped unsafe or outside-body edits at line(s) {} of the edited file: {why:#}",
                         lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
                     ));
-                    match split_swift(&original, &kept, ranges, session) {
+                    match split(&kept) {
                         Ok(bodies) => bodies,
                         Err(why) => {
                             dropped.push(format!("`{rel}`: dropped incompatible edits: {why:#}"));
@@ -1649,13 +1658,15 @@ mod swift_capture_tests {
             start: f.body_start_byte,
             end: f.body_end_byte,
         }];
-        let result = split_swift(original, edited, &ranges, session.path()).unwrap();
+        let shadows = Default::default();
+        let result = split_swift(original, edited, &ranges, session.path(), &shadows).unwrap();
         assert_eq!(result, vec![(1, "{ return #\"{ raw }\"# }".into())]);
         assert!(split_swift(
             original,
             &format!("// changed\n{edited}"),
             &ranges,
-            session.path()
+            session.path(),
+            &shadows,
         )
         .is_err());
     }
@@ -1686,13 +1697,13 @@ mod swift_capture_tests {
         let sources = [
             (
                 "a.swift",
-                "// header\nfunc a() -> Int {\n    return 1\n}\n",
-                "// changed\nfunc a() -> Int {\n    return 2\n}\n",
+                "// header\nstruct Container<Void> {}\nfunc a() -> Int {\n    return 1\n}\n",
+                "// changed\nstruct Container<Void> {}\nfunc a() -> Int {\n    return 2\n}\n",
             ),
             (
                 "b.swift",
-                "func b() -> Int {\n    return 1\n}\n",
-                "func b() -> Int {\n    return 2\n}\n",
+                "struct Unrelated { typealias Void = String }\nextension Container { func b(_ x: Void, _ y: Void) -> Void { return x } }\n",
+                "struct Unrelated { typealias Void = String }\nextension Container { func b(_ x: Void, _ y: Void) -> Void { return y } }\n",
             ),
             (
                 "c.swift",
@@ -1715,11 +1726,22 @@ mod swift_capture_tests {
         ]);
         let commit = crate::worktree::head(root).unwrap();
         let session = tempfile::tempdir().unwrap();
+        // The extension in b.swift depends on the generic parameter declared in a.swift.
+        let originals = sources
+            .iter()
+            .map(|(_, s, _)| s.to_string())
+            .collect::<Vec<_>>();
+        let shadows = crate::lang::swift::syntax::target_types(session.path(), &originals).unwrap();
         let sites = sources
             .iter()
             .enumerate()
             .map(|(i, (path, original, _))| {
-                let functions = crate::lang::swift::syntax::scan(session.path(), original).unwrap();
+                let functions = crate::lang::swift::syntax::scan_with_types(
+                    session.path(),
+                    original,
+                    Some(&shadows),
+                )
+                .unwrap();
                 let f = &functions[0];
                 crate::sitemap::MapSite {
                     site_id: i as u32 + 1,
@@ -1742,7 +1764,7 @@ mod swift_capture_tests {
             language: crate::lang::Language::Swift,
             go_provenance: None,
             swift_inputs: Some(crate::sitemap::SwiftInputs {
-                shadows: Default::default(),
+                shadows: BTreeMap::from([("p".into(), shadows)]),
                 execution_digest: "test".into(),
                 fingerprint: "test".into(),
                 resolution: None,
@@ -1796,7 +1818,11 @@ mod swift_capture_tests {
         assert!(result
             .mutants
             .iter()
-            .all(|m| m.edits[0].body.contains("return 2")));
+            .any(|m| m.edits[0].body.contains("return 2")));
+        assert!(result
+            .mutants
+            .iter()
+            .any(|m| m.edits[0].body == "{ return y }"));
         assert_eq!(result.dropped.len(), 2);
         assert!(result.dropped.iter().any(|d| d.contains("a.swift")));
         assert!(result.dropped.iter().any(|d| d.contains("c.swift")));

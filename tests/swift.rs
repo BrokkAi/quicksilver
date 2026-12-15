@@ -28,6 +28,10 @@ public struct GenericBox<Bool> {
     public func unwrap() -> Bool { item }
 }
 
+struct Outer<Int> {
+    struct Inner { let value: Int }
+}
+
 public func platformFlag() -> Bool {
     #if os(macOS)
     siblingValue() == 7
@@ -189,7 +193,7 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
     write(
         &root,
         "nested/target/GenericExtension.swift",
-        "public extension GenericBox { func extendedValue() -> Bool { unwrap() } }\n",
+        "public extension GenericBox { func extendedValue() -> Bool { unwrap() } }\nextension Outer.Inner { func nestedValue() -> Int { value } }\n",
     );
     write(
         &root,
@@ -207,6 +211,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(identity(7), 7)
         XCTAssertTrue(GenericBox(true).unwrap())
         XCTAssertTrue(GenericBox(true).extendedValue())
+        XCTAssertEqual(Outer<Swift.Int>.Inner(value: 7).nestedValue(), 7)
         XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
         XCTAssertEqual(sourceColumn(), __SOURCE_COLUMN__)
         XCTAssertEqual(relocatedValue(), 7)
@@ -347,7 +352,8 @@ final class FixtureTests: XCTestCase {
     assert!(
         !list.contains("identity<")
             && !list.contains("GenericBox.unwrap()")
-            && !list.contains("GenericBox.extendedValue()"),
+            && !list.contains("GenericBox.extendedValue()")
+            && !list.contains("Outer.Inner.nestedValue()"),
         "generic shadowed types must not get literal replacements: {list}"
     );
     let platform_ids: std::collections::BTreeSet<_> = list

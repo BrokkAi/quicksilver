@@ -105,9 +105,12 @@ sources. It maps functions and methods, including actor methods and
 optional and void returns. The map lists unsupported declarations in
 `dropped`. Local functions inside a mapped function belong to its body.
 Quicksilver checks the target's SwiftPM sources, including staged bindings,
-for declarations and generic parameters that shadow standard types. It can
-omit literal replacements when a type name is ambiguous. SwiftSyntax cannot
-resolve types imported from other modules.
+for declarations and generic parameters that shadow standard types. It
+omits literal replacements when a type name is ambiguous, including in
+extensions of type aliases. A declaration named `Swift` can prevent
+instrumentation of the target because the recorder uses the standard
+library by module name. SwiftSyntax cannot resolve types imported from
+other modules.
 
 Instrumentation can move source lines and columns. Both workflows report
 and skip files containing explicit `#line`, `#column` or `#sourceLocation`

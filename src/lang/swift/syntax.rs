@@ -159,14 +159,14 @@ pub(crate) fn scan(session: &Path, source: &str) -> Result<Vec<Function>> {
     scan_with_types(session, source, None)
 }
 
-pub(super) fn target_types(session: &Path, sources: &[String]) -> Result<SwiftShadows> {
+pub(crate) fn target_types(session: &Path, sources: &[String]) -> Result<SwiftShadows> {
     Ok(serde_json::from_value(call(
         session,
         serde_json::json!({"cmd":"types", "source":"", "sources":sources}),
     )?)?)
 }
 
-pub(super) fn scan_with_types(
+pub(crate) fn scan_with_types(
     session: &Path,
     source: &str,
     shadows: Option<&SwiftShadows>,
@@ -257,6 +257,50 @@ exit 1
                 "second:-print-target-info",
                 "second:-I"
             ]
+        );
+    }
+
+    #[test]
+    fn type_shadows_cover_cross_file_aliases_and_escaped_swift_type() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let session = tempfile::tempdir().unwrap();
+        let sources = [
+            "struct Outer<Int> { struct Inner { let value: Int } }".to_string(),
+            "typealias Alias<T> = Outer<T>.Inner".to_string(),
+            "extension Alias { func identity() -> Int { value } }".to_string(),
+            "struct `Swift` { struct Int {} }".to_string(),
+            "func f() -> Swift.Int { Swift.Int() }".to_string(),
+        ];
+        let alias_shadows = target_types(session.path(), &sources[..3]).unwrap();
+
+        let alias_functions =
+            scan_with_types(session.path(), &sources[2], Some(&alias_shadows)).unwrap();
+        let [identity] = alias_functions.as_slice() else {
+            panic!("expected one alias extension function, got {alias_functions:?}");
+        };
+        assert!(identity.dropped.is_none());
+        assert!(
+            identity.replacements.is_empty(),
+            "generic Int shadow should prevent integer replacements: {:?}",
+            identity.replacements,
+        );
+
+        let swift_shadows = target_types(session.path(), &sources[3..]).unwrap();
+        let swift_functions =
+            scan_with_types(session.path(), &sources[4], Some(&swift_shadows)).unwrap();
+        let [function] = swift_functions.as_slice() else {
+            panic!("expected one Swift shadow function, got {swift_functions:?}");
+        };
+        assert!(
+            function.dropped.is_some(),
+            "Swift.Int resolves to the nested user type, not the Swift module"
         );
     }
 }
