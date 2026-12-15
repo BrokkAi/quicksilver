@@ -129,6 +129,8 @@ Quicksilver. It copies these inputs into its worktrees, including ignored
 Swift files under `Sources/` in packages that declare local binary targets.
 If framework metadata is committed and the binary payload is ignored,
 Quicksilver fills in the missing files while keeping the committed metadata.
+Relative links inside a versioned framework retain their original targets.
+Keep those targets inside the binary artifact.
 For versioned dependencies, Quicksilver resolves the package in its worktree
 and saves `Package.resolved` with the coverage map. Edited builds reuse
 those revisions even if a newer version becomes available. Run `map` again
@@ -141,6 +143,8 @@ variables, including `PATH`, `HOME`, `TMPDIR`, `DEVELOPER_DIR`, `SDKROOT` and
 Set other inputs in the selected package's `quicksilver.toml`. SwiftPM
 launches the tests, so builds and tests share one toolchain. Set `PATH`,
 `DEVELOPER_DIR`, `SDKROOT` and other toolchain selectors in `[build-env]`.
+This includes the manifest library directory selected by
+`SWIFTPM_CUSTOM_LIBS_DIR` or its older alias `SWIFTPM_PD_LIBS`.
 Quicksilver rejects conflicting values in `[test-env]`. Relative entries in
 `PATH` resolve from the directory where you launch Quicksilver, including
 when SwiftPM runs inside a worktree. If a test needs an extra executable,

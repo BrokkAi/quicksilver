@@ -55,7 +55,19 @@ const INHERITED: &[&str] = &[
 
 fn is_toolchain_selector(key: &str) -> bool {
     INHERITED_TOOLCHAIN.contains(&key)
-        || matches!(key, "SWIFT_EXEC_MANIFEST" | "SWIFTC")
+        // SwiftPM locates tools, SDKs and manifest libraries even for
+        // --skip-build. Cover both current names and legacy aliases.
+        || matches!(
+            key,
+            "SWIFT_EXEC_MANIFEST"
+                | "SWIFTC"
+                | "SWIFTPM_CUSTOM_LIBS_DIR"
+                | "SWIFTPM_PD_LIBS"
+                | "SWIFTPM_CUSTOM_BIN_DIR"
+                | "SWIFTPM_CUSTOM_BINDIR"
+        )
+        || key.starts_with("SWIFTPM_SDKROOT_")
+        || key.starts_with("SWIFTPM_PLATFORM_PATH_")
         || (key.starts_with("SWIFT_DRIVER_") && key.ends_with("_EXEC"))
 }
 
@@ -257,6 +269,26 @@ mod tests {
             .unwrap();
         env.validate_test_env(&test("SWIFT_DRIVER_CUSTOM_CONFIG", "test-only"))
             .unwrap();
+    }
+
+    #[test]
+    fn swiftpm_path_overrides_are_shared_with_the_build() {
+        for key in [
+            "SWIFTPM_CUSTOM_LIBS_DIR",
+            "SWIFTPM_PD_LIBS",
+            "SWIFTPM_CUSTOM_BIN_DIR",
+            "SWIFTPM_CUSTOM_BINDIR",
+            "SWIFTPM_SDKROOT_macosx",
+            "SWIFTPM_PLATFORM_PATH_macosx",
+        ] {
+            let env = Environment::from_values([], [pair(key, "/manifest-libs")]);
+            let settings = |path: &str| BTreeMap::from([(key.into(), path.to_owned())]);
+            env.validate_test_env(&settings("/manifest-libs")).unwrap();
+            assert!(env.validate_test_env(&settings("/other")).is_err());
+            assert!(Environment::from_values([], [])
+                .validate_test_env(&settings("/other"))
+                .is_err());
+        }
     }
 
     #[test]

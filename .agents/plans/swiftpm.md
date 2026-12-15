@@ -29,6 +29,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 14:08Z) Checked relative PATH wrappers and child-first timeout cleanup. Both Swift integrations, 276 active library tests, formatting and Clippy passed.
 - [x] (2026-12-15 14:17Z) Verified process-group cleanup and staged framework changes in 278 active library tests. Formatting and Clippy passed.
 - [x] (2026-12-15 14:31Z) Exercised the shared reader and permission checks with 284 active library tests, both Swift integrations, the verbose XCTest and targeted Autocull runs. The four Go integration suites had 100 passes and three failures on this host.
+- [x] (2026-12-15 14:41Z) Verified an ad hoc signed framework after staging and tested manifest library conflicts with sandboxing on and off. All 290 active library tests, formatting and Clippy passed.
 
 ## Surprises & Discoveries
 
@@ -69,6 +70,8 @@ On 2026-12-15 a timeout probe reproduced an orphan when a launcher exited on SIG
 On 2026-12-15 a further timeout check identified helpers in the test runner's process group. Stop the group when a verified runner leads it. Never use a group ID obtained from a child that joined an unrelated group. Include staged framework links in the generation receipt because the link can select a different version without changing any binary's contents.
 
 On 2026-12-15 the user chose to share nonblocking Unix pipe reads and bounded diagnostic tails with Go. Keep each language's output parser, deadline handling and cleanup separate. A green XCTest produced 3,277,531 bytes of scratch output before the previous scanner ran. Read each stream while the test runs and drain the bytes pending at SwiftPM exit, without waiting for a descendant to close the pipe. Use the Swift package artifact hash for staged runtime files so both checks include execute permissions.
+
+On 2026-12-15 Codex extended the shared toolchain policy to SwiftPM's manifest library, binary directory and platform path overrides. The current driver still recognizes older names for its manifest and executable paths. Preserve internal relative symlinks when copying versioned frameworks so staging leaves the original bundle layout intact. A link to the entire ignored artifact still refers to an input snapshot taken from the original repository.
 
 ## Outcomes & Retrospective
 
@@ -181,3 +184,5 @@ Updated 2026-12-15 to cover subprocesses sharing the runner's process group. Bot
 Updated 2026-12-15 after the fourth design check-in. The same 3,276,800-byte XCTest mapped successfully with no output files observed in 265 samples. Swift reads both pipes during execution, then drains only pending data when the launcher exits. Go keeps its existing policy for writers that outlive the test process. Changing only the execute bits of a test binary or linked helper invalidates the receipt. The Autocull samples caught the UI gate mutation, the AppleKit precondition trap and the AppleKit timeout with no processes left in the temporary checkout.
 
 On Apple Silicon, all three Go integration failures reproduced at the same lines in a pristine archive of upstream d43e71e. The mixed-language fixture needs mbx for its Rust step. Two Go fixtures expect GOAMD64 to change on ARM64 or use macos in place of Go's darwin platform name. All 46 go_spike tests and all 13 go_campaign tests passed.
+
+Updated 2026-12-15 with a versioned macOS framework inside an ignored xcframework. The earlier staging code replaced five links with copies, and strict signature verification reported an ambiguous bundle format. The revised staging code preserved all five links. The original and staged bundles passed codesign --verify --strict. The CLI completed list, map, build and test and XCTest caught an edited return value. Both SwiftPM manifest-library overrides failed early when set only for tests.
