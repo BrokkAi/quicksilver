@@ -21,7 +21,7 @@ Contributors should be able to change Go mutations with Go tools and Swift eligi
 - [x] (2026-12-15 15:36Z) Checked the last Rust locator and built-in preparation moves with formatting, Clippy, the library and engine tests. Checked both native Go packages under the race detector.
 - [x] (2026-12-15 15:39Z) Reran the Go campaign and Swift end-to-end suites after moving preparation. Confirmed all native sources and new Rust modules ship in the crate. The first code review was clean.
 - [x] (2026-12-15 15:42Z) Kept the existing CI workflow unchanged and documented the standalone checks in README.md.
-- [ ] Review the final change and publish to origin/master.
+- [x] (2026-12-15 15:48Z) Final review passed for 5d4c80a through 10d8b97. Pushed the refactor and verified 10d8b97 on origin/master.
 
 
 ## Surprises & Discoveries
@@ -123,7 +123,7 @@ Repeat tests with fresh temporary fixtures. The source and protocol fingerprints
 ## Artifacts and Notes
 
 
-The starting revision is 5d4c80a. GitHub issue 46 describes a guard that drops potential inferred Swift result builder witnesses with implicit returns. A direct fixture for that behavior belongs with native Swift tests.
+The starting revision is 5d4c80a. GitHub issue 46 describes a guard that drops potential inferred Swift result builder witnesses with implicit returns. The fixture in `tests/swift_native/main.swift` covers a real witness and ordinary methods on a Codable type. The conservative guard remains in place.
 
 On macOS arm64 with Rust 1.99.1, Go 1.27.5 and Swift 6.4.4, the library suite passed 293 tests with two ignored. The Rust integration suites passed 26 tests, the Go suites passed 103 and the Swift suites passed two. Both standalone native checks passed. The crate file list included the Go module, helper, mutations, recorder and Swift helper, with native tests excluded.
 
@@ -145,3 +145,5 @@ Revision 1, 2026-12-15. Recorded the starting contracts, implementation boundari
 Revision 2, 2026-12-15. Recorded the backend boundaries, compatibility decisions, validation and fixes found in integration testing.
 
 Revision 3, 2026-12-15. Recorded the post-move checks and review, including the optional race check for concurrent native recording.
+
+Revision 4, 2026-12-15. Closed the plan after verifying publication and linked the fixture that preserves the scope of issue 46.
