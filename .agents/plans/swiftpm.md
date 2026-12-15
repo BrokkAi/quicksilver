@@ -1,0 +1,83 @@
+# Test Swift package mutations with Quicksilver
+
+
+Maintain this living plan according to .agents/PLANS.md as work proceeds.
+
+## Purpose / Big Picture
+
+
+A developer working in a mixed Rust and Swift repository can select one Package.swift and measure which Swift function changes their tests catch. The proof is a run against a committed Swift 6 package where XCTest and Swift Testing enter different functions. Each mutant is a replacement function body enabled for one test process.
+
+## Progress
+
+
+- [x] (2026-12-15 03:32Z) Mapped the existing execution flow and found the host SwiftSyntax libraries.
+- [ ] Add package discovery, isolated worktrees, and syntax-aware switches.
+- [ ] Run individual tests, record coverage, execute built-in and edited mutants.
+- [ ] Validate with the CLI fixture, real Apple packages and existing Rust checks.
+
+## Surprises & Discoveries
+
+
+The Swift Testing identifier printed by swift test list can give zero matches with an anchored filter ending immediately after the function name. The tool exits successfully even in that case. Check execution evidence before assigning a verdict.
+
+## Decision Log
+
+
+On 2026-12-15 Codex chose a small Swift helper compiled from embedded source using the Swift toolchain's parser. Syntax trees preserve exact UTF-8 body ranges and identify implicit returns. The Rust side retains the existing confirmation, selection and reporting logic. Each manifest gets a separate worktree root so cleaning one package preserves other languages and packages.
+
+## Outcomes & Retrospective
+
+
+Initial probe established that exact filtering needs separate handling for each framework. Validation is pending.
+
+## Context and Orientation
+
+
+src/lib.rs dispatches CLI commands. src/lang/mod.rs and src/config.rs resolve the language. src/worktree.rs manages detached Git checkouts, copies of committed source used to protect user edits. src/sitemap.rs stores function positions, called sites, and test IDs. src/exec/edited.rs stores captured bodies and verdicts across commands. The Swift Package Manager (SwiftPM) reads Package.swift and builds each module, called a target, with its dependencies. An xcframework is a directory containing prebuilt Apple libraries for several platforms.
+
+## Plan of Work
+
+
+First add Swift detection and workspace locking. In src/lang/swift/package.rs use SwiftPM metadata to find production source files and relative dependencies in a checkout of HEAD. Copy required ignored local binaries from the source repository. In syntax.rs and helper.swift scan functions with SwiftSyntax and inject switches that record site numbers and select replacement bodies. Verify list returns production functions in the nested fixture.
+
+Next add test_run.rs and integrate with src/exec/test.rs. Build a catalog with swift test list. Launch one filtered test per isolated process, with a dedicated home and temporary directory. Check the original suite and the instrumented suite with all switches off. Record hits in SiteMap. Use the same machinery in builtin.rs for run and edited.rs for build and test. Pin edited builds to the map, commit and package inputs. Test a caught and a surviving edit and verify that test failures repeat with the mutant active and pass without it.
+
+Finally run real Apple package checks where the package and its local binaries are available and document the supported scope in README.md.
+
+## Concrete Steps
+
+
+From the Quicksilver repository with Git, Cargo and Swift 6 on PATH, run the following. On this Mac set TMPDIR=/tmp for Xcode tools.
+
+    cargo build --locked --bin quicksilver
+    cargo test --locked --lib
+    cargo test --locked --test swift
+    cargo fmt --check
+
+From a committed Swift project use the absolute path to target/debug/quicksilver in place of quicksilver below.
+
+    quicksilver --lang swift --manifest-path apple/Packages/AutocullAppleKit/Package.swift list
+    quicksilver --lang swift --manifest-path apple/Packages/AutocullAppleKit/Package.swift run --limit 1
+
+## Validation and Acceptance
+
+
+The CLI fixture must prove that only the test entering the changed function is selected, and that built-ins and edited bodies yield real verdicts. The list should print functions from the chosen package. A run that finds missed mutants exits 1. A build or harness problem must surface as an error. Check repository status after the run.
+
+## Idempotence and Recovery
+
+
+Repeat map on a clean commit and build after editing a function in the user's checkout. Use test to resume a built generation. Use clean with the same manifest to discard that package's state and detached workers before starting over. Keep essential input artifacts in the original checkout.
+
+## Artifacts and Notes
+
+
+Record representative counts from fixture and project validation here.
+
+## Interfaces and Dependencies
+
+
+Expose Language::Swift. In src/lang/swift/mod.rs discover returns a SiteMap and built-in Mutant values. record populates per-test hits. compile accepts a slice of site numbers, activation strings and body replacements. The embedded helper reads source over standard input. QS_RECORD_SITES names a file with one decimal site per line and QS_MUTANT names the active replacement. The host swiftc must supply SwiftSyntax and SwiftParser.
+
+Created 2026-12-15 to connect SwiftPM to both mutation workflows.
