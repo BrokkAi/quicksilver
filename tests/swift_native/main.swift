@@ -175,6 +175,68 @@ struct NativeTests {
       let range = text.range(of: "func " + name + "(", options: .backwards)!
       return text[..<range.lowerBound].utf8.count + "func ".utf8.count
     }
+    let candidateSource = """
+      struct S: P {
+        func opaque() -> some View { value }
+        func custom() -> Custom { value }
+        func empty() {}
+        func active() { print(1) }
+        func boolean() -> Bool { true }
+        func throwing(_ f: () throws -> Bool) rethrows -> Bool { try f() }
+        @Custom func attributed() -> Bool { true }
+      }
+      """
+    let candidateShadows = targetShadows([candidateSource])
+    let candidates = try decoded(
+      run(request("scan", candidateSource, shadows: candidateShadows)), as: [Function].self)
+    func candidate(_ name: String) -> Function {
+      candidates.first { $0.name.contains("." + name + "(") }!
+    }
+    for name in ["opaque", "custom", "empty", "throwing"] {
+      let function = candidate(name)
+      check(
+        function.dropped == guardReason && !function.needsIndex && function.replacements.isEmpty,
+        "guarded \(name) has no hidden built-in mutants")
+    }
+    for name in ["active", "boolean"] {
+      let function = candidate(name)
+      check(
+        function.dropped == guardReason && function.needsIndex && function.replacements.isEmpty,
+        "guarded \(name) hides at least one built-in mutant")
+    }
+    check(
+      candidate("attributed").dropped == "unsupported function attribute"
+        && !candidate("attributed").needsIndex,
+      "earlier exclusion must retain precedence")
+    let broken = try decoded(
+      run(request("scan", "struct S: P { func f() -> Bool { let = } }")), as: [Function].self)
+    check(
+      broken.count == 1 && broken[0].dropped == "invalid syntax" && !broken[0].needsIndex,
+      "syntax failure must override the builder guard")
+    let customProof = [nameOffset(candidateSource, "custom")]
+    let provenCustom = try decoded(
+      run(request("scan", candidateSource, shadows: candidateShadows, ordinary: [customProof])),
+      as: [Function].self)
+    let custom = provenCustom.first { $0.name.contains(".custom(") }!
+    check(
+      custom.dropped == nil && !custom.needsIndex && custom.replacements.isEmpty,
+      "proven ordinary custom-return method remains mappable without built-ins")
+    let customRendered =
+      try run(
+        request(
+          "render", candidateSource, arms: [Arm(key: custom.bodyStartByte, site: 15, variants: [])],
+          shadows: candidateShadows, ordinary: [customProof])) as! String
+    check(
+      customRendered.contains("__QuicksilverRuntime.site_\(custom.bodyStartByte)"),
+      "ordinary zero-mutant method must remain renderable")
+    let customCapture = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [candidateSource, candidateSource], shadows: candidateShadows,
+          ordinary: [customProof])), as: [[Function]].self)
+    check(
+      customCapture[1].first { $0.name.contains(".custom(") }?.dropped == nil,
+      "ordinary zero-mutant method must remain capturable")
     let flagOffset = nameOffset(policySource, "flag")
     let voidOffset = nameOffset(policySource, "noop")
     let explicitOffset = nameOffset(policySource, "explicit")

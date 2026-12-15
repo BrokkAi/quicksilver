@@ -153,6 +153,7 @@ struct Eligibility {
   var isVoid: Bool
   var replacements: [String]
   var reason: String?
+  var needsIndex: Bool
 }
 
 func eligibility(
@@ -183,6 +184,7 @@ func eligibility(
     || (qualifiedName == "Optional" && memberType?.genericArgumentClause != nil)
   var replacements: [String] = []
   var reason: String? = nil
+  var guarded = false
   if typeNames.names.contains("Swift") {
     reason = "Swift module is shadowed by a type declaration"
   } else if typeNames.names.contains(posixModule) {
@@ -198,37 +200,38 @@ func eligibility(
     })
   {
     reason = "unsupported function attribute"
-  } else if nearestHasInheritance == true && !hasDefiniteReturn
-    && builderContext != .provenNotBuilder
-  {
-    reason = potentialBuilderReason
-  } else if node.modifiers.contains(where: {
-    ["distributed"].contains($0.name.text)
-  }) {
-    reason = "unsupported function modifier"
-  } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
-    reason = "rethrows"
-  } else if node.signature.returnClause != nil && simpleName == "Void"
-    && shadowed.contains("Void") && (throughAlias || !genericNames.contains("Void"))
-  {
-    reason = "ambiguous shadowed Void return type"
-  } else if isVoid {
-    replacements = ["{ return }"]
-  } else if isBuiltin && builtinType == "Bool" {
-    replacements = ["{ return true }", "{ return false }"]
-  } else if [
-    "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-    "Float", "Double",
-  ].contains(builtinType) && isBuiltin {
-    replacements = ["{ return 0 }", "{ return 1 }"]
-  } else if isBuiltin && builtinType == "String" {
-    replacements = ["{ return \"\" }"]
-  } else if isOptional {
-    replacements = ["{ return nil }"]
-  } else if isBuiltin && builtinType == "Never" {
-    reason = "non-returning function"
-  } else if type.hasPrefix("some ") {
-    reason = "opaque return type: \(type)"
+  } else {
+    guarded =
+      nearestHasInheritance == true && !hasDefiniteReturn
+      && builderContext != .provenNotBuilder
+    if node.modifiers.contains(where: {
+      ["distributed"].contains($0.name.text)
+    }) {
+      reason = "unsupported function modifier"
+    } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
+      reason = "rethrows"
+    } else if node.signature.returnClause != nil && simpleName == "Void"
+      && shadowed.contains("Void") && (throughAlias || !genericNames.contains("Void"))
+    {
+      reason = "ambiguous shadowed Void return type"
+    } else if isVoid {
+      replacements = ["{ return }"]
+    } else if isBuiltin && builtinType == "Bool" {
+      replacements = ["{ return true }", "{ return false }"]
+    } else if [
+      "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+      "Float", "Double",
+    ].contains(builtinType) && isBuiltin {
+      replacements = ["{ return 0 }", "{ return 1 }"]
+    } else if isBuiltin && builtinType == "String" {
+      replacements = ["{ return \"\" }"]
+    } else if isOptional {
+      replacements = ["{ return nil }"]
+    } else if isBuiltin && builtinType == "Never" {
+      reason = "non-returning function"
+    } else if type.hasPrefix("some ") {
+      reason = "opaque return type: \(type)"
+    }
   }
   if node.hasError || body.hasError {
     reason = "invalid syntax"
@@ -241,7 +244,14 @@ func eligibility(
     let equivalent = value.isEmpty ? "{ return }" : "{ return " + value + " }"
     replacements.removeAll { $0 == equivalent }
   }
-  return Eligibility(isVoid: isVoid, replacements: replacements, reason: reason)
+  var needsIndex = false
+  if guarded && !node.hasError && !body.hasError {
+    needsIndex = !replacements.isEmpty
+    reason = potentialBuilderReason
+    replacements = []
+  }
+  return Eligibility(
+    isVoid: isVoid, replacements: replacements, reason: reason, needsIndex: needsIndex)
 }
 
 final class Collector: SyntaxVisitor {
@@ -365,7 +375,7 @@ final class Collector: SyntaxVisitor {
       Function(
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
-        dropped: decision.reason, needsIndex: decision.reason == potentialBuilderReason))
+        dropped: decision.reason, needsIndex: decision.needsIndex))
     nameOffsets.append(nameOffset)
     contexts.append(Array(context.reversed()))
     if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }

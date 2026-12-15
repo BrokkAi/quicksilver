@@ -20,6 +20,8 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 21:53Z) Verified conservative fallback on an unbuildable package after a successful indexed campaign. Confirmed 297 library tests passed, two ignored, and native capture tests cover conditional branches and constrained extension identities.
 - [x] (2026-12-15 21:55Z) Verified the SwiftUI case through the CLI and confirmed that the Cargo package includes helper.swift, index.swift and index.h.
 - [x] (2026-12-15 21:57Z) Applied review feedback to list. Share the diff selection predicate between discovery and the build decision, and request the specific production target from SwiftPM.
+- [x] (2026-12-15 22:01Z) Passed the changed-line and test-dependency regression cases. Applied second review feedback by deriving the need for a list build from the actual built-in replacements hidden by the guard.
+- [x] (2026-12-15 22:03Z) Verified the expanded CLI diff fixture, native Swift tests, formatting, Clippy and library tests. With a broken package, selecting the newly added opaque, empty and custom-return methods alongside an edited free function listed only the free function and produced no build warning.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -54,6 +56,9 @@ On this host both SwiftBuild and the native SwiftPM backend included the test de
   Date/Author: 2026-12-15, Codex.
 - Decision: During list, run swift build --target for each target with a selected method that needs the index. Share the fresh scratch directory within that command invocation.
   Rationale: Applying --in-diff before deciding to build avoids compiler work for unrelated changes. Naming the target explicitly covers libraries referenced only from tests, independent of which products the default build includes.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Compute replacements before applying the potential-builder guard. Signal the need for a list build only when the guard hides at least one replacement.
+  Rationale: An opaque return, an unsupported declaration or a body whose only replacement is identical cannot add a built-in to the listing. Map still needs the index for editable methods without built-ins.
   Date/Author: 2026-12-15, Codex.
 
 
@@ -133,3 +138,5 @@ Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation b
 Revision 2, 2026-12-15. Recorded the integrated design, standalone SwiftPM probes and the SDK regression discovered during verification.
 
 Revision 3, 2026-12-15. Recorded the scope of indexed list builds after review and the expanded CLI fixture for changed-line selection and test-only dependencies.
+
+Revision 4, 2026-12-15. Narrowed list builds to changes that can affect the output. Kept the map's broader set of editable sites.

@@ -157,8 +157,8 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 .with_context(|| format!("scan Swift target {target}"))
         };
         let initial = listing.then(|| scan(None)).transpose()?;
-        // Build only a target with a selected ambiguous method. It may be
-        // used exclusively by tests and absent from SwiftPM's default build.
+        // List only needs evidence that can expose a built-in replacement.
+        // A map also needs ordinary methods that support edits alone.
         let store = if let Some(result) = &initial {
             let needs_index = indices
                 .iter()

@@ -339,10 +339,15 @@ final class FixtureTests: XCTestCase {
     write(
         &root,
         "Sources/Fixture/Model.swift",
-        &MODEL.replace(
-            "func safeFallback() -> Bool { true }",
-            "func safeFallback() -> Bool { !false }",
-        ),
+        &MODEL
+            .replace(
+                "    func localHelper() { _ = value }\n}",
+                "    func localHelper() { _ = value }\n    func opaque() -> some Codable { self }\n    func empty() {}\n    func copy() -> Item { self }\n}",
+            )
+            .replace(
+                "func safeFallback() -> Bool { true }",
+                "func safeFallback() -> Bool { !false }",
+            ),
     );
     for args in [
         &[
@@ -398,8 +403,8 @@ final class FixtureTests: XCTestCase {
             .is_some_and(|f| f.contains("safeFallback()"))),
         "{fallback:?}"
     );
-    // Only the edited free function is selected, despite ambiguous methods in
-    // the same file. Listing it must not attempt to build the broken package.
+    // The selected implicit methods cannot produce built-ins even with index
+    // evidence; only the edited free function should be listed, without a build.
     let diff_path = tmp.path().join("diff.json");
     let filtered = must(&[
         "--in-diff",
