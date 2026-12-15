@@ -121,8 +121,10 @@ have a handwritten `func isEmpty() -> Bool { count == 0 }` with both
 Boolean mutations. The compiler's synthesized Codable methods stay out
 of the map.
 
-`list` may build the package with SwiftPM when it needs this evidence.
-It doesn't run tests. `map` and `run` collect the index during the
+`list` asks SwiftPM to build a target and its dependencies only when
+a selected method needs this evidence. For example, `--in-diff` can
+skip the build when the only change is to a free function. Listing
+doesn't run tests. `map` and `run` collect the index during the
 unmodified baseline build. This build uses a fresh scratch directory so
 an older conformance can't affect the results. Dependencies may rebuild.
 Regenerate existing Swift maps with `quicksilver map` after upgrading.

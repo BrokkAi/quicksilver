@@ -36,6 +36,7 @@ pub(crate) struct Function {
     pub end_line: usize,
     pub replacements: Vec<String>,
     pub dropped: Option<String>,
+    pub needs_index: bool,
 }
 fn toolchain(env: &Environment) -> Result<Toolchain> {
     let mut hash = Sha256::new();
@@ -177,7 +178,6 @@ pub(crate) fn scan(session: &Path, source: &str) -> Result<Vec<Function>> {
 pub(super) struct Discovery {
     pub shadows: SwiftShadows,
     pub functions: Vec<Vec<Function>>,
-    pub needs_index: bool,
 }
 
 /// Use the library from the same toolchain that produced the index.

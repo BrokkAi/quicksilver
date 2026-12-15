@@ -18,7 +18,8 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 21:46Z) Connected compiler evidence to discovery, recorded maps, capture and rendering.
 - [x] (2026-12-15 21:51Z) Passed native tests, library tests, the first CLI campaign, the existing Swift end-to-end test and the staged-binding test. Reproduced missing witness metadata on an SDK protocol and added a regression.
 - [x] (2026-12-15 21:53Z) Verified conservative fallback on an unbuildable package after a successful indexed campaign. Confirmed 297 library tests passed, two ignored, and native capture tests cover conditional branches and constrained extension identities.
-- [ ] Verify the final SDK case through the CLI and confirm packaged sources.
+- [x] (2026-12-15 21:55Z) Verified the SwiftUI case through the CLI and confirmed that the Cargo package includes helper.swift, index.swift and index.h.
+- [x] (2026-12-15 21:57Z) Applied review feedback to list. Share the diff selection predicate between discovery and the build decision, and request the specific production target from SwiftPM.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -32,6 +33,8 @@ The Swift symbol graph option for skipping protocol implementations still emitte
 The [IndexStore limitations documented by outskirts](https://outskirts.dev/docs/troubleshooting/#known-swift-bugs) include missing relations on two SwiftUI requirements. A Swift 6.4.4 scratch build on this host confirmed the issue for TextFieldStyle. The compiler recorded an implicit ViewBuilder.buildBlock call but only a childOf relation on the method. ButtonStyle.makeBody and imported custom builder requirements with an opaque return, a default implementation or a leading underscore all had the expected overrideOf relation. The reader withholds evidence for the two affected spellings, including when an explicit return already suppresses builder inference.
 
 SwiftPM can normalize a target name such as Fixture-Model to Fixture_Model. Select the compiler module via the target's c99name from swift package describe. IndexStore line numbers are unreliable in CR-only files. The reader accepts CRLF and withholds evidence for bare carriage returns.
+
+On this host both SwiftBuild and the native SwiftPM backend included the test dependency in their default builds. The reported omission did not reproduce on Swift 6.4.4. With an explicit --target both backends still indexed Fixture-Model and skipped the unrelated App product.
 
 
 ## Decision Log
@@ -48,6 +51,9 @@ SwiftPM can normalize a target name such as Fixture-Model to Fixture_Model. Sele
   Date/Author: 2026-12-15, Codex.
 - Decision: Compile the unmodified baseline in a fresh SwiftPM scratch directory separate from the instrumented build. Resolve current target units by exact path and require one per source even when only some files were selected.
   Rationale: An index can retain older records. Separate scratch space costs dependency build time but avoids relying on timestamps or the layout of incremental caches.
+  Date/Author: 2026-12-15, Codex.
+- Decision: During list, run swift build --target for each target with a selected method that needs the index. Share the fresh scratch directory within that command invocation.
+  Rationale: Applying --in-diff before deciding to build avoids compiler work for unrelated changes. Naming the target explicitly covers libraries referenced only from tests, independent of which products the default build includes.
   Date/Author: 2026-12-15, Codex.
 
 
@@ -125,3 +131,5 @@ The Swift function `ordinaryMethods(library:store:module:files:)` returns one ar
 Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation before integration.
 
 Revision 2, 2026-12-15. Recorded the integrated design, standalone SwiftPM probes and the SDK regression discovered during verification.
+
+Revision 3, 2026-12-15. Recorded the scope of indexed list builds after review and the expanded CLI fixture for changed-line selection and test-only dependencies.

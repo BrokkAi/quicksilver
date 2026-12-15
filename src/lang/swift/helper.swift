@@ -11,6 +11,7 @@ struct Function: Codable {
   var endLine: Int
   var replacements: [String]
   var dropped: String?
+  var needsIndex: Bool
 }
 struct Arm: Codable {
   var key: Int
@@ -364,7 +365,7 @@ final class Collector: SyntaxVisitor {
       Function(
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
-        dropped: decision.reason))
+        dropped: decision.reason, needsIndex: decision.reason == potentialBuilderReason))
     nameOffsets.append(nameOffset)
     contexts.append(Array(context.reversed()))
     if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }
@@ -493,13 +494,6 @@ func swiftLiteral(_ value: String) -> String {
 struct Discovery: Encodable {
   var shadows: ShadowInfo
   var functions: [[Function]]
-  var needsIndex: Bool
-
-  init(shadows: ShadowInfo, functions: [[Function]]) {
-    self.shadows = shadows
-    self.functions = functions
-    self.needsIndex = functions.joined().contains { $0.dropped == potentialBuilderReason }
-  }
 }
 
 func targetShadows(_ sources: [String]) -> ShadowInfo {
@@ -538,6 +532,7 @@ func scan(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) -> [F
   if let location {
     for index in visitor.functions.indices {
       visitor.functions[index].dropped = "file contains \(location)"
+      visitor.functions[index].needsIndex = false
       visitor.functions[index].replacements = []
     }
   }

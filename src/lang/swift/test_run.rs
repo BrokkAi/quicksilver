@@ -27,14 +27,12 @@ fn apply_build_defaults(command: &mut Command, build_env: &BTreeMap<String, Stri
     }
 }
 
-/// Build and discover tests with SwiftPM, retaining its scratch directory as
-/// the test artifact. The same build environment is needed when SwiftPM
-/// evaluates the package again for a filtered, skip-build invocation.
+/// Use the same build inputs for indexing, test discovery and filtered tests.
 fn swift_build_command(
     cfg: &crate::config::Config,
     worker: &Path,
     run_dir: &Path,
-    test_list: bool,
+    args: &[&str],
     index: bool,
 ) -> Result<(Command, PathBuf)> {
     std::fs::create_dir_all(run_dir)?;
@@ -55,11 +53,7 @@ fn swift_build_command(
     let mut command = super::environment::current()?.command("swift");
     command
         .current_dir(worker)
-        .args(if test_list {
-            &["test", "list"][..]
-        } else {
-            &["build"][..]
-        })
+        .args(args)
         .arg("--scratch-path")
         .arg(&scratch)
         .env_remove("QS_MUTANT")
@@ -132,7 +126,8 @@ fn run_test_list(
     run_dir: &Path,
     index: bool,
 ) -> Result<(Vec<TestInfo>, PathBuf)> {
-    let (mut command, run_dir) = swift_build_command(cfg, worker, run_dir, true, index)?;
+    let (mut command, run_dir) =
+        swift_build_command(cfg, worker, run_dir, &["test", "list"], index)?;
     let output = command.output().context("running swift test list")?;
     if !output.status.success() {
         bail!(
@@ -208,8 +203,10 @@ pub(crate) fn list_index(
     cfg: &crate::config::Config,
     worker: &Path,
     run_dir: &Path,
+    target: &str,
 ) -> Result<PathBuf> {
-    let (mut command, run_dir) = swift_build_command(cfg, worker, run_dir, false, true)?;
+    let (mut command, run_dir) =
+        swift_build_command(cfg, worker, run_dir, &["build", "--target", target], true)?;
     let output = command.output().context("running indexed swift build")?;
     if !output.status.success() {
         bail!(

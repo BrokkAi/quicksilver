@@ -116,13 +116,10 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         eprintln!("checking Swift baseline in {}", worker.display());
         test_run::indexed_baseline(cfg, &worker, baseline.path())?
     };
-    // A list can still report syntactically safe methods if the package
-    // doesn't build. Share one attempt across targets that need the index.
-    let list_store = std::cell::LazyCell::new(|| {
-        test_run::list_index(cfg, &worker, baseline.path())
-            .inspect_err(|err| eprintln!("warning: cannot index Swift package, retaining conservative exclusions: {err:#}"))
-            .ok()
-    });
+    let selected = |path: &str, f: &syntax::Function| {
+        diff.as_ref()
+            .is_none_or(|d| d.selects(path, f.start_line, f.end_line))
+    };
     let mut ordinary_methods = BTreeMap::new();
     let mut sites = Vec::new();
     let mut dropped = Vec::new();
@@ -160,12 +157,28 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 .with_context(|| format!("scan Swift target {target}"))
         };
         let initial = listing.then(|| scan(None)).transpose()?;
-        let store = match &initial {
-            Some(result) if result.needs_index => list_store.as_deref(),
-            Some(_) => None,
-            None => baseline_store.as_deref(),
+        // Build only a target with a selected ambiguous method. It may be
+        // used exclusively by tests and absent from SwiftPM's default build.
+        let store = if let Some(result) = &initial {
+            let needs_index = indices
+                .iter()
+                .zip(&result.functions)
+                .any(|(&i, functions)| {
+                    functions
+                        .iter()
+                        .any(|f| f.needs_index && selected(&sources[i], f))
+                });
+            if needs_index {
+                test_run::list_index(cfg, &worker, baseline.path(), target)
+                    .inspect_err(|err| eprintln!("warning: cannot index Swift package target {target}, retaining conservative exclusions: {err:#}"))
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            baseline_store.clone()
         };
-        let evidence = store.and_then(|dir| {
+        let evidence = store.as_deref().and_then(|dir| {
             syntax::ordinary_methods(&paths.session, dir, &package.modules[target], &paths_in_target)
                 .inspect_err(|err| eprintln!("warning: cannot read Swift index for {target}, retaining conservative exclusions: {err:#}"))
                 .ok()
@@ -202,10 +215,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 eprintln!("skipping {path}: {reason}");
             }
             for f in functions {
-                if diff
-                    .as_ref()
-                    .is_some_and(|d| !d.selects(path, f.start_line, f.end_line))
-                {
+                if !selected(path, &f) {
                     continue;
                 }
                 if let Some(reason) = f.dropped {

@@ -50,7 +50,6 @@ struct NativeTests {
     let sources = [source, sibling, extensionSource]
     let result = try run(request("discover", sources: sources)) as! [String: Any]
     let shadows = try decoded(result["shadows"]!, as: ShadowInfo.self)
-    check(result["needs_index"] as? Bool == true, "selected dropped witness must need index")
     let batches = result["functions"] as! [[Any]]
     let rescans = try run(request("scanBatch", sources: sources, shadows: shadows))
     let rescanData = try json(rescans)
@@ -85,8 +84,6 @@ struct NativeTests {
     let emptySelection =
       try run(request("discover", sources: selectionSources, indices: [])) as! [String: Any]
     check((emptySelection["functions"] as! [[Any]]).isEmpty, "empty selection must not scan files")
-    check(emptySelection["needs_index"] as? Bool == false, "empty selection must not need index")
-    check(selected["needs_index"] as? Bool == false, "eligible functions must not need index")
     let functions = try decoded(batches[0], as: [Function].self)
     func find(_ name: String) -> Function {
       guard let function = functions.first(where: { $0.name.contains(name) }) else {
@@ -95,7 +92,27 @@ struct NativeTests {
       return function
     }
     let guardReason = "potential implicit result builder witness"
-    check(find("Builder.built(").dropped == guardReason, "actual builder must stay excluded")
+    check(
+      find("Builder.built(").dropped == guardReason && find("Builder.built(").needsIndex,
+      "builder witness must need an index")
+    check(
+      !find("free(").needsIndex && !find("Model.explicit(").needsIndex,
+      "ordinary eligible functions must not need an index")
+    check(!only[0].needsIndex, "ordinary selected function must not need an index")
+    check(
+      batches.flatMap { $0 }.allSatisfy { ($0 as! [String: Any])["needs_index"] is Bool },
+      "every wire function must encode needs_index as a Boolean")
+    let locationSource = "struct S: P { func f() -> Bool { true } }\nlet line = #line"
+    let locationFunctions = try decoded(run(request("scan", locationSource)), as: [Function].self)
+    check(
+      locationFunctions.count == 1 && locationFunctions[0].dropped == "file contains #line"
+        && !locationFunctions[0].needsIndex, "file location exclusion must override indexing")
+    let otherDrops = try decoded(
+      run(request("scan", "struct S: P { @Custom func f() -> Bool { true } }")), as: [Function].self
+    )
+    check(
+      otherDrops.count == 1 && otherDrops[0].dropped == "unsupported function attribute"
+        && !otherDrops[0].needsIndex, "other eligibility exclusions must not need an index")
     check(
       find("Model.encode(").dropped == guardReason,
       "issue #46 must retain existing conservative exclusion")
@@ -169,7 +186,9 @@ struct NativeTests {
     func get(_ functions: [Function], _ name: String) -> Function {
       functions.first { $0.name.contains("." + name + "(") }!
     }
-    check(get(withProof, "flag").dropped == nil, "proven Bool helper was dropped")
+    check(
+      get(withProof, "flag").dropped == nil && !get(withProof, "flag").needsIndex,
+      "proven Bool helper must not need an index")
     check(get(withProof, "noop").dropped == nil, "proven Void helper was dropped")
     check(get(withProof, "built").dropped == guardReason, "builder should remain excluded")
     let withoutProof = try decoded(
@@ -182,15 +201,12 @@ struct NativeTests {
     let policyDiscover =
       try run(request("discover", sources: [policySource, sibling], ordinary: [proof, []]))
       as! [String: Any]
-    check(policyDiscover["needs_index"] as? Bool == true, "dropped builder must need index")
-    let withoutBuilder =
-      try run(request("discover", sources: [policySource, sibling], indices: [1])) as! [String: Any]
-    check(withoutBuilder["needs_index"] as? Bool == false, "unselected witness must not need index")
     let discoveredPolicy = try decoded(
       (policyDiscover["functions"] as! [[Any]])[0], as: [Function].self)
     check(
       get(discoveredPolicy, "flag").dropped == nil
-        && get(discoveredPolicy, "built").dropped == guardReason, "discovery proof alignment")
+        && get(discoveredPolicy, "built").dropped == guardReason
+        && get(discoveredPolicy, "built").needsIndex, "discovery proof alignment")
     let flagBody = get(withProof, "flag").bodyStartByte
     let flagRender =
       try run(

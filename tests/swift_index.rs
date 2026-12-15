@@ -91,7 +91,8 @@ fn indexed_builder_witnesses_and_ordinary_methods_through_cli() {
         "Package.swift",
         r#"// swift-tools-version: 6.0
 import PackageDescription
-let package = Package(name: "IndexFixture", platforms: [.macOS(.v13)], targets: [
+let package = Package(name: "IndexFixture", platforms: [.macOS(.v13)],
+    products: [.library(name: "Contracts", targets: ["Contracts"])], targets: [
     .target(name: "Contracts"),
     .target(name: "Fixture-Model", dependencies: ["Contracts"], path: "Sources/Fixture"),
     .testTarget(name: "FixtureTests", dependencies: ["Fixture-Model"]),
@@ -335,8 +336,20 @@ final class FixtureTests: XCTestCase {
         "Sources/Fixture/Broken.swift",
         "struct Broken { let value: MissingFixtureType }\n",
     );
+    write(
+        &root,
+        "Sources/Fixture/Model.swift",
+        &MODEL.replace(
+            "func safeFallback() -> Bool { true }",
+            "func safeFallback() -> Bool { !false }",
+        ),
+    );
     for args in [
-        &["add", "Sources/Fixture/Broken.swift"][..],
+        &[
+            "add",
+            "Sources/Fixture/Broken.swift",
+            "Sources/Fixture/Model.swift",
+        ][..],
         &[
             "-c",
             "user.name=Test",
@@ -384,5 +397,31 @@ final class FixtureTests: XCTestCase {
             .as_str()
             .is_some_and(|f| f.contains("safeFallback()"))),
         "{fallback:?}"
+    );
+    // Only the edited free function is selected, despite ambiguous methods in
+    // the same file. Listing it must not attempt to build the broken package.
+    let diff_path = tmp.path().join("diff.json");
+    let filtered = must(&[
+        "--in-diff",
+        "HEAD^...HEAD",
+        "--json",
+        diff_path.to_str().unwrap(),
+        "list",
+    ]);
+    let stderr = String::from_utf8_lossy(&filtered.stderr);
+    assert!(
+        !stderr.contains("warning: cannot index Swift")
+            && !stderr.contains("warning: cannot read Swift index")
+            && !stderr.contains("indexed swift build failed"),
+        "unexpected indexing warning: {stderr}"
+    );
+    let filtered: Value = serde_json::from_slice(&fs::read(diff_path).unwrap()).unwrap();
+    let filtered = filtered.as_array().unwrap();
+    assert!(
+        !filtered.is_empty()
+            && filtered.iter().all(|m| m["fqn"]
+                .as_str()
+                .is_some_and(|f| f.contains("safeFallback()"))),
+        "{filtered:?}"
     );
 }
