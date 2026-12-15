@@ -52,7 +52,10 @@ impl ArtifactCopies {
         Ok(Arc::new(Self { dir }))
     }
 
-    fn copy(self: &Arc<Self>, artifacts: &mut [crate::cargo_cmd::BuiltExe]) -> Result<()> {
+    fn copy(
+        self: &Arc<Self>,
+        artifacts: &mut [crate::lang::rust::cargo_cmd::BuiltExe],
+    ) -> Result<()> {
         for (i, artifact) in artifacts.iter_mut().enumerate() {
             let source = artifact.path.clone();
             let directory = self.dir.join("files").join(i.to_string());
@@ -221,7 +224,7 @@ pub(crate) fn build(
     cfg: &crate::config::Config,
     packages: &[String],
     progress: Option<&crate::progress::Progress>,
-) -> Result<crate::cargo_cmd::CapturedBuild> {
+) -> Result<crate::lang::rust::cargo_cmd::CapturedBuild> {
     let copies = ArtifactCopies::new(&cfg.paths().runs.join("artifacts"))?;
     let bin = copies.dir.join("helper-bin");
     fs::create_dir(&bin)?;
@@ -235,21 +238,21 @@ pub(crate) fn build(
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
     paths.extend(std::env::split_paths(&base_path));
-    let mut cmd = crate::cargo_cmd::cargo_command();
+    let mut cmd = crate::lang::rust::cargo_cmd::cargo_command();
     cmd.current_dir(root);
-    crate::cargo_cmd::apply_build_env(&mut cmd, cfg);
+    crate::lang::rust::cargo_cmd::apply_build_env(&mut cmd, cfg);
     cmd.env("PATH", std::env::join_paths(paths)?);
     cmd.args(["quicksilver", "__cargo-build", "--helper-bin"])
         .arg(&bin);
     cmd.args(["--", "build", "--tests", "--message-format=json"]);
     cfg.cargo_features.apply(&mut cmd);
     cfg.cargo_profile
-        .apply(&mut cmd, crate::cargo_profile::Frontend::Cargo);
-    crate::cargo_cmd::apply_package_select(&mut cmd, packages);
+        .apply(&mut cmd, crate::lang::rust::cargo_profile::Frontend::Cargo);
+    crate::lang::rust::cargo_cmd::apply_package_select(&mut cmd, packages);
     crate::scratch::check_free_space(&copies.dir, cfg.max_scratch)?;
     let start = std::time::Instant::now();
     let result = exchange(&mut cmd, progress, |success, stdout| {
-        let mut executables = crate::cargo_cmd::parse_all_executables(stdout, target);
+        let mut executables = crate::lang::rust::cargo_cmd::parse_all_executables(stdout, target);
         // Failed attribution rounds don't publish or stage binaries.
         if success {
             copies.copy(&mut executables)?;
@@ -273,7 +276,7 @@ pub(crate) fn build(
             return Err(error).context(format!("artifact failure diagnostic: {}", path.display()));
         }
     };
-    Ok(crate::cargo_cmd::CapturedBuild {
+    Ok(crate::lang::rust::cargo_cmd::CapturedBuild {
         success,
         executables,
         stdout,
@@ -328,7 +331,7 @@ test "$acknowledgment" = staged || exit 3
                 collector.try_lock().is_err(),
                 "collector must not enter between Cargo exit and snapshot"
             );
-            let mut exes = vec![crate::cargo_cmd::BuiltExe {
+            let mut exes = vec![crate::lang::rust::cargo_cmd::BuiltExe {
                 test_harness: true,
                 binary_target: None,
                 original_path: None,
@@ -372,7 +375,7 @@ test "$acknowledgment" = staged || exit 3
         }
         let copies = ArtifactCopies::new(tmp.path()).unwrap();
         let mut exes = vec![
-            crate::cargo_cmd::BuiltExe {
+            crate::lang::rust::cargo_cmd::BuiltExe {
                 test_harness: true,
                 binary_target: None,
                 original_path: None,
@@ -380,7 +383,7 @@ test "$acknowledgment" = staged || exit 3
                 manifest_dir: None,
                 artifacts: None,
             },
-            crate::cargo_cmd::BuiltExe {
+            crate::lang::rust::cargo_cmd::BuiltExe {
                 test_harness: true,
                 binary_target: None,
                 original_path: None,
@@ -423,7 +426,7 @@ test "$acknowledgment" = staged || exit 3
         let copies = ArtifactCopies::new(tmp.path()).unwrap();
         let directory = copies.dir.clone();
         let error = exchange(&mut wrapped(&lease, &target), None, |_, _| {
-            let mut exes = vec![crate::cargo_cmd::BuiltExe {
+            let mut exes = vec![crate::lang::rust::cargo_cmd::BuiltExe {
                 test_harness: true,
                 binary_target: None,
                 original_path: None,
@@ -477,8 +480,9 @@ pub(crate) fn hold_target_helper() -> Result<i32> {
 
 impl TargetLease {
     pub(crate) fn if_needed(cfg: &crate::config::Config, root: &Path) -> Result<Option<Self>> {
-        let meta = crate::cargo_cmd::load_metadata_with_features(root, &cfg.cargo_features)?;
-        let packages = crate::cargo_cmd::test_packages(cfg, &meta);
+        let meta =
+            crate::lang::rust::cargo_cmd::load_metadata_with_features(root, &cfg.cargo_features)?;
+        let packages = crate::lang::rust::cargo_cmd::test_packages(cfg, &meta);
         let needed = meta.workspace_packages().iter().any(|p| {
             (packages.is_empty() || packages.iter().any(|n| n == p.name.as_str()))
                 && p.targets
@@ -500,9 +504,9 @@ impl TargetLease {
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
         path.extend(std::env::split_paths(&original));
-        let mut cmd = crate::cargo_cmd::cargo_command();
+        let mut cmd = crate::lang::rust::cargo_cmd::cargo_command();
         cmd.current_dir(root);
-        crate::cargo_cmd::apply_build_env(&mut cmd, cfg);
+        crate::lang::rust::cargo_cmd::apply_build_env(&mut cmd, cfg);
         cmd.env("PATH", std::env::join_paths(path)?);
         cmd.args(["quicksilver", "__hold-target"])
             .stdin(Stdio::piped())

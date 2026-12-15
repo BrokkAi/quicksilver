@@ -10,62 +10,8 @@ pub trait TestSelector {
     fn catalog(&self) -> &[TestInfo];
 }
 
-/// Every test in a package that depends on the mutant's package is a
-/// candidate. Nothing is NotCovered at plan time; the
-/// schema executor narrows each mutant to the tests that entered its site.
-pub struct PackageSelector {
-    tests: Vec<TestInfo>,
-    candidates: HashMap<String, Vec<usize>>,
-}
-
-impl PackageSelector {
-    /// Go children may execute code via `go run` without importing it. Every
-    /// green test in the configured scope must be recorded for every package.
-    pub fn all_go_tests(packages: &[String], tests: &[TestInfo]) -> Self {
-        let candidates = packages
-            .iter()
-            .map(|p| (p.clone(), (0..tests.len()).collect()))
-            .collect();
-        Self {
-            tests: tests.to_vec(),
-            candidates,
-        }
-    }
-
-    pub fn new(meta: &cargo_metadata::Metadata, tests: &[TestInfo]) -> Self {
-        let mut candidates = HashMap::new();
-        for pkg in meta.workspace_packages() {
-            let name = pkg.name.to_string();
-            let allowed = crate::cargo_cmd::reverse_dependents(meta, std::slice::from_ref(&name));
-            let picked: Vec<usize> = tests
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| allowed.contains(&t.package))
-                .map(|(i, _)| i)
-                .collect();
-            candidates.insert(name, picked);
-        }
-        Self {
-            tests: tests.to_vec(),
-            candidates,
-        }
-    }
-}
-
-impl TestSelector for PackageSelector {
-    fn covers(&self, _m: &Mutant) -> bool {
-        true
-    }
-    fn tests_for(&self, m: &Mutant) -> Vec<TestInfo> {
-        self.candidates
-            .get(&m.package)
-            .map(|ix| ix.iter().map(|&i| self.tests[i].clone()).collect())
-            .unwrap_or_default()
-    }
-    fn catalog(&self) -> &[TestInfo] {
-        &self.tests
-    }
-}
+// Preserve the original Rust selector path for callers.
+pub use crate::lang::rust::selection::PackageSelector;
 
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
@@ -284,4 +230,54 @@ pub fn sample_mutants(mutants: &[Mutant], n: usize, seed: u64) -> Vec<Mutant> {
     v.truncate(n);
     let _ = rng.gen::<u64>();
     v
+}
+
+#[cfg(test)]
+pub(crate) mod selection_tests {
+    use super::*;
+
+    pub(crate) fn test(package: &str, duration: f64) -> TestInfo {
+        TestInfo {
+            id: package.into(),
+            name: package.into(),
+            package: package.into(),
+            binary_id: String::new(),
+            binary_name: String::new(),
+            binary_rel: String::new(),
+            cwd_rel: String::new(),
+            duration_secs: duration,
+            cpu_secs: None,
+        }
+    }
+
+    pub(crate) fn mutant(package: &str) -> Mutant {
+        Mutant {
+            id: package.into(),
+            package: package.into(),
+            path: "file".into(),
+            fqn: "f".into(),
+            start_byte: 0,
+            end_byte: 1,
+            body_start_byte: 0,
+            body_end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+            replacement: "{}".into(),
+            return_kind: String::new(),
+        }
+    }
+
+    pub(crate) fn planned(selector: &dyn TestSelector, package: &str) -> Vec<String> {
+        let baseline: BaselineReport = serde_json::from_value(serde_json::json!({
+            "suite_secs": 0.0, "tests": [], "package_costs": [], "preflight_recompiled": null
+        }))
+        .unwrap();
+        let result = plan(&[mutant(package)], selector, &baseline, None, 1);
+        assert!(result.not_covered.is_empty());
+        result.batches[0].mutants[0]
+            .tests
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
+    }
 }

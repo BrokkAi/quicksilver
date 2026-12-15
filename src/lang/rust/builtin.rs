@@ -1,0 +1,223 @@
+//! Preparation and execution of Rust built-in mutation runs.
+
+use super::{
+    discover::{self, DiscoverFilter},
+    selection::PackageSelector,
+};
+use crate::baseline::{preflight_recompile_count, prepare_baseline};
+use crate::config::Config;
+use crate::engine::install_ctrlc;
+use crate::index;
+use crate::plan::{self, Plan};
+use crate::scratch;
+use crate::types::{BaselineReport, Mutant, Outcome, Paths, TestInfo};
+use anyhow::Result;
+
+pub fn discover_filter(cfg: &Config) -> DiscoverFilter {
+    DiscoverFilter {
+        mutation_target: cfg.mutation_target.clone(),
+        cargo_features: cfg.cargo_features.clone(),
+        packages: cfg.packages.clone(),
+        files: cfg.files.clone(),
+        in_diff: cfg.in_diff.clone(),
+    }
+}
+
+pub struct Prepared {
+    pub cfg: Config,
+    pub paths: Paths,
+    pub baseline: BaselineReport,
+    pub mutants: Vec<Mutant>,
+    /// Every listed test, with baseline durations attached.
+    pub tests: Vec<TestInfo>,
+    /// Candidate tests per package. The executor narrows each mutant to the
+    /// tests its recording run saw enter the mutated function.
+    pub selector: PackageSelector,
+    /// Ids of the tests that are proptest properties.
+    pub property_tests: std::collections::BTreeSet<String>,
+    pub plan: Plan,
+}
+
+impl Prepared {
+    pub fn selector(&self) -> &dyn plan::TestSelector {
+        &self.selector
+    }
+}
+
+pub fn prepare(cfg: Config, skip_baseline: bool) -> Result<Prepared> {
+    let paths = cfg.paths();
+    let baseline = if !skip_baseline {
+        crate::baseline::prepare_baseline_reusing_timings(&cfg, &paths)?
+    } else {
+        prepare_baseline(&cfg, &paths, skip_baseline)?
+    };
+    scratch::check_free_space(&paths.session, cfg.max_scratch)?;
+
+    // Listing tests runs cargo (building the tests when the baseline build
+    // was skipped); discovery is analysis. Neither needs the other.
+    let listing = {
+        let (cfg, paths) = (cfg.clone(), paths.clone());
+        std::thread::spawn(move || index::list_tests_plain(&cfg, &paths))
+    };
+    let mutants = if cfg.in_diff.is_some() {
+        discover::discover_in_diff(&paths.baseline, &discover_filter(&cfg))?
+    } else {
+        discover::discover(&paths.baseline, &discover_filter(&cfg))?
+    };
+    eprintln!("discovered {} mutants", mutants.len());
+
+    let mut tests = listing
+        .join()
+        .map_err(|_| anyhow::anyhow!("the test listing thread panicked"))??;
+    let skipped = index::drop_skipped(&cfg, &mut tests)?;
+    if skipped.is_empty() {
+        eprintln!("{} tests catalogued", tests.len());
+    } else {
+        eprintln!(
+            "{} tests catalogued, {} more left out by [map] skip-tests",
+            tests.len(),
+            skipped.len()
+        );
+    }
+    tests.retain(|t| !baseline.failed_test_ids.contains(&t.id));
+    let timing = index::attach_timings(&mut tests, &baseline.tests);
+    if !baseline.tests.is_empty() && !tests.is_empty() {
+        if timing.matched == 0 {
+            anyhow::bail!(
+                "failed to attach baseline timings to any of {} listed tests ({} junit cases). Match on (binary-id, name), not bare test name.",
+                timing.total,
+                baseline.tests.len()
+            );
+        }
+        if timing.matched * 5 < timing.total {
+            tracing::warn!(
+                "attached timings to only {}/{} listed tests",
+                timing.matched,
+                timing.total
+            );
+        }
+    }
+    let meta = crate::cargo_cmd::load_metadata_with_features(&paths.baseline, &cfg.cargo_features)?;
+    let selector = PackageSelector::new(&meta, &tests);
+    let property_tests = crate::proptest::property_tests(&paths.baseline, &meta, &tests)
+        .unwrap_or_else(|err| {
+            tracing::warn!("cannot look for proptest properties: {err:#}");
+            Default::default()
+        });
+    let plan = plan::plan(&mutants, &selector, &baseline, cfg.shard, cfg.build_jobs);
+    eprintln!(
+        "plan: {} to build, {} not covered",
+        plan.batches.iter().map(|b| b.mutants.len()).sum::<usize>(),
+        plan.not_covered.len()
+    );
+
+    Ok(Prepared {
+        cfg,
+        paths,
+        baseline,
+        mutants,
+        tests,
+        selector,
+        property_tests,
+        plan,
+    })
+}
+
+pub fn run_schema(
+    prepared: &Prepared,
+    limit: usize,
+    sample: Option<&[Mutant]>,
+) -> Result<(Vec<Outcome>, u64)> {
+    let exec = run_schema_detailed(prepared, limit, sample)?;
+    Ok((exec.outcomes, exec.cargo_invocations))
+}
+
+pub fn run_schema_detailed(
+    prepared: &Prepared,
+    limit: usize,
+    sample: Option<&[Mutant]>,
+) -> Result<crate::exec::ExecResult> {
+    let cancel = install_ctrlc();
+    let plan = if let Some(sample) = sample {
+        plan::plan(
+            sample,
+            prepared.selector(),
+            &prepared.baseline,
+            prepared.cfg.shard,
+            prepared.cfg.build_jobs,
+        )
+    } else {
+        prepared.plan.clone()
+    };
+    let mut exec =
+        crate::exec::schema::execute(&prepared.cfg, &prepared.paths, plan, cancel, limit)?;
+    // A survivor that only proptest properties judged may be caught on
+    // another run, with other random cases.
+    if !prepared.property_tests.is_empty() {
+        for o in &mut exec.outcomes {
+            if o.kind != crate::types::VerdictKind::Missed {
+                continue;
+            }
+            if exec.selected_test_ids.get(&o.mutant.id).is_some_and(|ids| {
+                !ids.is_empty() && ids.iter().all(|i| prepared.property_tests.contains(i))
+            }) {
+                o.message = Some(crate::proptest::NOTE.to_string());
+            }
+        }
+    }
+    Ok(exec)
+}
+
+pub fn maybe_preflight(prepared: &Prepared) -> Result<Option<u64>> {
+    let Some(m) = prepared
+        .plan
+        .batches
+        .iter()
+        .flat_map(|b| b.mutants.iter())
+        .map(|p| &p.mutant)
+        .next()
+    else {
+        return Ok(None);
+    };
+    // Preflight costs a whole workspace rebuild, and its answer depends only
+    // on manifests and build scripts. Measure once per scratch session and
+    // again when one of those changes, not on every per-commit run.
+    let key = match crate::baseline::preflight_key_with_profile(
+        &prepared.paths.baseline,
+        &prepared.cfg.cargo_features,
+        &prepared.cfg.cargo_profile,
+    ) {
+        Ok(key) => Some(key),
+        Err(err) => {
+            tracing::warn!("preflight key: {err:#}");
+            None
+        }
+    };
+    if let Some(n) = key
+        .as_deref()
+        .and_then(|k| crate::baseline::cached_preflight(&prepared.paths, k))
+    {
+        eprintln!("preflight recompile count after one mutant: {n} units (measured earlier in this scratch session)");
+        return Ok(Some(n));
+    }
+    match preflight_recompile_count(&prepared.cfg, &prepared.paths, m) {
+        Ok(n) => {
+            if let Some(k) = &key {
+                if let Err(err) = crate::baseline::save_preflight(&prepared.paths, k, n) {
+                    tracing::warn!("saving the preflight count: {err:#}");
+                }
+            }
+            eprintln!("preflight recompile count after one mutant: {n} units");
+            if n > 8 {
+                eprintln!(
+                    "warning: {n} crates rebuilt for one function-body edit. A source-hashing build script is likely at work. Pin identities with [build-env] in quicksilver.toml."
+                );
+            }
+            Ok(Some(n))
+        }
+        Err(err) => {
+            tracing::warn!("preflight failed: {err:#}");
+            Ok(None)
+        }
+    }
+}

@@ -1,43 +1,38 @@
 pub mod apply;
-mod artifacts;
 pub mod baseline;
-mod baseline_env;
 pub mod capture;
-pub mod cargo_cmd;
-pub mod cargo_profile;
 pub mod carry;
 pub mod cli;
 pub mod config;
 pub mod discover;
 pub mod engine;
 pub mod exec;
-pub mod features;
 pub mod index;
 pub mod lang;
 pub mod linediff;
 pub mod locate;
-pub mod mbx_env;
 pub mod outcome;
 pub mod pending;
 pub mod plan;
-pub mod production;
 pub mod progress;
-pub mod proptest;
 pub mod report;
 pub mod sandbox;
-pub mod scan;
 pub mod schema;
 pub mod scratch;
 pub mod sitemap;
 pub mod survivors;
-pub mod target;
 pub mod types;
 pub mod util;
 pub mod worktree;
 
+// Keep the existing Rust library paths while the backends own the code.
+pub(crate) use lang::rust::{artifacts, baseline_env};
+pub use lang::rust::{
+    cargo_cmd, cargo_profile, features, mbx_env, production, proptest, scan, target,
+};
+
 use anyhow::Result;
 use config::ConfigExtras;
-use discover::discover;
 use outcome::OutcomeCounts;
 use plan::sample_mutants;
 use types::VerdictKind;
@@ -97,21 +92,8 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
-    let workspace_lock = lock_workspace(&cfg)?;
-    if cfg.language == lang::Language::Go {
-        exec::test::set_test_budgets(&cfg.test_budget);
-    } else {
-        engine::configure_execution(&cfg)?;
-    }
-    let paths = cfg.paths();
-    let map = if cfg.language == lang::Language::Go {
-        let lock = workspace_lock.as_ref().expect("Go lock");
-        lang::go::edited::build_map(&cfg, &paths, lock)?
-    } else if cfg.language == lang::Language::Swift {
-        lang::swift::build_map(&cfg)?
-    } else {
-        exec::edited::build_map(&cfg, &paths)?
-    };
+    let session = lang::Session::edited(&cfg)?;
+    let map = session.map()?;
     let entered: std::collections::BTreeSet<u32> = map.hits.values().flatten().copied().collect();
     let green = map.hits.len();
     eprintln!(
@@ -140,7 +122,7 @@ fn cmd_map(common: &cli::CommonOpts, args: cli::MapArgs) -> Result<i32> {
     );
     eprintln!(
         "map written to {}",
-        sitemap::SiteMap::path(&paths).display()
+        sitemap::SiteMap::path(&session.paths).display()
     );
     let tool = if !cfg.language.uses_mbx() {
         "quicksilver"
@@ -163,16 +145,7 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
         ..ConfigExtras::default()
     };
     let (cfg, _) = engine::config_from_cli_unconfigured(common, extras)?;
-    let workspace_lock = lock_workspace(&cfg)?;
-    if cfg.language == lang::Language::Go {
-        exec::test::set_test_budgets(&cfg.test_budget);
-    } else {
-        engine::configure_execution(&cfg)?;
-    }
-    let paths = cfg.paths();
-    if cfg.language != lang::Language::Go {
-        paths.ensure()?;
-    }
+    let session = lang::Session::resume(&cfg)?;
     let sources = exec::edited::CaptureSources {
         checkout: (!args.no_capture
             && !args.rebuild
@@ -191,19 +164,14 @@ fn cmd_build(common: &cli::CommonOpts, args: cli::BuildArgs) -> Result<i32> {
             None => Default::default(),
         },
     };
-    let report = if cfg.language == lang::Language::Go {
-        let lock = workspace_lock.as_ref().expect("Go lock");
-        lang::go::edited::build(&cfg, &paths, &sources, lock)?
-    } else {
-        exec::edited::build(&cfg, &paths, &sources)?
-    };
+    let report = session.build(&sources)?;
     // The capture result and any rejection were printed by `build` before
     // it compiled anything.
     if !report.rejected.is_empty() {
         return Ok(2);
     }
     if let Some(path) = &cfg.json {
-        let state = exec::edited::State::load(&paths)?;
+        let state = exec::edited::State::load(&session.paths)?;
         let mut json = serde_json::to_value(&state)?;
         json["import_rejected"] = serde_json::to_value(&report.import_rejected)?;
         crate::util::write_atomic(path, serde_json::to_vec_pretty(&json)?)?;
@@ -436,44 +404,17 @@ fn cmd_uncovered(common: &cli::CommonOpts, args: cli::UncoveredArgs) -> Result<i
 
 fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli_unconfigured(common, ConfigExtras::default())?;
-    let workspace_lock = lock_workspace(&cfg)?;
-    if cfg.language == lang::Language::Go {
-        exec::test::set_test_budgets(&cfg.test_budget);
-    } else {
-        engine::configure_execution(&cfg)?;
-    }
-    let paths = cfg.paths();
-    if cfg.language != lang::Language::Go {
-        paths.ensure()?;
-    }
-    if let Some(map) = sitemap::SiteMap::load(&paths)? {
+    let session = lang::Session::resume(&cfg)?;
+    if let Some(map) = sitemap::SiteMap::load(&session.paths)? {
         eprint!(
             "{}",
             types::baseline_failure_summary(&map.baseline_failures)
         );
     }
-    let results = if cfg.language == lang::Language::Go {
-        let lock = workspace_lock.as_ref().expect("Go lock");
-        lang::go::edited::test(
-            &cfg,
-            &paths,
-            &args.mutants,
-            args.proptest_cases,
-            &args.again,
-            lock,
-        )?
-    } else {
-        exec::edited::test(
-            &cfg,
-            &paths,
-            &args.mutants,
-            args.proptest_cases,
-            &args.again,
-        )?
-    };
+    let results = session.test(&args)?;
     // Every verdict of this map, not only this run's: a run that continues
     // a stopped one still writes the whole set.
-    let state = exec::edited::State::load(&paths)?;
+    let state = exec::edited::State::load(&session.paths)?;
     let mut tested: Vec<(&capture::EditedMutant, &exec::edited::Verdict)> = state
         .records
         .iter()
@@ -499,7 +440,7 @@ fn cmd_test(common: &cli::CommonOpts, args: cli::TestArgs) -> Result<i32> {
         }
     }
     if let Some(path) = &cfg.json {
-        let map = sitemap::SiteMap::load(&paths)?;
+        let map = sitemap::SiteMap::load(&session.paths)?;
         let rows: Vec<serde_json::Value> = tested
             .iter()
             .map(|(m, v)| {
@@ -593,23 +534,7 @@ fn cmd_clean(common: &cli::CommonOpts) -> Result<i32> {
 
 fn cmd_list(common: &cli::CommonOpts) -> Result<i32> {
     let (cfg, _) = engine::config_from_cli(common, ConfigExtras::default())?;
-    let mutants = if cfg.language == lang::Language::Swift {
-        let _lock = lock_workspace(&cfg)?;
-        lang::swift::discover(&cfg, "list")?.1
-    } else if cfg.language == lang::Language::Go {
-        let repo = worktree::repo_of(&cfg.repo_root)?;
-        lang::go::toolchain::warn_nested_modules(
-            &repo.toplevel,
-            &worktree::head(&repo.toplevel)?,
-            &cfg.prefix,
-        );
-        lang::go::discover::discover(&cfg)?
-            .into_iter()
-            .map(|m| m.mutant)
-            .collect()
-    } else {
-        discover(&cfg.repo_root, &engine::discover_filter(&cfg))?
-    };
+    let mutants = lang::Session::list(&cfg)?;
     crate::report::print_list(&mutants, std::io::stdout())?;
     if let Some(path) = &cfg.json {
         crate::util::write_atomic(path, serde_json::to_vec_pretty(&mutants)?)?;

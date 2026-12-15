@@ -399,15 +399,7 @@ pub fn run_mutant_tests_against(
                 &spec.env,
                 short,
             )?;
-            use crate::lang::go::test_run::GoTestOutcome;
-            let status = match outcome {
-                GoTestOutcome::Passed => RunStatus::Passed,
-                GoTestOutcome::Failed => RunStatus::Failed,
-                GoTestOutcome::Crash { code, signal } => RunStatus::Error { code, signal },
-                GoTestOutcome::Timeout => RunStatus::Timeout,
-                GoTestOutcome::Skipped => RunStatus::Skipped,
-                GoTestOutcome::HarnessFault { .. } => RunStatus::HarnessFault,
-            };
+            let status = outcome.into();
             return Ok((status, wall, cpu, output));
         }
         if spec.kind == TestExecKind::SwiftTest {
@@ -715,16 +707,13 @@ fn record_one(t: &ResolvedTest, index: usize, dir: &Path, timeout: Duration) -> 
                     .map_err(|err| (RecordFailure::Fatal(format!("{err:#}")), String::new()))?;
             use crate::lang::go::test_run::GoTestOutcome;
             let status = match result {
-                GoTestOutcome::Passed => RunStatus::Passed,
-                GoTestOutcome::Failed => RunStatus::Failed,
-                GoTestOutcome::Crash { code, signal } => RunStatus::Error { code, signal },
-                GoTestOutcome::Timeout => RunStatus::Timeout,
                 GoTestOutcome::Skipped => {
                     return Err((RecordFailure::Fatal("skipped".into()), output))
                 }
                 GoTestOutcome::HarnessFault { reason } => {
                     return Err((RecordFailure::Fatal(reason), output))
                 }
+                other => other.into(),
             };
             (status, elapsed, cpu, output)
         }

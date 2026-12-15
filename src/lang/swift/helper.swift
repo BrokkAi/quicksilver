@@ -23,11 +23,13 @@ struct ShadowInfo: Codable {
   var aliases: [String]?
 }
 struct Request: Codable {
+  var version: Int
   var cmd: String
   var source: String
   var arms: [Arm]?
   var sources: [String]?
   var shadows: ShadowInfo?
+  var indices: [Int]?
 }
 
 // Inspect the entire file, including signatures, closures, and inactive #if clauses.
@@ -129,6 +131,109 @@ func typePathComponents(_ type: TypeSyntax) -> [String] {
   return []
 }
 
+// Syntax alone cannot resolve imported protocol requirements. Keep that uncertainty
+// explicit so a future compiler-backed caller can supply evidence without changing
+// the shared engine or duplicating the eligibility rules.
+enum BuilderContext {
+  case unknown
+  case provenNotBuilder
+}
+
+struct Eligibility {
+  var isVoid: Bool
+  var replacements: [String]
+  var reason: String?
+}
+
+func eligibility(
+  node: FunctionDeclSyntax, body: CodeBlockSyntax, typeNames: TypeNameFinder,
+  shadowed: Set<String>, genericNames: Set<String>, throughAlias: Bool, local: Bool,
+  nearestHasInheritance: Bool?, hasDefiniteReturn: Bool, builderContext: BuilderContext = .unknown
+) -> Eligibility {
+  let returnType = node.signature.returnClause?.type
+  let type = returnType?.trimmedDescription ?? "Void"
+  let identifier = returnType?.as(IdentifierTypeSyntax.self)
+  let memberType = returnType?.as(MemberTypeSyntax.self)
+  let simpleName = identifier.map { identifierName($0.name) }
+  let qualifiedName = memberType.flatMap { member -> String? in
+    guard let base = member.baseType.as(IdentifierTypeSyntax.self),
+      identifierName(base.name) == "Swift", base.genericArgumentClause == nil
+    else { return nil }
+    return identifierName(member.name)
+  }
+  let isVoid =
+    node.signature.returnClause == nil || type == "()" || qualifiedName == "Void"
+    || (simpleName == "Void" && !shadowed.contains("Void"))
+  let builtinType = qualifiedName ?? simpleName ?? type
+  let isBuiltin = qualifiedName != nil || !shadowed.contains(builtinType)
+  let isOptional =
+    returnType?.is(OptionalTypeSyntax.self) == true
+    || (simpleName == "Optional" && identifier?.genericArgumentClause != nil
+      && !shadowed.contains("Optional"))
+    || (qualifiedName == "Optional" && memberType?.genericArgumentClause != nil)
+  var replacements: [String] = []
+  var reason: String? = nil
+  if typeNames.names.contains("Swift") {
+    reason = "Swift module is shadowed by a type declaration"
+  } else if typeNames.names.contains(posixModule) {
+    reason = "\(posixModule) module is shadowed by a type declaration"
+  } else if (genericNames.contains("Swift") || throughAlias) && qualifiedName != nil {
+    reason = "Swift-qualified return type may be shadowed"
+  } else if local {
+    reason = "local function"
+  } else if !node.attributes.isEmpty
+    && node.attributes.contains(where: {
+      guard let attribute = $0.as(AttributeSyntax.self) else { return true }
+      return !["MainActor", "available"].contains(attribute.attributeName.trimmedDescription)
+    })
+  {
+    reason = "unsupported function attribute"
+  } else if nearestHasInheritance == true && !hasDefiniteReturn
+    && builderContext != .provenNotBuilder
+  {
+    reason = "potential implicit result builder witness"
+  } else if node.modifiers.contains(where: {
+    ["distributed"].contains($0.name.text)
+  }) {
+    reason = "unsupported function modifier"
+  } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
+    reason = "rethrows"
+  } else if node.signature.returnClause != nil && simpleName == "Void"
+    && shadowed.contains("Void") && (throughAlias || !genericNames.contains("Void"))
+  {
+    reason = "ambiguous shadowed Void return type"
+  } else if isVoid {
+    replacements = ["{ return }"]
+  } else if isBuiltin && builtinType == "Bool" {
+    replacements = ["{ return true }", "{ return false }"]
+  } else if [
+    "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Float", "Double",
+  ].contains(builtinType) && isBuiltin {
+    replacements = ["{ return 0 }", "{ return 1 }"]
+  } else if isBuiltin && builtinType == "String" {
+    replacements = ["{ return \"\" }"]
+  } else if isOptional {
+    replacements = ["{ return nil }"]
+  } else if isBuiltin && builtinType == "Never" {
+    reason = "non-returning function"
+  } else if type.hasPrefix("some ") {
+    reason = "opaque return type: \(type)"
+  }
+  if node.hasError || body.hasError {
+    reason = "invalid syntax"
+    replacements = []
+  }
+  // Skip built-ins identical to an explicit or implicit constant return.
+  if !replacements.isEmpty {
+    let tokens = body.statements.tokens(viewMode: .sourceAccurate).map(\.text)
+    let value = tokens.dropFirst(tokens.first == "return" ? 1 : 0).joined()
+    let equivalent = value.isEmpty ? "{ return }" : "{ return " + value + " }"
+    replacements.removeAll { $0 == equivalent }
+  }
+  return Eligibility(isVoid: isVoid, replacements: replacements, reason: reason)
+}
+
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
   let typeNames: TypeNameFinder
@@ -225,85 +330,10 @@ final class Collector: SyntaxVisitor {
       (isStatic ? "static " : "") + node.name.text + generic + "(" + labels + ")"
       + effects + result + constraints
     let name = (scopes.reversed() + [member]).joined(separator: ".")
-    let returnType = node.signature.returnClause?.type
-    let type = returnType?.trimmedDescription ?? "Void"
-    let identifier = returnType?.as(IdentifierTypeSyntax.self)
-    let memberType = returnType?.as(MemberTypeSyntax.self)
-    let simpleName = identifier.map { identifierName($0.name) }
-    let qualifiedName = memberType.flatMap { member -> String? in
-      guard let base = member.baseType.as(IdentifierTypeSyntax.self),
-        identifierName(base.name) == "Swift", base.genericArgumentClause == nil
-      else { return nil }
-      return identifierName(member.name)
-    }
-    let isVoid =
-      node.signature.returnClause == nil || type == "()" || qualifiedName == "Void"
-      || (simpleName == "Void" && !shadowed.contains("Void"))
-    let builtinType = qualifiedName ?? simpleName ?? type
-    let isBuiltin = qualifiedName != nil || !shadowed.contains(builtinType)
-    let isOptional =
-      returnType?.is(OptionalTypeSyntax.self) == true
-      || (simpleName == "Optional" && identifier?.genericArgumentClause != nil
-        && !shadowed.contains("Optional"))
-      || (qualifiedName == "Optional" && memberType?.genericArgumentClause != nil)
-    var replacements: [String] = []
-    var reason: String? = nil
-    if typeNames.names.contains("Swift") {
-      reason = "Swift module is shadowed by a type declaration"
-    } else if typeNames.names.contains(posixModule) {
-      reason = "\(posixModule) module is shadowed by a type declaration"
-    } else if (genericNames.contains("Swift") || throughAlias) && qualifiedName != nil {
-      reason = "Swift-qualified return type may be shadowed"
-    } else if local {
-      reason = "local function"
-    } else if !node.attributes.isEmpty
-      && node.attributes.contains(where: {
-        guard let attribute = $0.as(AttributeSyntax.self) else { return true }
-        return !["MainActor", "available"].contains(attribute.attributeName.trimmedDescription)
-      })
-    {
-      reason = "unsupported function attribute"
-    } else if nearestHasInheritance == true && !hasDefiniteReturn {
-      reason = "potential implicit result builder witness"
-    } else if node.modifiers.contains(where: {
-      ["distributed"].contains($0.name.text)
-    }) {
-      reason = "unsupported function modifier"
-    } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
-      reason = "rethrows"
-    } else if node.signature.returnClause != nil && simpleName == "Void"
-      && shadowed.contains("Void") && (throughAlias || !genericNames.contains("Void"))
-    {
-      reason = "ambiguous shadowed Void return type"
-    } else if isVoid {
-      replacements = ["{ return }"]
-    } else if isBuiltin && builtinType == "Bool" {
-      replacements = ["{ return true }", "{ return false }"]
-    } else if [
-      "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-      "Float", "Double",
-    ].contains(builtinType) && isBuiltin {
-      replacements = ["{ return 0 }", "{ return 1 }"]
-    } else if isBuiltin && builtinType == "String" {
-      replacements = ["{ return \"\" }"]
-    } else if isOptional {
-      replacements = ["{ return nil }"]
-    } else if isBuiltin && builtinType == "Never" {
-      reason = "non-returning function"
-    } else if type.hasPrefix("some ") {
-      reason = "opaque return type: \(type)"
-    }
-    if node.hasError || body.hasError {
-      reason = "invalid syntax"
-      replacements = []
-    }
-    // Skip built-ins identical to an explicit or implicit constant return.
-    if !replacements.isEmpty {
-      let tokens = body.statements.tokens(viewMode: .sourceAccurate).map(\.text)
-      let value = tokens.dropFirst(tokens.first == "return" ? 1 : 0).joined()
-      let equivalent = value.isEmpty ? "{ return }" : "{ return " + value + " }"
-      replacements.removeAll { $0 == equivalent }
-    }
+    let decision = eligibility(
+      node: node, body: body, typeNames: typeNames, shadowed: shadowed,
+      genericNames: genericNames, throughAlias: throughAlias, local: local,
+      nearestHasInheritance: nearestHasInheritance, hasDefiniteReturn: hasDefiniteReturn)
     let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
     let bs = body.leftBrace.positionAfterSkippingLeadingTrivia.utf8Offset
     let be = body.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
@@ -319,10 +349,10 @@ final class Collector: SyntaxVisitor {
     functions.append(
       Function(
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
-        startLine: line(start), endLine: line(max(bs, be - 1)), replacements: replacements,
-        dropped: reason))
+        startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
+        dropped: decision.reason))
     contexts.append(Array(context.reversed()))
-    if reason == nil { bodies[bs] = (body, isVoid) }
+    if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }
     return .skipChildren
   }
 }
@@ -445,21 +475,28 @@ func swiftLiteral(_ value: String) -> String {
   return result + "\""
 }
 
-func run(_ request: Request) throws -> Any {
+struct Discovery: Encodable {
+  var shadows: ShadowInfo
+  var functions: [[Function]]
+}
+
+func targetShadows(_ sources: [String]) -> ShadowInfo {
   let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
-  if request.cmd == "types" {
-    for source in request.sources ?? [] { typeNames.walk(Parser.parse(source: source)) }
-    let names = typeNames.names.intersection(builtinTypeNames).sorted()
-    var generics: [String: [String]] = [:]
-    for (name, params) in typeNames.generics {
-      let relevant = params.intersection(builtinTypeNames).sorted()
-      if !relevant.isEmpty { generics[name] = relevant }
-    }
-    let info = ShadowInfo(names: names, generics: generics, aliases: typeNames.aliases.sorted())
-    return try JSONSerialization.jsonObject(with: JSONEncoder().encode(info))
+  for source in sources { typeNames.walk(Parser.parse(source: source)) }
+  let names = typeNames.names.intersection(builtinTypeNames).sorted()
+  var generics: [String: [String]] = [:]
+  for (name, params) in typeNames.generics {
+    let relevant = params.intersection(builtinTypeNames).sorted()
+    if !relevant.isEmpty { generics[name] = relevant }
   }
-  let tree = Parser.parse(source: request.source)
-  if let shadows = request.shadows {
+  let info = ShadowInfo(names: names, generics: generics, aliases: typeNames.aliases.sorted())
+  return info
+}
+
+func collect(_ source: String, shadows: ShadowInfo?) -> (Collector, String?) {
+  let tree = Parser.parse(source: source)
+  let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
+  if let shadows {
     typeNames.names.formUnion(shadows.names)
     typeNames.aliases.formUnion(shadows.aliases ?? [])
     for (name, params) in shadows.generics {
@@ -467,46 +504,86 @@ func run(_ request: Request) throws -> Any {
     }
   }
   typeNames.walk(tree)
-  let visitor = Collector(request.source, typeNames)
+  let visitor = Collector(source, typeNames)
   visitor.walk(tree)
-  let location = locationUse(tree)
-  if request.cmd == "scan" {
-    if let location {
-      for index in visitor.functions.indices {
-        visitor.functions[index].dropped = "file contains \(location)"
-        visitor.functions[index].replacements = []
-      }
-    }
-    // Qualify duplicate declarations without changing unique names.
-    var totals: [String: Int] = [:]
-    for function in visitor.functions { totals[function.name, default: 0] += 1 }
-    var used = Set(visitor.functions.map(\.name))
+  return (visitor, locationUse(tree))
+}
+
+func scan(_ source: String, shadows: ShadowInfo?) -> [Function] {
+  let (visitor, location) = collect(source, shadows: shadows)
+  if let location {
     for index in visitor.functions.indices {
-      let base = visitor.functions[index].name
-      guard totals[base, default: 0] > 1 else { continue }
-      let context = visitor.contexts[index].joined(separator: " / ")
-      let key = context.isEmpty ? base : base + " [" + context + "]"
-      var candidate = key
-      var occurrence = 2
-      while used.contains(candidate) {
-        candidate = key + " #" + String(occurrence)
-        occurrence += 1
-      }
-      used.insert(candidate)
-      visitor.functions[index].name = candidate
+      visitor.functions[index].dropped = "file contains \(location)"
+      visitor.functions[index].replacements = []
     }
-    let encoder = JSONEncoder()
-    encoder.keyEncodingStrategy = .convertToSnakeCase
-    return try JSONSerialization.jsonObject(with: encoder.encode(visitor.functions))
   }
-  guard request.cmd == "render" else { throw NSError(domain: "unknown command", code: 1) }
-  if let location, !(request.arms ?? []).isEmpty {
+  // Qualify duplicate declarations without changing unique names.
+  var totals: [String: Int] = [:]
+  for function in visitor.functions { totals[function.name, default: 0] += 1 }
+  var used = Set(visitor.functions.map(\.name))
+  for index in visitor.functions.indices {
+    let base = visitor.functions[index].name
+    guard totals[base, default: 0] > 1 else { continue }
+    let context = visitor.contexts[index].joined(separator: " / ")
+    let key = context.isEmpty ? base : base + " [" + context + "]"
+    var candidate = key
+    var occurrence = 2
+    while used.contains(candidate) {
+      candidate = key + " #" + String(occurrence)
+      occurrence += 1
+    }
+    used.insert(candidate)
+    visitor.functions[index].name = candidate
+  }
+  return visitor.functions
+}
+
+func encodeValue<T: Encodable>(_ value: T) throws -> Any {
+  let encoder = JSONEncoder()
+  encoder.keyEncodingStrategy = .convertToSnakeCase
+  return try JSONSerialization.jsonObject(with: encoder.encode(value), options: [.fragmentsAllowed])
+}
+
+func run(_ request: Request) throws -> Any {
+  guard request.version == 1 else { throw NSError(domain: "unsupported protocol version", code: 1) }
+  switch request.cmd {
+  case "types":
+    return try encodeValue(targetShadows(request.sources ?? []))
+  case "scan":
+    return try encodeValue(scan(request.source, shadows: request.shadows))
+  case "scanBatch":
+    guard let sources = request.sources, let shadows = request.shadows else {
+      throw NSError(domain: "missing batch sources or shadows", code: 1)
+    }
+    return try encodeValue(sources.map { scan($0, shadows: shadows) })
+  case "discover":
+    guard let sources = request.sources, let indices = request.indices else {
+      throw NSError(domain: "missing discovery sources or indices", code: 1)
+    }
+    guard indices.allSatisfy({ sources.indices.contains($0) }),
+      zip(indices, indices.dropFirst()).allSatisfy({ $0 < $1 })
+    else { throw NSError(domain: "invalid discovery indices", code: 1) }
+    let shadows = targetShadows(sources)
+    return try encodeValue(
+      Discovery(
+        shadows: shadows,
+        functions: indices.map { scan(sources[$0], shadows: shadows) }))
+  case "render":
+    return try render(request.source, arms: request.arms ?? [], shadows: request.shadows)
+  default:
+    throw NSError(domain: "unknown command", code: 1)
+  }
+}
+
+func render(_ source: String, arms: [Arm], shadows: ShadowInfo?) throws -> String {
+  let (visitor, location) = collect(source, shadows: shadows)
+  if let location, !arms.isEmpty {
     throw NSError(domain: "cannot instrument file containing \(location)", code: 1)
   }
-  var bytes = Array(request.source.utf8)
+  var bytes = Array(source.utf8)
   var edits: [(Int, Int, String)] = []
   var seen = Set<Int>()
-  for arm in request.arms ?? [] {
+  for arm in arms {
     guard seen.insert(arm.key).inserted, let (block, isVoid) = visitor.bodies[arm.key] else {
       throw NSError(domain: "unknown or unsupported body offset \(arm.key)", code: 1)
     }
@@ -541,17 +618,24 @@ func run(_ request: Request) throws -> Any {
     bytes.replaceSubrange(start..<end, with: replacement.utf8)
     next = start
   }
-  if !edits.isEmpty { bytes.append(contentsOf: runtime(request.arms ?? []).utf8) }
+  if !edits.isEmpty { bytes.append(contentsOf: runtime(arms).utf8) }
   return String(decoding: bytes, as: UTF8.self)
 }
-do {
-  let request = try JSONDecoder().decode(
-    Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
-  let value = try run(request)
-  let data = try JSONSerialization.data(
-    withJSONObject: ["ok": true, "value": value], options: [.fragmentsAllowed])
-  FileHandle.standardOutput.write(data)
-} catch {
-  FileHandle.standardError.write(Data("\(error)\n".utf8))
-  exit(1)
-}
+#if !QS_SWIFT_TEST
+  @main
+  struct HelperMain {
+    static func main() {
+      do {
+        let request = try JSONDecoder().decode(
+          Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
+        let value = try run(request)
+        let data = try JSONSerialization.data(
+          withJSONObject: ["version": 1, "ok": true, "value": value], options: [.fragmentsAllowed])
+        FileHandle.standardOutput.write(data)
+      } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+      }
+    }
+  }
+#endif

@@ -271,6 +271,26 @@ an agent can read it once and drive quicksilver from there. For example:
 > `cargo quicksilver prove`, or explain why the mutant cannot change
 > observable behavior.
 
+## Working on a language backend
+
+The Rust engine schedules tests, assigns mutation and site IDs, confirms
+verdicts and saves progress. Each backend under `src/lang/` owns its
+language's source transformations, build integration and test selection.
+The CLI embeds the Go and Swift sources and builds the helper for the
+selected language with that project's toolchain.
+
+From a repository checkout, run the checks for the backend you're changing.
+
+| Backend | Command | What it exercises |
+| --- | --- | --- |
+| Rust | `cargo test --locked --lib lang::rust` | Rust discovery, instrumentation and Cargo integration |
+| Go | `(cd src/lang/go && go test ./...)` | Go scanner, built-in mutations, renderer and coverage recorder |
+| Swift | `scripts/test-swift-helper.sh` | SwiftSyntax eligibility, discovery and compiled replacements |
+
+The Go and Swift checks run independently of Cargo. The Swift script uses
+Python 3 to locate the Swift 6 toolchain's host libraries. For an end-to-end
+check through the CLI, run `cargo test --test edited` for Rust,
+`cargo test --test go_campaign` for Go or `cargo test --test swift` for Swift.
 
 ## License
 

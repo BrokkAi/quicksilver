@@ -1658,6 +1658,16 @@ fn go_multi_edit_physical_check_rejects_unused_import() {
     );
 }
 
+// Use the active architecture's Go tuning variable: go env omits settings for
+// other architectures, so changing GOAMD64 on arm64 does not change its digest.
+fn go_native_arch_settings() -> (&'static str, &'static str, &'static str) {
+    match std::env::consts::ARCH {
+        "x86_64" => ("GOAMD64", "v1", "v3"),
+        "aarch64" => ("GOARM64", "v8.0", "v8.1"),
+        arch => panic!("no Go architecture settings for {arch}"),
+    }
+}
+
 #[test]
 fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidates_baselines() {
     use cargo_quicksilver::{
@@ -1676,7 +1686,8 @@ fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidat
     let mut cfg = support::cfg_for(f.root.path());
     cfg.language = Language::Go;
     cfg.worktree_root = worktree::root_for(&repo, Language::Go, &repo.prefix);
-    cfg.build_env.insert("GOAMD64".into(), "v1".into());
+    let (arch_key, arch_default, arch_changed) = go_native_arch_settings();
+    cfg.build_env.insert(arch_key.into(), arch_default.into());
     cfg.build_env.insert("CGO_CFLAGS".into(), "-O2".into());
     let paths = cfg.paths();
     let lock = worktree::GoWorkspaceLock::acquire(&repo, &repo.prefix).unwrap();
@@ -1715,7 +1726,7 @@ fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidat
             worker.display()
         );
     }
-    for (key, value) in [("GOAMD64", "v3"), ("CGO_CFLAGS", "-O3")] {
+    for (key, value) in [(arch_key, arch_changed), ("CGO_CFLAGS", "-O3")] {
         report.suite_secs = 12345.0;
         cargo_quicksilver::baseline::write_baseline_report(&paths, &report).unwrap();
         let mut changed = cfg.clone();
@@ -1732,6 +1743,7 @@ fn go_environment_digest_is_stable_across_real_workspace_worktrees_and_invalidat
 #[test]
 fn inherited_go_build_setting_drift_refuses_build_and_test_before_state_writes() {
     let f = GoFixture::new(&[("value.go", "package fixture\nfunc Value() bool { return true }\n"), ("value_test.go", "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { if !Value() { t.Fatal(\"bad\") } }\n")]);
+    let (arch_key, arch_default, arch_changed) = go_native_arch_settings();
     let run = |args: &[&str], arch: &str, flags: &str| {
         Command::new(env!("CARGO_BIN_EXE_quicksilver"))
             .arg("--manifest-path")
@@ -1739,19 +1751,19 @@ fn inherited_go_build_setting_drift_refuses_build_and_test_before_state_writes()
             .args(args)
             .current_dir(f.root.path())
             .env("PATH", &f.path)
-            .env("GOAMD64", arch)
+            .env(arch_key, arch)
             .env("CGO_CFLAGS", flags)
             .output()
             .unwrap()
     };
-    let map = run(&["map"], "v1", "-O2");
+    let map = run(&["map"], arch_default, "-O2");
     assert!(
         map.status.success(),
         "{}",
         String::from_utf8_lossy(&map.stderr)
     );
     f.replace("value.go", "return true", "return false");
-    let build = run(&["build"], "v1", "-O2");
+    let build = run(&["build"], arch_default, "-O2");
     assert!(
         build.status.success(),
         "{}",
@@ -1787,7 +1799,7 @@ fn inherited_go_build_setting_drift_refuses_build_and_test_before_state_writes()
         out
     }
     let before = snapshot(&state);
-    for (arch, flags) in [("v3", "-O2"), ("v1", "-O3")] {
+    for (arch, flags) in [(arch_changed, "-O2"), (arch_default, "-O3")] {
         for cmd in ["build", "test"] {
             let output = run(&[cmd], arch, flags);
             assert!(!output.status.success(), "{cmd} {arch} {flags}");
@@ -1923,7 +1935,11 @@ fn go_nested_module_warning_once_for_each_top_level_command() {
 
 #[test]
 fn go_subprocess_uses_validated_native_target() {
-    let config = format!("[build-env]\nGOOS = {:?}\n", std::env::consts::OS);
+    let go_os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let config = format!("[build-env]\nGOOS = {go_os:?}\n");
     let f = GoFixture::new(&[
         ("quicksilver.toml", &config),
         ("value.go", "package fixture\nfunc Value() int { return 1 }\n"),

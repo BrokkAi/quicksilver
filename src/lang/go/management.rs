@@ -20,7 +20,9 @@ impl Drop for Snapshot {
 }
 impl Snapshot {
     fn new(root: &Path, commit: &str) -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
+        // Go reports physical package directories. Match them even when TMPDIR
+        // contains a symlink, as it commonly does on macOS.
+        let path = std::env::temp_dir().canonicalize()?.join(format!(
             "qs-go-management-{}-{}",
             std::process::id(),
             crate::sitemap::random_id()

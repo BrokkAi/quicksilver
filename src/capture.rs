@@ -261,205 +261,19 @@ pub fn line_of(text: &str, at: usize) -> usize {
         + 1
 }
 
-/// True when `body` starts with `{`, ends with `}`, and the braces outside
-/// string literals, character literals and comments balance without the
-/// first brace closing before the last byte.
+/// Check a Rust body using Rust lexical rules.
 pub fn braces_balanced(body: &str) -> bool {
-    let b = body.as_bytes();
-    if b.first() != Some(&b'{') || b.last() != Some(&b'}') {
-        return false;
-    }
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-                if depth == 0 && i + 1 != b.len() {
-                    return false;
-                }
-            }
-            b'"' => i = skip_string(b, i),
-            b'r' if b[i..].starts_with(b"r\"") || b[i..].starts_with(b"r#") => {
-                if let Some(end) = skip_raw_string(b, i) {
-                    i = end;
-                    continue;
-                }
-            }
-            b'b' if b[i..].starts_with(b"b\"") => i = skip_string(b, i + 1),
-            b'b' if b[i..].starts_with(b"br\"") || b[i..].starts_with(b"br#") => {
-                if let Some(end) = skip_raw_string(b, i + 1) {
-                    i = end;
-                    continue;
-                }
-            }
-            b'\'' => {
-                // A char literal is `'x'` or `'\..'`; anything else is a lifetime.
-                if let Some(end) = skip_char_literal(b, i) {
-                    i = end;
-                    continue;
-                }
-            }
-            b'/' if b[i..].starts_with(b"//") => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b[i..].starts_with(b"/*") => {
-                let mut level = 0usize;
-                while i < b.len() {
-                    if b[i..].starts_with(b"/*") {
-                        level += 1;
-                        i += 2;
-                    } else if b[i..].starts_with(b"*/") {
-                        level -= 1;
-                        i += 2;
-                        if level == 0 {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    depth == 0
+    crate::lang::rust::capture::braces_balanced(body)
 }
 
 /// Check braces using the lexical rules of the selected language.
 pub fn braces_balanced_for(body: &str, language: crate::lang::Language) -> bool {
-    if language == crate::lang::Language::Rust {
-        return braces_balanced(body);
+    match language {
+        crate::lang::Language::Rust => braces_balanced(body),
+        crate::lang::Language::Go => crate::lang::go::capture::braces_balanced(body),
+        // Swift bodies require SwiftSyntax and are validated during capture.
+        crate::lang::Language::Swift => false,
     }
-    if language == crate::lang::Language::Swift {
-        return false; // Swift must be validated using SwiftSyntax, not a Go lexer.
-    }
-    let bytes = body.as_bytes();
-    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
-        return false;
-    }
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-                if depth == 0 && i + 1 != bytes.len() {
-                    return false;
-                }
-            }
-            b'`' | b'"' | b'\'' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    if quote != b'`' && bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return false;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
-                    i += 1;
-                }
-                if i + 1 >= bytes.len() {
-                    return false;
-                }
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    depth == 0
-}
-
-/// Index of the closing quote of the string that opens at `b[at] == b'"'`.
-fn skip_string(b: &[u8], at: usize) -> usize {
-    let mut i = at + 1;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 2,
-            b'"' => return i,
-            _ => i += 1,
-        }
-    }
-    b.len()
-}
-
-/// Index after the raw string that opens at `b[at] == b'r'`, or `None`.
-fn skip_raw_string(b: &[u8], at: usize) -> Option<usize> {
-    let mut i = at + 1;
-    let mut hashes = 0usize;
-    while i < b.len() && b[i] == b'#' {
-        hashes += 1;
-        i += 1;
-    }
-    if b.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    while i < b.len() {
-        if b[i] == b'"'
-            && b[i + 1..]
-                .iter()
-                .take(hashes)
-                .filter(|c| **c == b'#')
-                .count()
-                == hashes
-        {
-            return Some(i + 1 + hashes);
-        }
-        i += 1;
-    }
-    Some(b.len())
-}
-
-/// Index after a char literal opening at `b[at] == b'\''`, or `None` for a
-/// lifetime or label.
-fn skip_char_literal(b: &[u8], at: usize) -> Option<usize> {
-    let rest = &b[at + 1..];
-    if rest.first() == Some(&b'\\') {
-        // Escaped: find the closing quote.
-        let mut i = 1;
-        while i < rest.len() {
-            if rest[i] == b'\'' {
-                return Some(at + 1 + i + 1);
-            }
-            i += 1;
-        }
-        return None;
-    }
-    // One UTF-8 character then a quote.
-    let s = std::str::from_utf8(rest).ok()?;
-    let mut chars = s.char_indices();
-    let (_, c) = chars.next()?;
-    let next = at + 1 + c.len_utf8();
-    (b.get(next) == Some(&b'\'')).then_some(next + 1)
 }
 
 /// One changed body.
@@ -744,85 +558,6 @@ fn rejected(problems: Vec<String>) -> CaptureOutcome {
     }
 }
 
-/// Match parsed Swift bodies and reconstruct the entire file to prove that no
-/// bytes outside mapped bodies changed. Ambiguous overloads fail closed.
-fn split_swift(
-    original: &str,
-    edited: &str,
-    ranges: &[BodyRange],
-    session: &Path,
-    shadows: &crate::sitemap::SwiftShadows,
-) -> Result<Vec<(u32, String)>> {
-    use crate::lang::swift::syntax::scan_with_types;
-    use anyhow::{ensure, Context};
-    let before = scan_with_types(session, original, Some(shadows))?;
-    let after = scan_with_types(session, edited, Some(shadows))?;
-    let mut pairs = Vec::new();
-    for range in ranges {
-        let source = before
-            .iter()
-            .find(|f| {
-                f.body_start_byte == range.start
-                    && f.body_end_byte == range.end
-                    && f.name == range.fqn
-                    && f.dropped.is_none()
-            })
-            .with_context(|| {
-                format!("map body for {} no longer matches Swift syntax", range.fqn)
-            })?;
-        let matches: Vec<_> = after.iter().filter(|f| f.name == source.name).collect();
-        ensure!(
-            matches.len() == 1,
-            "Swift function {} is missing or ambiguous",
-            range.fqn
-        );
-        let f = matches[0];
-        if let Some(reason) = &f.dropped {
-            anyhow::bail!(
-                "Swift function {} is invalid or unsupported: {reason}",
-                range.fqn
-            );
-        }
-        let body = edited
-            .get(f.body_start_byte..f.body_end_byte)
-            .context("invalid Swift body range")?;
-        ensure!(
-            body.starts_with('{') && body.ends_with('}'),
-            "invalid Swift body for {}",
-            range.fqn
-        );
-        pairs.push((range, f.body_start_byte, f.body_end_byte));
-    }
-    pairs.sort_by_key(|(r, _, _)| r.start);
-    let mut reconstructed = String::new();
-    let mut old_pos = 0;
-    let mut out = Vec::new();
-    for (range, start, end) in pairs {
-        ensure!(range.start >= old_pos, "overlapping Swift bodies");
-        reconstructed.push_str(
-            original
-                .get(old_pos..range.start)
-                .context("invalid map range")?,
-        );
-        let body = edited.get(start..end).context("invalid edited range")?;
-        reconstructed.push_str(body);
-        if original
-            .get(range.start..range.end)
-            .context("invalid map range")?
-            != body
-        {
-            out.push((range.site_id, body.to_string()));
-        }
-        old_pos = range.end;
-    }
-    reconstructed.push_str(original.get(old_pos..).context("invalid map tail")?);
-    ensure!(
-        reconstructed == edited,
-        "changes outside mapped function bodies or ambiguous function boundaries"
-    );
-    Ok(out)
-}
-
 /// A file a patch touches: its old and new paths, `None` for /dev/null.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PatchFile {
@@ -925,8 +660,11 @@ fn capture_files(
                 .as_ref()
                 .and_then(|inputs| inputs.shadows.get(&site.package))
                 .with_context(|| format!("missing Swift type information for {}", site.package))?;
-            let split =
-                |candidate: &str| split_swift(&original, candidate, ranges, session, shadows);
+            let split = |candidate: &str| {
+                crate::lang::swift::capture::split_swift(
+                    &original, candidate, ranges, session, shadows,
+                )
+            };
             let bodies = match split(&edited) {
                 Ok(bodies) => bodies,
                 Err(why) if opts.skip_outside_bodies => {
@@ -1637,6 +1375,7 @@ mod tests {
 #[cfg(test)]
 mod swift_capture_tests {
     use super::*;
+    use crate::lang::swift::capture::split_swift;
 
     #[test]
     fn parses_swift_strings_and_rejects_outside_edits() {
@@ -1670,6 +1409,47 @@ mod swift_capture_tests {
         )
         .is_err());
     }
+    #[test]
+    fn swift_capture_rejects_unsafe_original_and_edited_methods() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let safe = "protocol P {}\nstruct S: P { func f() -> Int { return 1 } }\n";
+        let unsafe_method = safe.replace("return 1", "1");
+        let shadows = Default::default();
+        let range = |source: &str| {
+            let functions = crate::lang::swift::syntax::scan(session.path(), source).unwrap();
+            let function = functions.iter().find(|f| f.name.contains(".f(")).unwrap();
+            BodyRange {
+                site_id: 1,
+                fqn: function.name.clone(),
+                start: function.body_start_byte,
+                end: function.body_end_byte,
+            }
+        };
+        assert!(split_swift(
+            safe,
+            &unsafe_method,
+            &[range(safe)],
+            session.path(),
+            &shadows
+        )
+        .is_err());
+        assert!(split_swift(
+            &unsafe_method,
+            safe,
+            &[range(&unsafe_method)],
+            session.path(),
+            &shadows
+        )
+        .is_err());
+    }
+
     #[test]
     fn skip_outside_swift_keeps_other_files_and_safe_body_hunks() {
         if std::process::Command::new("swiftc")

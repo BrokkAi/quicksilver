@@ -188,7 +188,10 @@ Swift compiles the captured edits together. A compilation failure stops
 the build and keeps the edits pending. Use `test` to resume an interrupted
 edited run. Before resuming, Quicksilver checks staged binaries, resource
 bundles and framework links, including execute permissions on runtime
-files. Built-in runs require a fresh run and support a limit.
+files. Swift maps also record the version of the embedded parser and
+rewriter. After upgrading to a release that changes the Swift helper, run
+`quicksilver map` again before capturing or testing edits. Built-in runs
+require a fresh run and support a limit.
 Swift omits cross-commit import via `build --from`, built-in `--resume`,
 sharding and `audit-selection`. State lives under
 `.git/quicksilver-swift/<workspace-key>/`. Run `clean` for that package

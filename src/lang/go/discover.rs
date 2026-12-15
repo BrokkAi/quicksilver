@@ -3,11 +3,7 @@
 use super::helper::ScannedGoFn;
 use crate::types::Mutant;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoBuiltinVariant {
-    pub replacement: String,
-    pub builtin_assignments: Vec<String>,
-}
+pub use super::helper::GoBuiltinVariant;
 
 #[derive(Debug, Clone)]
 pub struct GoDiscoveredMutant {
@@ -15,181 +11,17 @@ pub struct GoDiscoveredMutant {
     pub builtin_assignments: Vec<String>,
 }
 
-/// Expand one scanned signature. `shadowed` contains package-level names;
-/// the scanner's return kinds already account for type parameter shadowing.
-pub fn variants(f: &ScannedGoFn, shadowed: &[String]) -> Vec<GoBuiltinVariant> {
-    let available = |names: &[&str]| names.iter().all(|n| !shadowed.iter().any(|s| s == n));
-    let mut out = Vec::new();
-    let mut add = |replacement: &str, assignment: Option<&str>| {
-        out.push(GoBuiltinVariant {
-            replacement: replacement.into(),
-            builtin_assignments: assignment.into_iter().map(str::to_owned).collect(),
-        });
-    };
-    match f.returns.as_slice() {
-        [] => add("{}", None),
-        [r] => match r.kind.as_str() {
-            "bool" if available(&["bool", "true", "false"]) => {
-                add("{ return true }", Some("__qs_r0 = true"));
-                add("{ return false }", None);
-            }
-            "signed_int" | "float" => {
-                add("{ return 0 }", None);
-                add("{ return 1 }", Some("__qs_r0 = 1"));
-                add("{ return -1 }", Some("__qs_r0 = -1"));
-            }
-            "unsigned_int" => {
-                add("{ return 0 }", None);
-                add("{ return 1 }", Some("__qs_r0 = 1"));
-            }
-            "string" => {
-                add("{ return \"\" }", None);
-                add("{ return \"xyzzy\" }", Some("__qs_r0 = \"xyzzy\""));
-            }
-            "error" if available(&["error", "nil"]) => {
-                add("{ return nil }", None);
-                add("{ return __qs_rt_err() }", Some("__qs_r0 = __qs_rt_err()"));
-            }
-            "nilable" if available(&["nil"]) => add("{ return nil }", None),
-            _ => add("{ return }", None),
-        },
-        [first, second] if second.kind == "error" && available(&["error", "nil"]) => {
-            add("{ return }", None);
-            add(
-                "{ __qs_r1 = __qs_rt_err(); return }",
-                Some("__qs_r1 = __qs_rt_err()"),
-            );
-            match first.kind.as_str() {
-                "bool" if available(&["bool", "true", "false"]) => {
-                    add("{ __qs_r0 = true; return }", Some("__qs_r0 = true"))
-                }
-                "signed_int" | "unsigned_int" | "float" => {
-                    add("{ __qs_r0 = 1; return }", Some("__qs_r0 = 1"))
-                }
-                "string" => add(
-                    "{ __qs_r0 = \"xyzzy\"; return }",
-                    Some("__qs_r0 = \"xyzzy\""),
-                ),
-                _ => (),
-            }
-        }
-        [_, second] if second.kind == "bool" && available(&["bool", "true", "false"]) => {
-            add("{ return }", None);
-            add("{ __qs_r1 = true; return }", Some("__qs_r1 = true"));
-        }
-        _ => add("{ return }", None),
-    }
-    out
-}
-
-// Conservative lexical comparison: malformed or ambiguous text never suppresses a mutant.
-fn lexical_tokens(s: &str) -> Option<Vec<&str>> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut tokens = Vec::new();
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        match b[i] {
-            b'"' | b'\'' | b'`' => {
-                let quote = b[i];
-                i += 1;
-                let mut closed = false;
-                while i < b.len() {
-                    if b[i] == quote {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    if quote != b'`' && b[i] == b'\\' {
-                        i += 1;
-                        if i == b.len() {
-                            return None;
-                        }
-                    }
-                    if quote != b'`' && b[i] == b'\n' {
-                        return None;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return None;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && &b[i..i + 2] != b"*/" {
-                    i += 1;
-                }
-                if i + 1 >= b.len() {
-                    return None;
-                }
-                i += 2;
-            }
-            c if c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii() => {
-                i += 1;
-                while i < b.len()
-                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || !b[i].is_ascii())
-                {
-                    i += 1;
-                }
-                // Numeric literals can absorb a following dot or exponent sign.
-                // Keep the mutant when that boundary needs a full Go lexer.
-                if c.is_ascii_digit()
-                    && (b.get(i) == Some(&b'.')
-                        || (matches!(b.get(i.wrapping_sub(1)), Some(b'e' | b'E' | b'p' | b'P'))
-                            && matches!(b.get(i), Some(b'+' | b'-'))))
-                {
-                    return None;
-                }
-            }
-            c if b"+-*/%&|^<>=!:".contains(&c) => {
-                i += 1;
-                while i < b.len() && b"+-*/%&|^<>=!:".contains(&b[i]) {
-                    i += 1;
-                }
-                // Preserve adjacency of minus to preceding tokens conservatively.
-                if c == b'-' && start > 0 && !b[start - 1].is_ascii_whitespace() {
-                    return None;
-                }
-            }
-            c if b"()[]{}.,;".contains(&c) => {
-                if c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    return None;
-                }
-                i += 1;
-            }
-            _ => return None,
-        }
-        tokens.push(s.get(start..i)?);
-    }
-    Some(tokens)
-}
-
-/// Construct physical locations and stable IDs for a scanned function.
-pub fn expand(f: &ScannedGoFn, shadowed: &[String], source: &str) -> Vec<GoDiscoveredMutant> {
+/// Attach physical locations and stable IDs to variants computed by native discovery.
+pub fn expand(f: &ScannedGoFn) -> anyhow::Result<Vec<GoDiscoveredMutant>> {
+    let variants = f
+        .builtin_variants
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Go discovery omitted builtin variants"))?;
     let path = crate::util::rel_slash(&f.rel_path);
-    let body = source.get(f.body_start_byte..f.body_end_byte).unwrap_or("");
-    let original_tokens = lexical_tokens(body);
-    variants(f, shadowed)
-        .into_iter()
-        .filter(
-            |v| match (&original_tokens, lexical_tokens(&v.replacement)) {
-                (Some(original), Some(replacement)) => *original != replacement,
-                _ => true,
-            },
-        )
+    Ok(variants
+        .iter()
         .map(|v| {
-            let replacement = v.replacement;
+            let replacement = v.replacement.clone();
             GoDiscoveredMutant {
                 mutant: Mutant {
                     id: crate::discover::mutant_id(&f.package, &path, &f.fqn, &replacement),
@@ -211,10 +43,10 @@ pub fn expand(f: &ScannedGoFn, shadowed: &[String], source: &str) -> Vec<GoDisco
                         "tuple".into()
                     },
                 },
-                builtin_assignments: v.builtin_assignments,
+                builtin_assignments: v.builtin_assignments.clone(),
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Discover in a separate, refreshed worktree while preserving the live main tree.
@@ -331,13 +163,7 @@ pub(crate) fn discover_locked(
         {
             continue;
         }
-        let source = std::fs::read_to_string(module.join(&f.rel_path))?;
-        let shadows = scan
-            .shadowed_predeclared
-            .get(&f.package)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        out.extend(expand(f, shadows, &source));
+        out.extend(expand(f)?);
     }
     out.sort_by(|a, b| {
         (
@@ -354,112 +180,4 @@ pub(crate) fn discover_locked(
             ))
     });
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lang::go::helper::GoReturn;
-    fn function(kinds: &[&str]) -> ScannedGoFn {
-        ScannedGoFn {
-            void: kinds.is_empty(),
-            returns: kinds
-                .iter()
-                .map(|k| GoReturn {
-                    kind: (*k).into(),
-                    type_src: (*k).into(),
-                    named: false,
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-    #[test]
-    fn result_variants_cover_signatures_and_shadowing() {
-        for (kinds, count) in [
-            (&[][..], 1),
-            (&["bool"][..], 2),
-            (&["signed_int"][..], 3),
-            (&["float"][..], 3),
-            (&["unsigned_int"][..], 2),
-            (&["string"][..], 2),
-            (&["error"][..], 2),
-            (&["other", "error"][..], 2),
-            (&["bool", "error"][..], 3),
-            (&["other", "bool"][..], 2),
-            (&["nilable"][..], 1),
-            (&["other"][..], 1),
-            (&["other", "other"][..], 1),
-        ] {
-            assert_eq!(variants(&function(kinds), &[]).len(), count, "{kinds:?}");
-        }
-        assert_eq!(variants(&function(&["error"]), &["nil".into()]).len(), 1);
-        assert_eq!(
-            variants(&function(&["other"]), &[])[0]
-                .builtin_assignments
-                .len(),
-            0
-        );
-        assert!(!variants(&function(&["other"]), &[])[0]
-            .replacement
-            .contains("__qs_rt_err"));
-    }
-    #[test]
-    fn builtin_payloads_match_result_only_helpers() {
-        for (kind, assignments) in [
-            ("bool", vec!["__qs_r0 = true", ""]),
-            ("signed_int", vec!["", "__qs_r0 = 1", "__qs_r0 = -1"]),
-            ("unsigned_int", vec!["", "__qs_r0 = 1"]),
-            ("string", vec!["", "__qs_r0 = \"xyzzy\""]),
-            ("error", vec!["", "__qs_r0 = __qs_rt_err()"]),
-            ("nilable", vec![""]),
-        ] {
-            let got: Vec<_> = variants(&function(&[kind]), &[])
-                .into_iter()
-                .map(|v| v.builtin_assignments.join("; "))
-                .collect();
-            assert_eq!(got, assignments, "{kind}");
-        }
-        for name in ["true", "false", "bool"] {
-            assert_eq!(variants(&function(&["bool"]), &[name.into()]).len(), 1);
-        }
-        assert_eq!(
-            variants(&function(&["other", "error"]), &[])[1].builtin_assignments,
-            ["__qs_r1 = __qs_rt_err()"]
-        );
-        assert_eq!(
-            variants(&function(&["other", "bool"]), &[])[1].builtin_assignments,
-            ["__qs_r1 = true"]
-        );
-    }
-    #[test]
-    fn suppresses_identical_trivial_body() {
-        let mut f = function(&["bool"]);
-        f.body_end_byte = "{ return true }".len();
-        let found = expand(&f, &[], "{ return true }");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].mutant.replacement, "{ return false }");
-    }
-}
-
-#[cfg(test)]
-mod lexical_tests {
-    use super::lexical_tokens;
-    #[test]
-    fn comparison_preserves_literal_contents_and_boundaries() {
-        for (a, b) in [
-            (r#""x y z z y""#, r#""xyzzy""#),
-            (r#"" ""#, r#""""#),
-            ("{ return true }", "{ returntrue }"),
-            ("`a b`", "`ab`"),
-        ] {
-            assert_ne!(lexical_tokens(a), lexical_tokens(b));
-        }
-        assert_eq!(
-            lexical_tokens("{return true}"),
-            lexical_tokens("{\n\treturn true\n}")
-        );
-        assert!(lexical_tokens("return-1").is_none());
-        assert!(lexical_tokens("\"unfinished").is_none());
-    }
 }

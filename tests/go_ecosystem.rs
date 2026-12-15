@@ -138,14 +138,24 @@ func TestCLI(t *testing.T) {
     let report = root.join("report.json");
     must(&["--json", report.to_str().unwrap(), "test"]);
     let observations = fs::read_to_string(&probe_log).unwrap();
-    let bin_text = bin.to_string_lossy();
+    // The engine canonicalizes the Git common directory; on macOS tempfile paths
+    // may use /var or /tmp aliases for /private/var or /private/tmp.
+    let expected_bin = bin.canonicalize().unwrap();
+    let observed_mutants: Vec<_> = observations
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .filter(|(path, _)| {
+            std::path::Path::new(path)
+                .canonicalize()
+                .is_ok_and(|observed| observed == expected_bin)
+        })
+        .map(|(_, mutant)| mutant)
+        .collect();
+    assert!(observed_mutants.contains(&""), "{observations}");
     assert!(
-        observations
-            .lines()
-            .any(|line| line == format!("{bin_text}|")),
+        observed_mutants.iter().any(|mutant| !mutant.is_empty()),
         "{observations}"
     );
-    assert!(observations.lines().any(|line| line.starts_with(&format!("{bin_text}|")) && line != format!("{bin_text}|")), "{observations}");
     let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert!(
         value["mutants"]

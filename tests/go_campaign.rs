@@ -11,6 +11,7 @@ fn run(root: &Path, path: &std::ffi::OsStr, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+#[track_caller]
 fn ok(out: Output) -> Output {
     assert!(
         out.status.success(),
@@ -88,7 +89,21 @@ fn management_commands_preserve_live_go_generation_and_apply_prove() {
     );
     let scoped = ["-p", "example.com/campaign"];
     ok(run(root, &path, &[scoped[0], scoped[1], "map"]));
-    let uncovered = ok(run(root, &path, &["uncovered"]));
+    let mut uncovered = Command::new(env!("CARGO_BIN_EXE_quicksilver"));
+    uncovered
+        .current_dir(root)
+        .env("PATH", &path)
+        .arg("uncovered");
+    #[cfg(unix)]
+    {
+        // The temporary snapshot and Go's package paths must agree through aliases.
+        let alias = sent.path().join("tmp-link");
+        let scratch = sent.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::os::unix::fs::symlink(scratch, &alias).unwrap();
+        uncovered.env("TMPDIR", alias);
+    }
+    let uncovered = ok(uncovered.output().unwrap());
     let stdout = String::from_utf8_lossy(&uncovered.stdout);
     assert!(
         stdout.contains("::Dead") && stdout.contains("::Called"),
@@ -1228,8 +1243,12 @@ fn go_worker_refresh_removes_residue_and_preserves_state() {
     );
     let path = std::env::var_os("PATH").unwrap();
     ok(run(root, &path, &["map"]));
-    let workers = root.join(".git/quicksilver-go/root");
     let repo = cargo_quicksilver::worktree::repo_of(root).unwrap();
+    let workers = cargo_quicksilver::worktree::root_for(
+        &repo,
+        cargo_quicksilver::lang::Language::Go,
+        &repo.prefix,
+    );
     for name in ["main", "w01"] {
         cargo_quicksilver::worktree::ensure_clean_in(&repo, &workers, name, "HEAD").unwrap();
         let worker = workers.join(name);

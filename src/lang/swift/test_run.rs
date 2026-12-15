@@ -1,3 +1,6 @@
+mod harness;
+pub use harness::run_swift_exact_with_env;
+
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Command;

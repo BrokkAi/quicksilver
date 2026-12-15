@@ -1,19 +1,11 @@
 //! Schema pool + test pool. Test binaries do not change between mutants.
 
-use crate::cargo_cmd::{build_tests_captured, CapturedBuild};
 use crate::config::Config;
-use crate::exec::build::resolve_binary;
-use crate::exec::test::{
-    run_mutant_tests_observed, run_mutant_tests_with_env, BinariesManifest, ManifestTest,
-    TestRunPolicy,
-};
+use crate::exec::test::{run_mutant_tests_observed, run_mutant_tests_with_env, TestRunPolicy};
 use crate::exec::{append_outcome, prepare_outcomes, ExecResult};
+use crate::lang::rust::schema::{build_sites, restore_files, snapshot_sources};
 use crate::plan::Plan;
-use crate::schema::{
-    attribute_spans, build_sites, chunk_sites, disable_attributed, disable_sites, inject_runtime,
-    lookup_variant, parse_compiler_error_spans, qs_mutant_env, restore_files, snapshot_sources,
-    Site,
-};
+use crate::schema::{chunk_sites, lookup_variant, qs_mutant_env, Site};
 use crate::scratch::{ensure_worker, remove_extra_workers};
 use crate::types::{Mutant, Outcome, Paths, PlannedMutant, TestInfo};
 use anyhow::{bail, Context, Result};
@@ -401,71 +393,10 @@ fn run_go_crate(
     failed: &AtomicBool,
     dispatch: &dyn Fn(SchemaReady) -> bool,
 ) -> Result<CrateDone> {
-    use crate::lang::go::{
-        build,
-        helper::{GoHelperPackage, ScanRequest},
-        schema::{self as go_schema, IsolationSite, IsolationVariant},
-    };
-    use std::collections::BTreeMap;
     let cfg = &prepared.cfg;
-    let ctx = &prepared.context;
-    let root = prepared.paths.workers.join("w01");
-    let scan = ctx.helper.scan(&ScanRequest {
-        workspace_root: worker.to_path_buf(),
-        include_generated: cfg.go.include_generated,
-        import_names: ctx.env.resolve_import_names(
-            worker,
-            &ctx.packages,
-            &ctx.packages,
-            &cfg.go.tags,
-            cfg.go.race,
-            ctx.env.mod_mode(&cfg.go),
-        )?,
-        packages: ctx
-            .packages
-            .iter()
-            .map(|p| GoHelperPackage {
-                import_path: p.import_path.clone(),
-                dir: p.dir.clone().into(),
-                go_files: p.go_files.clone(),
-                cgo_files: p.cgo_files.clone(),
-                test_go_files: p.test_go_files.clone(),
-                x_test_go_files: p.x_test_go_files.clone(),
-                ..Default::default()
-            })
-            .collect(),
-    })?;
-    let mut by_test = BTreeMap::<String, Vec<String>>::new();
-    for t in &prepared.baseline.tests {
-        by_test
-            .entry(t.package.clone())
-            .or_default()
-            .push(t.name.clone());
-    }
-    let test_packages: Vec<_> = ctx
-        .packages
-        .iter()
-        .filter(|p| ctx.provenance.test_packages.contains(&p.import_path))
-        .cloned()
-        .collect();
-    let mut go_cfg = cfg.go.clone();
-    go_cfg.mod_mode = ctx.provenance.mod_mode.clone();
+    let backend = crate::lang::go::batch::GoBatch::new(prepared, worker)?;
     let mut unviable = Vec::new();
-    let payloads = planned
-        .iter()
-        .map(|p| {
-            prepared
-                .mutants
-                .iter()
-                .find(|m| m.mutant.id == p.mutant.id)
-                .cloned()
-                .context("missing Go variant payload")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let chunks = chunk_sites(
-        crate::schema::build_go_sites(&payloads)?,
-        cfg.schema_batch_size,
-    );
+    let chunks = chunk_sites(backend.sites(&planned)?, cfg.schema_batch_size);
     let mut pending = std::collections::VecDeque::new();
     for chunk in chunks {
         let ids: BTreeSet<_> = chunk
@@ -484,101 +415,11 @@ fn run_go_crate(
         if cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
             break;
         }
-        let payloads = batch
-            .iter()
-            .map(|p| {
-                prepared
-                    .mutants
-                    .iter()
-                    .find(|m| m.mutant.id == p.mutant.id)
-                    .cloned()
-                    .context("missing Go variant payload")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let sites = crate::schema::build_go_sites(&payloads)?;
-        let mut candidates = BTreeMap::<String, Vec<PathBuf>>::new();
-        for site in &sites {
-            candidates
-                .entry(site.package.clone())
-                .or_default()
-                .push(worker.join(&site.path));
-        }
-        let conflicts = go_schema::find_embed_conflicting_packages(
-            &ctx.env,
-            worker,
-            &ctx.packages,
-            &candidates,
-            &go_cfg.tags,
-            go_cfg.race,
-            ctx.env.mod_mode(&go_cfg),
-        )?;
-        anyhow::ensure!(
-            conflicts.is_empty(),
-            "planned Go packages conflict with //go:embed: {conflicts:?}"
-        );
-        let inputs: Vec<_> = sites
-            .iter()
-            .enumerate()
-            .map(|(slot, s)| IsolationSite {
-                site_id: s.site_id,
-                package: s.package.clone(),
-                path: s.path.clone().into(),
-                slot,
-                variants: s
-                    .variants
-                    .iter()
-                    .map(|v| IsolationVariant {
-                        mutant_id: v.mutant_id.clone(),
-                        call: 0..0,
-                        helper: 0..0,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let materialize = |selected: &[IsolationSite]| -> Vec<Site> {
-            sites
-                .iter()
-                .filter_map(|site| {
-                    let input = selected.iter().find(|s| s.site_id == site.site_id)?;
-                    let ids: BTreeSet<_> = input
-                        .variants
-                        .iter()
-                        .map(|v| v.mutant_id.as_str())
-                        .collect();
-                    let mut s = site.clone();
-                    s.variants.retain(|v| ids.contains(v.mutant_id.as_str()));
-                    Some(s)
-                })
-                .collect()
-        };
-        let compile = |selected: &[IsolationSite]| -> Result<(go_schema::BuiltinSchema, build::AttemptBuild)> {
-            let rendered = go_schema::render_builtin_schema(&root, worker, &ctx.helper, &ctx.packages, &scan, &materialize(selected))?;
-            let counter = std::cell::Cell::new(0);
-            let attempt = build::compile_test_attempt_counted(&prepared.paths.session, &root, &cfg.prefix, &ctx.env, &go_cfg, &test_packages, &by_test, &ctx.provenance.commit, "builtin", 0, &ctx.provenance, &rendered.runtime_targets, Some(&counter));
-            builds.fetch_add(counter.get(), Ordering::Relaxed);
-            let attempt = attempt?;
-            let counter = std::cell::Cell::new(0);
-            let production = build::compile_production_counted(&ctx.env, &go_cfg, &ctx.packages, &attempt.attempt_dir, Some(&counter));
-            builds.fetch_add(counter.get(), Ordering::Relaxed);
-            production?;
-            Ok((rendered, attempt))
-        };
-        let (isolation, artifact) =
-            go_schema::isolate_go_schema_with_artifact(&inputs, |selected| {
-                match compile(selected) {
-                    Ok(artifact) => Ok(Some(artifact)),
-                    Err(err) => {
-                        let diagnostic = format!("{err:#}");
-                        if diagnostic.contains("Go variant rejected")
-                            || !go_schema::parse_go_compiler_errors(worker, &diagnostic)?.is_empty()
-                        {
-                            Ok(None)
-                        } else {
-                            Err(err)
-                        }
-                    }
-                }
-            })?;
+        let crate::lang::go::batch::CompiledBatch {
+            isolation,
+            artifact,
+            sites: active_sites,
+        } = backend.compile(&batch, builds)?;
         if !isolation.interactions.is_empty() {
             if batch.len() < 2 {
                 bail!("Go schema interaction cannot be split further");
@@ -588,7 +429,6 @@ fn run_go_crate(
             pending.push_front(batch[..midpoint].to_vec());
             continue;
         }
-        let active_sites = materialize(&isolation.sites);
         let active_ids: BTreeSet<_> = active_sites
             .iter()
             .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.as_str()))
@@ -756,7 +596,7 @@ fn run_crate(
         }
         let mut snap = snapshot_sources(worker, &batch, &crate_root_rel)?;
         crate::production::extend_snapshot(cfg, worker, &crate_root, &batch, &mut snap)?;
-        let mut isolated = isolate(
+        let mut isolated = crate::lang::rust::batch::isolate(
             cfg,
             worker,
             &target,
@@ -781,7 +621,7 @@ fn run_crate(
             .runs
             .join("schema")
             .join(format!("{}-{bi}", &hash[..16]));
-        stage_binaries(
+        crate::lang::rust::batch::stage_binaries(
             cfg,
             &target,
             &run_dir,
@@ -864,262 +704,6 @@ fn wait_for_batch(batch: &Receiver<()>, cancel: &AtomicBool) {
             _ => {}
         }
     }
-}
-
-struct Isolated {
-    sites: Vec<Site>,
-    unviable: Vec<(String, String)>,
-    executables: Vec<crate::cargo_cmd::BuiltExe>,
-}
-
-fn cargo_build(
-    cfg: &Config,
-    worker: &Path,
-    target: &Path,
-    packages: &[String],
-    cargo_invocations: &AtomicU64,
-) -> Result<CapturedBuild> {
-    cargo_invocations.fetch_add(1, Ordering::SeqCst);
-    build_tests_captured(worker, target, cfg, packages, None)
-}
-
-/// Attribution rounds compile only `mutated`. The prologue never changes a
-/// signature, so no dependent crate can newly fail to compile. `-> impl Trait`
-/// is pre-filtered before we get here. The full `test_packages` list is built
-/// once, after the mutated crate is clean, to produce test binaries.
-fn finalize_test_binaries(
-    cfg: &Config,
-    worker: &Path,
-    target: &Path,
-    mutated: &str,
-    test_packages: &[String],
-    crate_only: CapturedBuild,
-    cargo_invocations: &AtomicU64,
-) -> Result<Vec<crate::cargo_cmd::BuiltExe>> {
-    let only_mutated =
-        test_packages.is_empty() || (test_packages.len() == 1 && test_packages[0] == mutated);
-    if only_mutated {
-        return Ok(crate_only.executables);
-    }
-    let full = cargo_build(cfg, worker, target, test_packages, cargo_invocations)?;
-    if !full.success {
-        bail!(
-            "schema test packages failed to compile against a clean mutated crate:\n{}",
-            compiler_errors(&full.stdout, &full.stderr)
-        );
-    }
-    Ok(full.executables)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn isolate(
-    cfg: &Config,
-    worker: &Path,
-    target: &Path,
-    mutated: &str,
-    test_packages: &[String],
-    originals: &HashMap<String, Vec<u8>>,
-    crate_root: &Path,
-    mut sites: Vec<Site>,
-    cargo_invocations: &AtomicU64,
-) -> Result<Isolated> {
-    let mutated_pkgs = [mutated.to_string()];
-    let mut unviable = Vec::new();
-    let max_rounds = cfg.schema_max_rounds.max(1);
-    for round in 1..=max_rounds {
-        restore_files(worker, originals)?;
-        if sites.is_empty() {
-            inject_runtime(crate_root)?;
-            let built = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-            if !built.success {
-                bail!(
-                    "schema runtime itself does not compile:\n{}",
-                    tail_utf8(&built.stderr)
-                );
-            }
-            return Ok(Isolated {
-                sites,
-                unviable,
-                executables: Vec::new(),
-            });
-        }
-        let applied = crate::production::apply_schema(worker, &sites, crate_root, cfg)?;
-        let built = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-        if built.success {
-            let executables = finalize_test_binaries(
-                cfg,
-                worker,
-                target,
-                mutated,
-                test_packages,
-                built,
-                cargo_invocations,
-            )?;
-            return Ok(Isolated {
-                sites,
-                unviable,
-                executables,
-            });
-        }
-        let spans = parse_compiler_error_spans(&built.stdout);
-        let attr = attribute_spans(&applied, &spans, worker);
-        if attr.is_empty() {
-            warn!(
-                "schema isolation round {round}: no attributable rustc span; bisecting this crate"
-            );
-            let offenders = bisect_offenders(
-                cfg,
-                worker,
-                target,
-                mutated,
-                originals,
-                crate_root,
-                &sites,
-                cargo_invocations,
-            )?;
-            let disabled = disable_sites(&mut sites, &offenders);
-            if disabled.is_empty() {
-                bail!(
-                    "schema build failed with no attributable site and bisection found none:\n{}",
-                    tail_utf8(&built.stderr)
-                );
-            }
-            for (id, why) in disabled {
-                unviable.push((id, format!("bisection (round {round}): {why}")));
-            }
-            continue;
-        }
-        let disabled = disable_attributed(&mut sites, &attr);
-        if disabled.is_empty() {
-            bail!(
-                "schema isolation attributed diagnostics but disabled nothing:\n{}",
-                tail_utf8(&built.stderr)
-            );
-        }
-        for (id, why) in disabled {
-            unviable.push((id, format!("rustc diagnostic (round {round}): {why}")));
-        }
-        let _ = applied;
-    }
-
-    restore_files(worker, originals)?;
-    if !sites.is_empty() {
-        let applied = crate::production::apply_schema(worker, &sites, crate_root, cfg)?;
-        let built = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-        if !built.success {
-            warn!("schema still failing after {max_rounds} diagnostic rounds; bisecting");
-            let offenders = bisect_offenders(
-                cfg,
-                worker,
-                target,
-                mutated,
-                originals,
-                crate_root,
-                &sites,
-                cargo_invocations,
-            )?;
-            let disabled = disable_sites(&mut sites, &offenders);
-            for (id, why) in disabled {
-                unviable.push((id, format!("bisection (after max rounds): {why}")));
-            }
-            restore_files(worker, originals)?;
-            if !sites.is_empty() {
-                let _ = crate::production::apply_schema(worker, &sites, crate_root, cfg)?;
-                let last = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-                if !last.success {
-                    bail!(
-                        "schema build still failing after bisection:\n{}",
-                        tail_utf8(&last.stderr)
-                    );
-                }
-                let executables = finalize_test_binaries(
-                    cfg,
-                    worker,
-                    target,
-                    mutated,
-                    test_packages,
-                    last,
-                    cargo_invocations,
-                )?;
-                return Ok(Isolated {
-                    sites,
-                    unviable,
-                    executables,
-                });
-            }
-        } else {
-            let executables = finalize_test_binaries(
-                cfg,
-                worker,
-                target,
-                mutated,
-                test_packages,
-                built,
-                cargo_invocations,
-            )?;
-            return Ok(Isolated {
-                sites,
-                unviable,
-                executables,
-            });
-        }
-        let _ = applied;
-    }
-    Ok(Isolated {
-        sites,
-        unviable,
-        executables: Vec::new(),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bisect_offenders(
-    cfg: &Config,
-    worker: &Path,
-    target: &Path,
-    mutated: &str,
-    originals: &HashMap<String, Vec<u8>>,
-    crate_root: &Path,
-    sites: &[Site],
-    cargo_invocations: &AtomicU64,
-) -> Result<BTreeSet<u32>> {
-    let mutated_pkgs = [mutated.to_string()];
-    restore_files(worker, originals)?;
-    inject_runtime(crate_root)?;
-    let rt_only = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-    if !rt_only.success {
-        bail!(
-            "schema __qs_rt does not compile (bisection aborted):\n{}",
-            tail_utf8(&rt_only.stderr)
-        );
-    }
-
-    let mut remaining = sites.to_vec();
-    let mut offenders = BTreeSet::new();
-    while !remaining.is_empty() {
-        restore_files(worker, originals)?;
-        crate::production::apply_schema(worker, &remaining, crate_root, cfg)?;
-        let built = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-        if built.success {
-            break;
-        }
-        if remaining.len() == 1 {
-            offenders.insert(remaining[0].site_id);
-            remaining.clear();
-            continue;
-        }
-        let mid = remaining.len() / 2;
-        let left = remaining[..mid].to_vec();
-        restore_files(worker, originals)?;
-        crate::production::apply_schema(worker, &left, crate_root, cfg)?;
-        let left_built = cargo_build(cfg, worker, target, &mutated_pkgs, cargo_invocations)?;
-        if !left_built.success {
-            remaining = left;
-        } else {
-            remaining = remaining[mid..].to_vec();
-        }
-    }
-    Ok(offenders)
 }
 
 pub(crate) fn union_selected_tests(planned: &[PlannedMutant]) -> Vec<TestInfo> {
@@ -1260,12 +844,12 @@ pub(crate) fn null_schema_gate(
 /// active, recording which sites each test enters. This replaces LLVM
 /// Stage A and Stage B: a mutant's tests are exactly the green tests that
 /// entered its site, and a site no green test entered is NotCovered.
-fn record_sites(
+fn record_sites<P>(
     cfg: &Config,
     run_dir: &Path,
     baseline: &Path,
     planned: &[PlannedMutant],
-    sites: &[Site],
+    sites: &[Site<P>],
 ) -> Result<crate::exec::test::SiteRecording> {
     let Some(first) = planned.first() else {
         return Ok(Default::default());
@@ -1322,14 +906,14 @@ fn record_sites(
     Ok(recording)
 }
 
-fn identity_gate(
+fn identity_gate<P>(
     cfg: &Config,
     run_dir: &Path,
     baseline: &Path,
-    sites: &[Site],
+    sites: &[Site<P>],
     by_id: &HashMap<String, PlannedMutant>,
 ) -> Result<()> {
-    let mut sample: Vec<&Site> = sites.iter().collect();
+    let mut sample: Vec<&Site<P>> = sites.iter().collect();
     sample.sort_by(|a, b| a.fqn.cmp(&b.fqn));
     let n = if cfg.identity_sample == 0 {
         sample.len()
@@ -1399,160 +983,6 @@ fn identity_gate(
     Ok(())
 }
 
-fn stage_binaries(
-    cfg: &Config,
-    target: &Path,
-    run_dir: &Path,
-    planned: &[PlannedMutant],
-    sites: &[Site],
-    executables: &[crate::cargo_cmd::BuiltExe],
-) -> Result<()> {
-    let live: BTreeSet<&str> = sites
-        .iter()
-        .flat_map(|s| s.variants.iter().map(|v| v.mutant_id.as_str()))
-        .collect();
-    let mut tests: Vec<&TestInfo> = Vec::new();
-    for p in planned {
-        if !live.contains(p.mutant.id.as_str()) {
-            continue;
-        }
-        for t in &p.tests {
-            if !tests.iter().any(|x| x.id == t.id) {
-                tests.push(t);
-            }
-        }
-    }
-    stage_tests(cfg, target, run_dir, &tests, executables)
-}
-
-/// Copy the test binaries `tests` need from `target` into `run_dir` and
-/// write the manifest that names each test's binary and working directory.
-pub(crate) fn stage_tests(
-    cfg: &Config,
-    target: &Path,
-    run_dir: &Path,
-    tests: &[&TestInfo],
-    executables: &[crate::cargo_cmd::BuiltExe],
-) -> Result<()> {
-    let result = stage_tests_inner(cfg, target, run_dir, tests, executables);
-    if let Err(error) = &result {
-        let path = cfg.paths().index.join("last-staging-failure.json");
-        let diagnostic = serde_json::json!({
-            "phase": "final staging", "target": target, "run_dir": run_dir,
-            "target_exists": target.exists(), "error": format!("{error:#}"),
-            "reported_artifacts": executables.iter().map(|e| &e.path).collect::<Vec<_>>(),
-            "tests": tests.iter().map(|t| &t.id).collect::<Vec<_>>()
-        });
-        if let Err(save) = crate::util::write_atomic(&path, serde_json::to_vec_pretty(&diagnostic)?)
-        {
-            tracing::warn!(
-                "could not save staging failure {}: {save:#}",
-                path.display()
-            );
-        }
-    }
-    result
-}
-
-fn stage_tests_inner(
-    cfg: &Config,
-    target: &Path,
-    run_dir: &Path,
-    tests: &[&TestInfo],
-    executables: &[crate::cargo_cmd::BuiltExe],
-) -> Result<()> {
-    if let Some(parent) = run_dir.parent() {
-        fs::create_dir_all(parent)?;
-        crate::scratch::check_free_space(parent, cfg.max_scratch)?;
-    }
-    if run_dir.exists() {
-        let _ = fs::remove_dir_all(run_dir);
-    }
-    fs::create_dir_all(run_dir)?;
-    anyhow::ensure!(tests.is_empty() || !executables.is_empty(),
-        "Cargo reported no test harnesses for {} selected tests; refusing to scan unprotected target artifacts", tests.len());
-    let built = executables.to_vec();
-    // One staged copy per distinct binary: tests share harnesses, and a copy
-    // per test staged 1,380 copies of clap's test binaries.
-    let mut staged: HashMap<PathBuf, String> = HashMap::new();
-    let mut manifest_tests = Vec::new();
-    for t in tests.iter() {
-        let src = resolve_binary(target, t, &built)?;
-        let dest_name = match staged.get(&src) {
-            Some(name) => name.clone(),
-            None => {
-                let dest_name = format!("bin{}", staged.len());
-                let dest = run_dir.join(&dest_name);
-                // A copy, not a link into `target/`: mbx may collect the
-                // managed target, and later builds rewrite it.
-                reflink_copy::reflink_or_copy(&src, &dest)
-                    .with_context(|| format!("stage {} -> {}", src.display(), dest.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut perm = fs::metadata(&dest)?.permissions();
-                    perm.set_mode(0o755);
-                    fs::set_permissions(&dest, perm)?;
-                }
-                staged.insert(src.clone(), dest_name.clone());
-                dest_name
-            }
-        };
-        manifest_tests.push(ManifestTest {
-            name: t.name.clone(),
-            binary: dest_name,
-            cwd_rel: t.cwd_rel.clone(),
-            id: t.id.clone(),
-            package: t.package.clone(),
-        });
-    }
-    // Tests read CARGO and CARGO_PKG_* at run time as they would under
-    // nextest; a test that falls back to `cargo` on PATH can reach a wrapper
-    // such as mbx's instead of the toolchain.
-    let tree = target.parent().unwrap_or(target);
-    let packages: std::collections::BTreeSet<String> =
-        tests.iter().map(|t| t.package.clone()).collect();
-    let package_env = crate::cargo_cmd::package_env(tree, &packages).unwrap_or_else(|err| {
-        tracing::warn!("cannot read package metadata for test variables: {err:#}");
-        Default::default()
-    });
-    let cargo = crate::target::toolchain_cargo(tree).map(|c| c.to_string_lossy().into_owned());
-    if cargo.is_none() {
-        tracing::warn!("cannot find the toolchain's cargo; tests get no CARGO variable");
-    }
-    let children = executables
-        .iter()
-        .filter(|e| !e.test_harness)
-        .map(|e| {
-            Ok(crate::exec::test::ChildExecutable {
-                path: e
-                    .original_path
-                    .clone()
-                    .context("child artifact original path")?,
-                sha256: crate::util::sha256_file(&e.path)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    crate::production::require_selected_binary(cfg, tree, executables)?;
-    let manifest = BinariesManifest {
-        language: Default::default(),
-        go_provenance: None,
-        source_digest: None,
-        cargo_profile: cfg.cargo_profile.clone(),
-        artifact_schema: 1,
-        children,
-        mutant_id: "schema".into(),
-        tests: manifest_tests,
-        package_env,
-        cargo,
-    };
-    fs::write(
-        run_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    Ok(())
-}
-
 pub(crate) fn rebase_to_worker(path: &Path, baseline: &Path, worker: &Path) -> PathBuf {
     if let Ok(rel) = path.strip_prefix(worker) {
         return worker.join(rel);
@@ -1561,39 +991,6 @@ pub(crate) fn rebase_to_worker(path: &Path, baseline: &Path, worker: &Path) -> P
         return worker.join(rel);
     }
     path.to_path_buf()
-}
-
-/// The first rendered rustc errors from a `--message-format=json` build.
-/// With JSON output, diagnostics are on stdout and stderr only has cargo's
-/// "could not compile" summary, so a stderr tail hides the actual error.
-pub(crate) fn compiler_errors(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut out = String::new();
-    for line in stdout.split(|b| *b == b'\n') {
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
-            continue;
-        }
-        let msg = &v["message"];
-        if msg.get("level").and_then(|l| l.as_str()) != Some("error") {
-            continue;
-        }
-        if let Some(rendered) = msg.get("rendered").and_then(|r| r.as_str()) {
-            out.push_str(rendered);
-            if out.len() > 6000 {
-                break;
-            }
-        }
-    }
-    out.push_str(&tail_utf8(stderr));
-    out
-}
-
-pub(crate) fn tail_utf8(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    let n = s.len().saturating_sub(4000);
-    s[n..].to_string()
 }
 
 #[cfg(test)]

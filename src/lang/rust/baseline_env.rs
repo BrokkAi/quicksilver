@@ -149,7 +149,7 @@ fn binary_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) {
 /// Keep every original script rule. Existing wrappers are composed, and the
 /// fallback is last in the base profile, below inherited project policy.
 pub(crate) fn prepare(cfg: &Config, paths: &Paths) -> Result<Prepared> {
-    let base = crate::cargo_cmd::write_nextest_config(
+    let base = crate::lang::rust::cargo_cmd::write_nextest_config(
         &paths.index,
         &paths.baseline,
         &cfg.nextest_profile,
@@ -189,11 +189,13 @@ pub(crate) fn prepare(cfg: &Config, paths: &Paths) -> Result<Prepared> {
         wrappers: BTreeMap::new(),
     };
     if !originals.is_empty() {
-        let meta =
-            crate::cargo_cmd::load_metadata_with_features(&paths.baseline, &cfg.cargo_features)?;
-        let mut cmd = crate::cargo_cmd::cargo_command();
+        let meta = crate::lang::rust::cargo_cmd::load_metadata_with_features(
+            &paths.baseline,
+            &cfg.cargo_features,
+        )?;
+        let mut cmd = crate::lang::rust::cargo_cmd::cargo_command();
         cmd.current_dir(&paths.baseline);
-        crate::cargo_cmd::apply_build_env(&mut cmd, cfg);
+        crate::lang::rust::cargo_cmd::apply_build_env(&mut cmd, cfg);
         cmd.args([
             "nextest",
             "list",
@@ -204,13 +206,15 @@ pub(crate) fn prepare(cfg: &Config, paths: &Paths) -> Result<Prepared> {
             "--profile",
             &cfg.nextest_profile,
         ]);
-        crate::cargo_cmd::apply_package_select(
+        crate::lang::rust::cargo_cmd::apply_package_select(
             &mut cmd,
-            &crate::cargo_cmd::test_packages(cfg, &meta),
+            &crate::lang::rust::cargo_cmd::test_packages(cfg, &meta),
         );
         cfg.cargo_features.apply(&mut cmd);
-        cfg.cargo_profile
-            .apply(&mut cmd, crate::cargo_profile::Frontend::Nextest);
+        cfg.cargo_profile.apply(
+            &mut cmd,
+            crate::lang::rust::cargo_profile::Frontend::Nextest,
+        );
         let output = cmd
             .output()
             .context("list nextest binaries for wrapper composition")?;
@@ -239,7 +243,7 @@ pub(crate) fn prepare(cfg: &Config, paths: &Paths) -> Result<Prepared> {
         }
     }
     specification.wrappers.insert(fallback.clone(), None);
-    let executable = crate::artifacts::executable()?;
+    let executable = crate::lang::rust::artifacts::executable()?;
     let definitions = table(field_table(
         field_table(&mut config, "scripts")?,
         "wrapper",

@@ -1,9 +1,11 @@
 //! SwiftPM owns the test build. Quicksilver selects functions in the primary
 //! package, leaving its dependencies available in the same Git checkout.
 pub(crate) mod builtin;
+pub(crate) mod capture;
 pub(crate) mod edited;
 pub(crate) mod environment;
 mod package;
+pub(crate) mod selection;
 pub(crate) mod syntax;
 pub(crate) mod test_run;
 
@@ -122,14 +124,18 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 )?)?)
             })
             .collect::<Result<Vec<_>>>()?;
-        let types = syntax::target_types(&paths.session, &contents)?;
-        for (path, source) in sources.iter().zip(contents) {
-            if !package.tracked.contains(path) || globs.as_ref().is_some_and(|g| !g.is_match(path))
-            {
-                continue;
-            }
-            let functions = syntax::scan_with_types(&paths.session, &source, Some(&types))
-                .with_context(|| format!("scan {path}"))?;
+        let indices: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                (package.tracked.contains(path) && globs.as_ref().is_none_or(|g| g.is_match(path)))
+                    .then_some(i)
+            })
+            .collect();
+        let (types, discovered) = syntax::discover_target(&paths.session, &contents, &indices)
+            .with_context(|| format!("scan Swift target {target}"))?;
+        for (index, functions) in indices.into_iter().zip(discovered) {
+            let path = &sources[index];
             if let Some(reason) = functions
                 .first()
                 .and_then(|f| f.dropped.as_deref())
@@ -241,12 +247,13 @@ fn green(cfg: &Config, worker: &Path, run_dir: &Path, tests: &[TestInfo]) -> Res
         unusable: Default::default(),
     };
     // SwiftPM takes an exclusive lock on its scratch directory.
+    let recording_plan = selection::recording_plan(tests);
     let recording = record_site_hits(
-        &crate::exec::edited::all_tests_planned(tests),
+        &recording_plan.tests,
         run_dir,
         worker,
         &policy,
-        1,
+        recording_plan.jobs,
         None,
     )?;
     if let Some((id, reason)) = recording.not_green.first() {

@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-pub mod build;
+pub use crate::lang::rust::build;
 pub mod edited;
 #[cfg(unix)]
 mod pipes;

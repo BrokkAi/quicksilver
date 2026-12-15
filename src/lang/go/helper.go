@@ -13,6 +13,7 @@ import (
 	"go/printer"
 	"go/scanner"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,6 +46,7 @@ type goGenericType struct {
 	SourceDotImport bool              `json:"source_dot_import"`
 }
 type request struct {
+	Version             int                      `json:"version"`
 	ImportNames         map[string]string        `json:"import_names"`
 	PackageGenericTypes map[string]goGenericType `json:"package_generic_types"`
 	Cmd                 string                   `json:"cmd"`
@@ -115,19 +117,20 @@ type location struct {
 	End   int    `json:"end"`
 }
 type function struct {
-	Package          string       `json:"package"`
-	RelPath          string       `json:"rel_path"`
-	Fqn              string       `json:"fqn"`
-	FnStart          int          `json:"fn_start_byte"`
-	FnEnd            int          `json:"fn_end_byte"`
-	BodyStart        int          `json:"body_start_byte"`
-	BodyEnd          int          `json:"body_end_byte"`
-	StartLine        int          `json:"start_line"`
-	EndLine          int          `json:"end_line"`
-	Void             bool         `json:"void"`
-	VarInitReachable bool         `json:"var_init_reachable"`
-	Returns          []returnInfo `json:"returns"`
-	TrivialBody      string       `json:"trivial_body,omitempty"`
+	BuiltinVariants  *[]builtinVariant `json:"builtin_variants,omitempty"`
+	Package          string            `json:"package"`
+	RelPath          string            `json:"rel_path"`
+	Fqn              string            `json:"fqn"`
+	FnStart          int               `json:"fn_start_byte"`
+	FnEnd            int               `json:"fn_end_byte"`
+	BodyStart        int               `json:"body_start_byte"`
+	BodyEnd          int               `json:"body_end_byte"`
+	StartLine        int               `json:"start_line"`
+	EndLine          int               `json:"end_line"`
+	Void             bool              `json:"void"`
+	VarInitReachable bool              `json:"var_init_reachable"`
+	Returns          []returnInfo      `json:"returns"`
+	TrivialBody      string            `json:"trivial_body,omitempty"`
 }
 type returnInfo struct {
 	TypeSrc string `json:"type_src"`
@@ -140,6 +143,7 @@ type dropped struct {
 	Reason string `json:"reason"`
 }
 type response struct {
+	Version             int                                 `json:"version"`
 	ImportNames         map[string]string                   `json:"import_names,omitempty"`
 	PackageGenericTypes map[string]map[string]goGenericType `json:"package_generic_types,omitempty"`
 	PatchedSource       string                              `json:"patched_source,omitempty"`
@@ -291,11 +295,12 @@ func locate(req request) (response, error) {
 	}
 	return result, nil
 }
-func main() {
-	var req request
-	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
-		_ = json.NewEncoder(os.Stdout).Encode(response{Error: err.Error()})
-		return
+
+const protocolVersion = 2
+
+func execute(req request) response {
+	if req.Version != protocolVersion {
+		return completeResponse(response{Version: protocolVersion, Error: fmt.Sprintf("unsupported protocol version: %d", req.Version)})
 	}
 	var result response
 	var err error
@@ -316,8 +321,39 @@ func main() {
 	if err != nil {
 		result = response{Error: err.Error()}
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(result)
+	result.Version = protocolVersion
+	return completeResponse(result)
 }
+
+// These fields are sequences in the Rust protocol even when an operation
+// fails or returns a different response shape. Never serialize them as null.
+func completeResponse(result response) response {
+	if result.Functions == nil {
+		result.Functions = []function{}
+	}
+	if result.Dropped == nil {
+		result.Dropped = []dropped{}
+	}
+	if result.AppliedSites == nil {
+		result.AppliedSites = []renderedSite{}
+	}
+	if result.Rejected == nil {
+		result.Rejected = []rejectedVariant{}
+	}
+	if result.PhysicalChecks == nil {
+		result.PhysicalChecks = []rejectedVariant{}
+	}
+	return result
+}
+func serve(input io.Reader, output io.Writer) {
+	var req request
+	if err := json.NewDecoder(input).Decode(&req); err != nil {
+		_ = json.NewEncoder(output).Encode(completeResponse(response{Version: protocolVersion, Error: err.Error()}))
+		return
+	}
+	_ = json.NewEncoder(output).Encode(execute(req))
+}
+func main() { serve(os.Stdin, os.Stdout) }
 
 func reserved(s string) bool {
 	return strings.HasPrefix(s, "__qs_rt_") || strings.HasPrefix(s, "__qs_v_") || strings.HasPrefix(s, "__qs_r")
@@ -1035,6 +1071,10 @@ func scan(req request) (response, error) {
 							entry.Returns = append(entry.Returns, returnInfo{text, kind, len(field.Names) > 0})
 						}
 					}
+				}
+				if req.Cmd == "scan-discovery" {
+					choices := expand(entry, out.Shadowed[p.ImportPath], f.src)
+					entry.BuiltinVariants = &choices
 				}
 				out.Functions = append(out.Functions, entry)
 			}

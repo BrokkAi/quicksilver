@@ -6,7 +6,7 @@
 //! module path, the self type for methods (or the trait for default
 //! methods), then the function name, joined with `.`.
 
-use crate::target::Target;
+use crate::lang::rust::target::Target;
 use anyhow::{Context, Result};
 use quote::ToTokens;
 use std::collections::HashSet;
@@ -470,7 +470,7 @@ fn cfg_mentioning_test(attrs: &[syn::Attribute]) -> Option<String> {
         }
         let meta = a.parse_args::<syn::Meta>().ok()?;
         (!cfg_implies_test(&meta) && mentions(meta.to_token_stream()))
-            .then(|| crate::target::cfg_text(&meta))
+            .then(|| crate::lang::rust::target::cfg_text(&meta))
     })
 }
 

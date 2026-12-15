@@ -191,7 +191,7 @@ pub fn load_metadata(root: &Path) -> Result<Metadata> {
 
 pub fn load_metadata_with_features(
     root: &Path,
-    features: &crate::features::CargoFeatures,
+    features: &crate::lang::rust::features::CargoFeatures,
 ) -> Result<Metadata> {
     MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
@@ -403,7 +403,7 @@ pub fn build_tests(
     cmd.arg("build").arg("--tests");
     cfg.cargo_features.apply(&mut cmd);
     cfg.cargo_profile
-        .apply(&mut cmd, crate::cargo_profile::Frontend::Cargo);
+        .apply(&mut cmd, crate::lang::rust::cargo_profile::Frontend::Cargo);
     // One cargo invocation with repeated -p. Separate `cargo build -p X` per
     // package pays startup + lock + fingerprint 2-4x on the compile-bound path.
     apply_package_select(&mut cmd, packages);
@@ -421,7 +421,7 @@ pub fn build_tests(
     if !output.status.success() {
         bail!(
             "cargo build --tests failed:\n{}",
-            crate::exec::schema::compiler_errors(&output.stdout, &output.stderr)
+            super::build::compiler_errors(&output.stdout, &output.stderr)
         );
     }
     let executables = if json {
@@ -463,7 +463,7 @@ pub fn build_tests_captured(
     packages: &[String],
     progress: Option<&crate::progress::Progress>,
 ) -> Result<CapturedBuild> {
-    crate::artifacts::build(root, target_dir, cfg, packages, progress)
+    crate::lang::rust::artifacts::build(root, target_dir, cfg, packages, progress)
 }
 
 /// Test harnesses built by `cargo build --tests`, in build order.
@@ -483,7 +483,7 @@ pub struct BuiltExe {
     pub original_path: Option<PathBuf>,
     pub path: PathBuf,
     pub manifest_dir: Option<PathBuf>,
-    pub(crate) artifacts: Option<std::sync::Arc<crate::artifacts::ArtifactCopies>>,
+    pub(crate) artifacts: Option<std::sync::Arc<crate::lang::rust::artifacts::ArtifactCopies>>,
 }
 
 pub fn parse_executables(stdout: &[u8], target_dir: &Path) -> Vec<BuiltExe> {

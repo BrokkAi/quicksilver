@@ -2019,7 +2019,7 @@ fn built_in_schema_renderer_preserves_source_and_activates_variants() {
         .unwrap();
     let helper = GoHelper::ensure(root, &env).unwrap();
     let scan = helper
-        .scan(&ScanRequest {
+        .scan_discovery(&ScanRequest {
             workspace_root: root.into(),
             packages: vec![GoHelperPackage {
                 import_path: "example.com/render".into(),
@@ -2031,11 +2031,17 @@ fn built_in_schema_renderer_preserves_source_and_activates_variants() {
             ..Default::default()
         })
         .unwrap();
-    let mutants = discover::expand(&scan.functions[0], &[], source);
+    let mutants = discover::expand(&scan.functions[0]).unwrap();
     let sites = build_go_sites(&mutants).unwrap();
     let site = &sites[0];
-    let true_variant = site.variants.iter().find(|v| matches!(&v.payload, cargo_quicksilver::schema::SiteVariantPayload::GoBuiltinResult(a) if a == &["__qs_r0 = true"])).unwrap();
-    let rendered = render_builtin_schema(root, root, &helper, &packages, &scan, &sites).unwrap();
+    let true_variant = site
+        .variants
+        .iter()
+        .find(|v| v.payload == ["__qs_r0 = true"])
+        .unwrap();
+    // Go reports package directories as physical paths on platforms such as macOS.
+    let module = root.canonicalize().unwrap();
+    let rendered = render_builtin_schema(root, &module, &helper, &packages, &scan, &sites).unwrap();
     let run = env
         .command(root)
         .args(["test", "-vet=off", "-count=1", "."])
@@ -3048,10 +3054,9 @@ fn implicit_import_names_and_cached_generic_types_render_without_reparsing() {
 #[test]
 fn declared_reserved_import_name_is_rejected_by_both_scans() {
     use cargo_quicksilver::lang::go::{
-        helper::{GoHelper, GoHelperPackage, ScanRequest, ScanResponse},
+        helper::{GoHelper, GoHelperPackage, ScanRequest},
         toolchain::{ResolvedGoEnv, WorkspaceMode},
     };
-    use std::{io::Write, process::Stdio};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::create_dir(root.join("safe")).unwrap();
@@ -3096,28 +3101,7 @@ fn declared_reserved_import_name_is_rejected_by_both_scans() {
     };
     let helper = GoHelper::ensure(root, &env).unwrap();
     let scan = helper.scan(&request).unwrap();
-    let binary = fs::read_dir(root.join("bin"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let mut child = Command::new(binary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut json = serde_json::to_value(&request).unwrap();
-    json["cmd"] = "scan-discovery".into();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&json).unwrap())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let discovery: ScanResponse = serde_json::from_slice(&output.stdout).unwrap();
+    let discovery = helper.scan_discovery(&request).unwrap();
     for result in [scan, discovery] {
         assert!(
             result

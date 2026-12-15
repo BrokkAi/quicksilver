@@ -1,4 +1,8 @@
 //! Parsing of the framed output emitted by Go's `-test.v=test2json` mode.
+
+mod harness;
+pub(crate) use harness::run_go_command;
+pub use harness::run_go_exact_with_env;
 use std::process::ExitStatus;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -28,6 +32,20 @@ pub enum GoTestOutcome {
         reason: String,
     },
     Timeout,
+}
+
+impl From<GoTestOutcome> for crate::exec::process::RunStatus {
+    fn from(outcome: GoTestOutcome) -> Self {
+        use crate::exec::process::RunStatus;
+        match outcome {
+            GoTestOutcome::Passed => RunStatus::Passed,
+            GoTestOutcome::Failed => RunStatus::Failed,
+            GoTestOutcome::Crash { code, signal } => RunStatus::Error { code, signal },
+            GoTestOutcome::Timeout => RunStatus::Timeout,
+            GoTestOutcome::Skipped => RunStatus::Skipped,
+            GoTestOutcome::HarnessFault { .. } => RunStatus::HarnessFault,
+        }
+    }
 }
 
 /// Feed raw stdout chunks. Framing is independent of user-output line breaks.

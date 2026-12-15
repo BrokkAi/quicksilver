@@ -105,6 +105,7 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     std::fs::write(&src, SOURCE)?;
     let output = env
         .command("swiftc")
+        .arg("-parse-as-library")
         .arg("-I")
         .arg(&tc.host)
         .arg("-L")
@@ -127,7 +128,13 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     std::fs::rename(&output_bin, &target)?;
     Ok(target)
 }
-fn call(session: &Path, request: serde_json::Value) -> Result<serde_json::Value> {
+const PROTOCOL_VERSION: u64 = 1;
+
+fn call(session: &Path, mut request: serde_json::Value) -> Result<serde_json::Value> {
+    request
+        .as_object_mut()
+        .context("SwiftSyntax request must be an object")?
+        .insert("version".into(), PROTOCOL_VERSION.into());
     let env = environment::current()?;
     let mut child = env
         .command(helper(session, &env)?)
@@ -150,6 +157,14 @@ fn call(session: &Path, request: serde_json::Value) -> Result<serde_json::Value>
     }
     let mut response: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("decode SwiftSyntax helper response")?;
+    anyhow::ensure!(
+        response.get("version").and_then(|v| v.as_u64()) == Some(PROTOCOL_VERSION),
+        "unsupported SwiftSyntax helper protocol version"
+    );
+    anyhow::ensure!(
+        response.get("ok").and_then(|v| v.as_bool()) == Some(true),
+        "SwiftSyntax helper returned an unsuccessful response"
+    );
     response
         .as_object_mut()
         .and_then(|v| v.remove("value"))
@@ -159,11 +174,50 @@ pub(crate) fn scan(session: &Path, source: &str) -> Result<Vec<Function>> {
     scan_with_types(session, source, None)
 }
 
+#[derive(Deserialize)]
+struct Discovery {
+    shadows: SwiftShadows,
+    functions: Vec<Vec<Function>>,
+}
+
+pub(crate) fn discover_target(
+    session: &Path,
+    sources: &[String],
+    indices: &[usize],
+) -> Result<(SwiftShadows, Vec<Vec<Function>>)> {
+    let result: Discovery = serde_json::from_value(call(
+        session,
+        serde_json::json!({"cmd":"discover", "source":"", "sources":sources, "indices":indices}),
+    )?)?;
+    anyhow::ensure!(
+        result.functions.len() == indices.len(),
+        "SwiftSyntax discovery count mismatch"
+    );
+    Ok((result.shadows, result.functions))
+}
+
+#[cfg(test)]
 pub(crate) fn target_types(session: &Path, sources: &[String]) -> Result<SwiftShadows> {
     Ok(serde_json::from_value(call(
         session,
         serde_json::json!({"cmd":"types", "source":"", "sources":sources}),
     )?)?)
+}
+
+pub(crate) fn scan_batch(
+    session: &Path,
+    sources: &[&str],
+    shadows: &SwiftShadows,
+) -> Result<Vec<Vec<Function>>> {
+    let functions: Vec<Vec<Function>> = serde_json::from_value(call(
+        session,
+        serde_json::json!({"cmd":"scanBatch", "source":"", "sources":sources, "shadows":shadows}),
+    )?)?;
+    anyhow::ensure!(
+        functions.len() == sources.len(),
+        "SwiftSyntax scan count mismatch"
+    );
+    Ok(functions)
 }
 
 pub(crate) fn scan_with_types(
@@ -253,9 +307,9 @@ exit 1
             log.lines().collect::<Vec<_>>(),
             [
                 "first:-print-target-info",
-                "first:-I",
+                "first:-parse-as-library",
                 "second:-print-target-info",
-                "second:-I"
+                "second:-parse-as-library"
             ]
         );
     }

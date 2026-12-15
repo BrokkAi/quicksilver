@@ -174,7 +174,7 @@ pub fn inactive_roots(
         if path == selected {
             continue;
         }
-        let files = crate::scan::scan_crate(&target.name.replace('-', "_"), &path)?;
+        let files = crate::lang::rust::scan::scan_crate(&target.name.replace('-', "_"), &path)?;
         if files.iter().any(|f| sources.contains(&f.path)) {
             let relative = path
                 .strip_prefix(&top)
@@ -311,9 +311,12 @@ pub fn require_physical_target(
         if std::ptr::eq(other, selected) {
             continue;
         }
-        if crate::scan::scan_crate(&other.name.replace('-', "_"), other.src_path.as_std_path())?
-            .iter()
-            .any(|f| sources.contains(&f.path))
+        if crate::lang::rust::scan::scan_crate(
+            &other.name.replace('-', "_"),
+            other.src_path.as_std_path(),
+        )?
+        .iter()
+        .any(|f| sources.contains(&f.path))
         {
             bail!("target-isolated mutant shares source with target {} in package {}; physical apply/prove would change other compilation contexts, so use build/test for this mutant", other.name, package.name);
         }

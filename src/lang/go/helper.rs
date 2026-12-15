@@ -9,8 +9,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const SOURCE: &str = include_str!("helper.go");
-const PROTOCOL_VERSION: &str = "1";
+const SOURCES: &[(&str, &str)] = &[
+    ("go.mod", include_str!("go.mod")),
+    ("helper.go", include_str!("helper.go")),
+    ("mutations.go", include_str!("mutations.go")),
+];
+const PROTOCOL_VERSION: u64 = 2;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 pub struct GoHelper {
@@ -55,15 +59,14 @@ impl GoHelper {
                 .with_context(|| format!("missing Go env {key}"))
         };
         let mut hash = Sha256::new();
-        for value in [
-            SOURCE,
-            PROTOCOL_VERSION,
-            get("GOVERSION")?,
-            get("GOHOSTOS")?,
-            get("GOHOSTARCH")?,
-        ] {
+        for (name, contents) in SOURCES {
+            hash.update(name.as_bytes());
+            hash.update(contents.as_bytes());
+        }
+        for value in [get("GOVERSION")?, get("GOHOSTOS")?, get("GOHOSTARCH")?] {
             hash.update(value.as_bytes());
         }
+        hash.update(PROTOCOL_VERSION.to_be_bytes());
         if test_mode {
             hash.update(b"test-helper");
         }
@@ -95,8 +98,9 @@ impl GoHelper {
                 Err(e) => return Err(e.into()),
             }
         };
-        std::fs::write(tmp.0.join("go.mod"), "module qsgohelper\n\ngo 1.21\n")?;
-        std::fs::write(tmp.0.join("helper.go"), SOURCE)?;
+        for (name, contents) in SOURCES {
+            std::fs::write(tmp.0.join(name), contents)?;
+        }
         let tmp_bin = tmp.0.join("helper-bin");
         let mut command = env.command(&tmp.0);
         command
@@ -129,7 +133,11 @@ impl GoHelper {
     pub(crate) fn build_invocations(&self) -> u64 {
         u64::from(self.built)
     }
-    fn call(&self, request: &serde_json::Value) -> Result<serde_json::Value> {
+    fn call(&self, mut request: serde_json::Value) -> Result<serde_json::Value> {
+        request
+            .as_object_mut()
+            .context("helper request must be an object")?
+            .insert("version".into(), PROTOCOL_VERSION.into());
         let mut child = std::process::Command::new(&self.binary)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -139,12 +147,16 @@ impl GoHelper {
             .stdin
             .take()
             .context("missing helper stdin")?
-            .write_all(&serde_json::to_vec(request)?)?;
+            .write_all(&serde_json::to_vec(&request)?)?;
         let output = child.wait_with_output()?;
         if !output.status.success() {
             bail!("helper failed: {}", String::from_utf8_lossy(&output.stderr));
         }
         let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        anyhow::ensure!(
+            response.get("version").and_then(|v| v.as_u64()) == Some(PROTOCOL_VERSION),
+            "Go helper protocol version mismatch"
+        );
         if response.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             bail!(
                 "helper: {}",
@@ -168,7 +180,7 @@ impl GoHelper {
             end: usize,
         }
         let response =
-            self.call(&serde_json::json!({"cmd":"locate", "source":source, "fqn":fqn}))?;
+            self.call(serde_json::json!({"cmd":"locate", "source":source, "fqn":fqn}))?;
         let locations: Vec<Location> = serde_json::from_value(
             response
                 .get("locations")
@@ -197,13 +209,18 @@ impl GoHelper {
             .as_object_mut()
             .context("helper request must be an object")?
             .insert("cmd".to_owned(), command.into());
-        Ok(serde_json::from_value(self.call(&request)?)?)
+        Ok(serde_json::from_value(self.call(request)?)?)
     }
     pub fn scan(&self, request: &ScanRequest) -> Result<ScanResponse> {
         self.call_command("scan", request)
     }
-    pub(crate) fn scan_discovery(&self, request: &ScanRequest) -> Result<ScanResponse> {
-        self.call_command("scan-discovery", request)
+    pub fn scan_discovery(&self, request: &ScanRequest) -> Result<ScanResponse> {
+        let scan: ScanResponse = self.call_command("scan-discovery", request)?;
+        anyhow::ensure!(
+            scan.functions.iter().all(|f| f.builtin_variants.is_some()),
+            "Go discovery omitted builtin variants"
+        );
+        Ok(scan)
     }
     pub fn callers(&self, request: &CallersRequest) -> Result<CallersResponse> {
         self.call_command("callers", request)
@@ -254,6 +271,8 @@ pub struct GoReturn {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScannedGoFn {
+    #[serde(default)]
+    pub builtin_variants: Option<Vec<GoBuiltinVariant>>,
     pub package: String,
     pub rel_path: PathBuf,
     pub fqn: String,
@@ -269,6 +288,11 @@ pub struct ScannedGoFn {
     pub trivial_body: String,
     #[serde(default)]
     pub returns: Vec<GoReturn>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoBuiltinVariant {
+    pub replacement: String,
+    pub builtin_assignments: Vec<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DroppedGoFn {

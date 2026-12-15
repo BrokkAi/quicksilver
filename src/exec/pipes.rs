@@ -9,13 +9,13 @@ use super::process::STDERR_CAP;
 trait Pipe: Read + AsRawFd {}
 impl<T: Read + AsRawFd> Pipe for T {}
 
-pub(super) struct Pipes {
+pub(crate) struct Pipes {
     streams: [Option<Box<dyn Pipe>>; 2],
     tails: [Vec<u8>; 2],
 }
 
 impl Pipes {
-    pub(super) fn new(child: &mut Child) -> io::Result<Self> {
+    pub(crate) fn new(child: &mut Child) -> io::Result<Self> {
         let stdout = child
             .stdout
             .take()
@@ -38,12 +38,12 @@ impl Pipes {
         })
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.streams.iter().any(Option::is_some)
     }
 
     /// Poll for at most ten milliseconds, reading at most 16 KiB per stream.
-    pub(super) fn poll(
+    pub(crate) fn poll(
         &mut self,
         deadline: Instant,
         mut push: impl FnMut(usize, &[u8]),
@@ -79,7 +79,7 @@ impl Pipes {
     }
 
     /// Snapshot both pipe buffers before reading either; never wait for writers.
-    pub(super) fn drain_pending(&mut self, mut push: impl FnMut(usize, &[u8])) -> io::Result<()> {
+    pub(crate) fn drain_pending(&mut self, mut push: impl FnMut(usize, &[u8])) -> io::Result<()> {
         let mut pending = [0usize; 2];
         for (i, stream) in self.streams.iter().enumerate() {
             if let Some(stream) = stream {
@@ -137,7 +137,7 @@ impl Pipes {
         Ok(())
     }
 
-    pub(super) fn into_tails(mut self) -> [Vec<u8>; 2] {
+    pub(crate) fn into_tails(mut self) -> [Vec<u8>; 2] {
         for tail in &mut self.tails {
             if tail.len() > STDERR_CAP {
                 tail.drain(..tail.len() - STDERR_CAP);

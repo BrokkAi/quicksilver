@@ -31,7 +31,7 @@ pub fn property_tests(
         if !text.contains("proptest") && !text.contains("_properties") {
             continue;
         }
-        let Some(package) = crate::cargo_cmd::package_for_path(meta, &rel) else {
+        let Some(package) = crate::lang::rust::cargo_cmd::package_for_path(meta, &rel) else {
             continue;
         };
         for name in property_names(&text) {

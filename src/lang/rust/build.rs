@@ -1,4 +1,10 @@
-use anyhow::Result;
+//! Stage Cargo test binaries, reconstruct the nextest environment and read rustc errors.
+
+use crate::config::Config;
+use crate::exec::test::{BinariesManifest, ManifestTest};
+use crate::types::TestInfo;
+use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -141,6 +147,167 @@ fn mtime_or_epoch(path: &Path) -> SystemTime {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Copy the test binaries `tests` need from `target` into `run_dir` and
+/// write the manifest that names each test's binary and working directory.
+pub(crate) fn stage_tests(
+    cfg: &Config,
+    target: &Path,
+    run_dir: &Path,
+    tests: &[&TestInfo],
+    executables: &[crate::cargo_cmd::BuiltExe],
+) -> Result<()> {
+    let result = stage_tests_inner(cfg, target, run_dir, tests, executables);
+    if let Err(error) = &result {
+        let path = cfg.paths().index.join("last-staging-failure.json");
+        let diagnostic = serde_json::json!({
+            "phase": "final staging", "target": target, "run_dir": run_dir,
+            "target_exists": target.exists(), "error": format!("{error:#}"),
+            "reported_artifacts": executables.iter().map(|e| &e.path).collect::<Vec<_>>(),
+            "tests": tests.iter().map(|t| &t.id).collect::<Vec<_>>()
+        });
+        if let Err(save) = crate::util::write_atomic(&path, serde_json::to_vec_pretty(&diagnostic)?)
+        {
+            tracing::warn!(
+                "could not save staging failure {}: {save:#}",
+                path.display()
+            );
+        }
+    }
+    result
+}
+
+fn stage_tests_inner(
+    cfg: &Config,
+    target: &Path,
+    run_dir: &Path,
+    tests: &[&TestInfo],
+    executables: &[crate::cargo_cmd::BuiltExe],
+) -> Result<()> {
+    if let Some(parent) = run_dir.parent() {
+        fs::create_dir_all(parent)?;
+        crate::scratch::check_free_space(parent, cfg.max_scratch)?;
+    }
+    if run_dir.exists() {
+        let _ = fs::remove_dir_all(run_dir);
+    }
+    fs::create_dir_all(run_dir)?;
+    anyhow::ensure!(tests.is_empty() || !executables.is_empty(),
+        "Cargo reported no test harnesses for {} selected tests; refusing to scan unprotected target artifacts", tests.len());
+    let built = executables.to_vec();
+    // One staged copy per distinct binary: tests share harnesses, and a copy
+    // per test staged 1,380 copies of clap's test binaries.
+    let mut staged: HashMap<PathBuf, String> = HashMap::new();
+    let mut manifest_tests = Vec::new();
+    for t in tests.iter() {
+        let src = resolve_binary(target, t, &built)?;
+        let dest_name = match staged.get(&src) {
+            Some(name) => name.clone(),
+            None => {
+                let dest_name = format!("bin{}", staged.len());
+                let dest = run_dir.join(&dest_name);
+                // A copy, not a link into `target/`: mbx may collect the
+                // managed target, and later builds rewrite it.
+                reflink_copy::reflink_or_copy(&src, &dest)
+                    .with_context(|| format!("stage {} -> {}", src.display(), dest.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perm = fs::metadata(&dest)?.permissions();
+                    perm.set_mode(0o755);
+                    fs::set_permissions(&dest, perm)?;
+                }
+                staged.insert(src.clone(), dest_name.clone());
+                dest_name
+            }
+        };
+        manifest_tests.push(ManifestTest {
+            name: t.name.clone(),
+            binary: dest_name,
+            cwd_rel: t.cwd_rel.clone(),
+            id: t.id.clone(),
+            package: t.package.clone(),
+        });
+    }
+    // Tests read CARGO and CARGO_PKG_* at run time as they would under
+    // nextest; a test that falls back to `cargo` on PATH can reach a wrapper
+    // such as mbx's instead of the toolchain.
+    let tree = target.parent().unwrap_or(target);
+    let packages: std::collections::BTreeSet<String> =
+        tests.iter().map(|t| t.package.clone()).collect();
+    let package_env = crate::cargo_cmd::package_env(tree, &packages).unwrap_or_else(|err| {
+        tracing::warn!("cannot read package metadata for test variables: {err:#}");
+        Default::default()
+    });
+    let cargo = crate::target::toolchain_cargo(tree).map(|c| c.to_string_lossy().into_owned());
+    if cargo.is_none() {
+        tracing::warn!("cannot find the toolchain's cargo; tests get no CARGO variable");
+    }
+    let children = executables
+        .iter()
+        .filter(|e| !e.test_harness)
+        .map(|e| {
+            Ok(crate::exec::test::ChildExecutable {
+                path: e
+                    .original_path
+                    .clone()
+                    .context("child artifact original path")?,
+                sha256: crate::util::sha256_file(&e.path)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::production::require_selected_binary(cfg, tree, executables)?;
+    let manifest = BinariesManifest {
+        language: Default::default(),
+        go_provenance: None,
+        source_digest: None,
+        cargo_profile: cfg.cargo_profile.clone(),
+        artifact_schema: 1,
+        children,
+        mutant_id: "schema".into(),
+        tests: manifest_tests,
+        package_env,
+        cargo,
+    };
+    fs::write(
+        run_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
+
+/// The first rendered rustc errors from a `--message-format=json` build.
+/// With JSON output, diagnostics are on stdout and stderr only has cargo's
+/// "could not compile" summary, so a stderr tail hides the actual error.
+pub(crate) fn compiler_errors(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut out = String::new();
+    for line in stdout.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let msg = &v["message"];
+        if msg.get("level").and_then(|l| l.as_str()) != Some("error") {
+            continue;
+        }
+        if let Some(rendered) = msg.get("rendered").and_then(|r| r.as_str()) {
+            out.push_str(rendered);
+            if out.len() > 6000 {
+                break;
+            }
+        }
+    }
+    out.push_str(&tail_utf8(stderr));
+    out
+}
+
+pub(crate) fn tail_utf8(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let n = s.len().saturating_sub(4000);
+    s[n..].to_string()
 }
 
 #[cfg(test)]
