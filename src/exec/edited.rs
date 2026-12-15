@@ -961,7 +961,7 @@ fn build_map_with_failures(
     let map = SiteMap {
         language: Default::default(),
         go_provenance: None,
-        swift_fingerprint: None,
+        swift_inputs: None,
         go_runtime_targets: Vec::new(),
         mutation_target: cfg.mutation_target.clone(),
         cargo_features: cfg.cargo_features.clone(),
@@ -2554,7 +2554,7 @@ mod tests {
         SiteMap {
             language: Default::default(),
             go_provenance: None,
-            swift_fingerprint: None,
+            swift_inputs: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),

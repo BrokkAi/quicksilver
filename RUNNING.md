@@ -109,7 +109,10 @@ Keep relative package dependencies in the same repository. Prepare any
 ignored local `.xcframework` and generated Swift bindings before running
 Quicksilver. It copies these inputs into its worktrees, including ignored
 Swift files under `Sources/` in packages that declare local binary targets.
-Run `map` again after changing the toolchain, binary inputs or test settings.
+For versioned dependencies, Quicksilver resolves the package in its worktree
+and saves `Package.resolved` with the coverage map. Edited builds reuse
+those revisions even if a newer version becomes available. Run `map` again
+after changing the toolchain, dependencies, binary inputs or test settings.
 
 Quicksilver checks the original and instrumented tests and records which
 functions each test enters. Each invocation uses `swift test --skip-build
@@ -124,7 +127,8 @@ mapping.
 
 Swift compiles the captured edits together. A compilation failure stops
 the build and keeps the edits pending. Use `test` to resume an interrupted
-edited run. Built-in runs require a fresh run and support a limit.
+edited run. Quicksilver checks the staged test binaries and resource bundles
+before resuming. Built-in runs require a fresh run and support a limit.
 Swift omits cross-commit import via `build --from`, built-in `--resume`,
 sharding and `audit-selection`. State lives under
 `.git/quicksilver-swift/<workspace-key>/`. Run `clean` for that package

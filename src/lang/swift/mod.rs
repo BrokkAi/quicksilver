@@ -43,10 +43,15 @@ pub(crate) fn verify(cfg: &Config, map: &SiteMap, worker: &Path) -> Result<()> {
         worktree::head(&cfg.repo_root)? == map.commit && cfg.prefix == map.prefix,
         "Swift map is for a different checkout or commit, run quicksilver map again"
     );
-    let package = package::prepare(cfg, worker)?;
+    let inputs = map
+        .swift_inputs
+        .as_ref()
+        .context("missing Swift map inputs")?;
+    let pinned = inputs.resolution.as_deref().map(str::as_bytes);
+    let package = package::prepare(cfg, worker, pinned, true)?;
     ensure!(
-        map.swift_fingerprint.as_ref() == Some(&fingerprint(cfg, &package)?),
-        "Swift toolchain, local artifacts or test settings changed, run quicksilver map again"
+        inputs.fingerprint == fingerprint(cfg, &package)? && pinned == package.resolution.as_deref(),
+        "Swift toolchain, dependencies, artifacts or test settings changed, run quicksilver map again"
     );
     Ok(())
 }
@@ -61,8 +66,9 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     let worker = worker(cfg, worktree::MAIN, &commit)?;
     let paths = cfg.paths();
     paths.ensure()?;
-    let files = sitemap::tracked_file_hashes(&worker)?;
-    let package = package::prepare(cfg, &worker)?;
+    // Unlike Cargo, SwiftPM permits a source target rooted at target/.
+    let files = sitemap::tracked_file_hashes_except(&worker, |_| false)?;
+    let package = package::prepare(cfg, &worker, None, name != "list")?;
     for target in &cfg.packages {
         ensure!(
             package.sources.contains_key(target),
@@ -145,7 +151,10 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     }
     let map = SiteMap {
         language: Language::Swift,
-        swift_fingerprint: Some(fingerprint(cfg, &package)?),
+        swift_inputs: Some(sitemap::SwiftInputs {
+            fingerprint: fingerprint(cfg, &package)?,
+            resolution: package.resolution.map(String::from_utf8).transpose()?,
+        }),
         go_provenance: None,
         go_runtime_targets: vec![],
         version: sitemap::MAP_VERSION,

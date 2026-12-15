@@ -24,13 +24,59 @@ struct SwiftGeneration {
 }
 
 fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
-    fn collect(root: &Path, path: &Path, hashes: &mut BTreeMap<String, String>) -> Result<()> {
+    fn collect(
+        root: &Path,
+        canonical_root: &Path,
+        path: &Path,
+        in_resources: bool,
+        ancestors: &mut Vec<PathBuf>,
+        hashes: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let canonical = path.canonicalize()?;
+        anyhow::ensure!(
+            canonical.starts_with(canonical_root),
+            "Swift resource escapes generation directory"
+        );
+        anyhow::ensure!(
+            !ancestors.contains(&canonical),
+            "Swift resource contains a symlink cycle"
+        );
+        ancestors.push(canonical);
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             let path = entry.path();
-            if kind.is_dir() {
-                collect(root, &path, hashes)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let resources =
+                in_resources || name.ends_with(".bundle") || name.ends_with(".resources");
+            let relative = || -> Result<String> {
+                Ok(path.strip_prefix(root)?.to_string_lossy().into_owned())
+            };
+            if kind.is_symlink() && resources {
+                // Record the link as well as its destination contents. A
+                // replaced link can otherwise silently select other resources.
+                let target = std::fs::read_link(&path)?;
+                hashes.insert(relative()?, format!("link:{}", target.display()));
+                let resolved = path.canonicalize()?;
+                anyhow::ensure!(
+                    resolved.starts_with(canonical_root),
+                    "Swift resource escapes generation directory"
+                );
+                if resolved.is_dir() {
+                    collect(root, canonical_root, &path, true, ancestors, hashes)?;
+                } else if resolved.is_file() {
+                    hashes.insert(
+                        format!("{}/", relative()?),
+                        crate::util::sha256_file(&path)?,
+                    );
+                }
+            } else if kind.is_dir() {
+                if resources {
+                    // Include empty bundles and directories in the receipt.
+                    hashes.insert(relative()?, "directory".into());
+                }
+                collect(root, canonical_root, &path, resources, ancestors, hashes)?;
             } else if kind.is_file() {
                 #[cfg(unix)]
                 let executable = {
@@ -39,18 +85,17 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
                 };
                 #[cfg(not(unix))]
                 let executable = false;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if executable
+                if resources
+                    || executable
                     || name.ends_with(".so")
                     || name.ends_with(".dylib")
                     || name.ends_with(".xctest")
                 {
-                    let relative = path.strip_prefix(root)?.to_string_lossy().into_owned();
-                    hashes.insert(relative, crate::util::sha256_file(&path)?);
+                    hashes.insert(relative()?, crate::util::sha256_file(&path)?);
                 }
             }
         }
+        ancestors.pop();
         Ok(())
     }
     let manifest: crate::exec::test::BinariesManifest =
@@ -61,10 +106,18 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
     );
     let mut binaries = BTreeMap::new();
     let names: BTreeSet<_> = manifest.tests.iter().map(|test| &test.binary).collect();
+    let canonical_root = run_dir.canonicalize()?;
     for name in names {
         let binary = run_dir.join(name);
         if binary.is_dir() {
-            collect(run_dir, &binary, &mut binaries)?;
+            collect(
+                run_dir,
+                &canonical_root,
+                &binary,
+                false,
+                &mut Vec::new(),
+                &mut binaries,
+            )?;
         } else {
             let hash = crate::util::sha256_file(&binary)
                 .with_context(|| format!("missing Swift test binary {}", binary.display()))?;
@@ -229,4 +282,87 @@ pub(crate) fn build(
     report.generation = generation;
     report.builds = 1;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::test::{BinariesManifest, ManifestTest};
+
+    #[test]
+    fn swift_resource_bundles_detect_changes_and_removal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let run_dir = tmp.path();
+        let scratch = run_dir.join("build/debug");
+        let mac = scratch.join("Package.bundle/Contents/Resources");
+        let linux = scratch.join("Package.resources/nested");
+        std::fs::create_dir_all(&mac)?;
+        std::fs::create_dir_all(&linux)?;
+        std::fs::write(scratch.join("Tests.xctest"), b"test binary")?;
+        std::fs::write(mac.join("fixture.txt"), b"mac resource")?;
+        std::fs::write(linux.join("fixture.json"), b"linux resource")?;
+        let manifest = BinariesManifest {
+            language: crate::lang::Language::Swift,
+            tests: vec![ManifestTest {
+                binary: "build".into(),
+                name: "test".into(),
+                cwd_rel: String::new(),
+                id: "test".into(),
+                package: String::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        let original = swift_binary_hashes(run_dir)?;
+        assert!(original.contains_key("build/debug/Package.bundle/Contents/Resources/fixture.txt"));
+        assert!(original.contains_key("build/debug/Package.resources/nested/fixture.json"));
+        std::fs::write(mac.join("fixture.txt"), b"changed")?;
+        assert_ne!(original, swift_binary_hashes(run_dir)?);
+        std::fs::write(mac.join("fixture.txt"), b"mac resource")?;
+        assert_eq!(original, swift_binary_hashes(run_dir)?);
+        std::fs::remove_file(linux.join("fixture.json"))?;
+        assert_ne!(original, swift_binary_hashes(run_dir)?);
+        std::fs::write(linux.join("fixture.json"), b"linux resource")?;
+        assert_eq!(original, swift_binary_hashes(run_dir)?);
+        std::fs::remove_dir_all(scratch.join("Package.bundle"))?;
+        assert_ne!(original, swift_binary_hashes(run_dir)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_resource_links_track_target_contents() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let run_dir = tmp.path();
+        let resources = run_dir.join("build/Package.bundle");
+        std::fs::create_dir_all(&resources)?;
+        std::fs::write(resources.join("actual"), b"one")?;
+        symlink("actual", resources.join("link"))?;
+        let manifest = BinariesManifest {
+            language: crate::lang::Language::Swift,
+            tests: vec![ManifestTest {
+                binary: "build".into(),
+                name: "test".into(),
+                cwd_rel: String::new(),
+                id: "test".into(),
+                package: String::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        let original = swift_binary_hashes(run_dir)?;
+        std::fs::write(resources.join("actual"), b"two")?;
+        assert_ne!(original, swift_binary_hashes(run_dir)?);
+        std::fs::remove_file(resources.join("link"))?;
+        symlink("missing", resources.join("link"))?;
+        assert!(swift_binary_hashes(run_dir).is_err());
+        Ok(())
+    }
 }

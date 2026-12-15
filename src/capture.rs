@@ -594,9 +594,11 @@ pub fn capture_checkout_with_session(
         )]));
     }
     let mut now = crate::sitemap::tracked_file_hashes_except(checkout, |path| {
-        map.language == crate::lang::Language::Swift
-            && !map.files.contains_key(path)
-            && (path == ".build" || path.starts_with(".build/"))
+        if map.language == crate::lang::Language::Swift {
+            !map.files.contains_key(path) && (path == ".build" || path.starts_with(".build/"))
+        } else {
+            crate::sitemap::is_cargo_target(path)
+        }
     })?;
     for rel in map.files.keys() {
         crate::worktree::repository_path(&map.prefix, rel)?;
@@ -1738,7 +1740,10 @@ mod swift_capture_tests {
         let map = SiteMap {
             language: crate::lang::Language::Swift,
             go_provenance: None,
-            swift_fingerprint: Some("test".into()),
+            swift_inputs: Some(crate::sitemap::SwiftInputs {
+                fingerprint: "test".into(),
+                resolution: None,
+            }),
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),

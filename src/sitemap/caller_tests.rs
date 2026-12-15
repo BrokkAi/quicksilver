@@ -34,7 +34,7 @@ fn map(repo: &Path, sites: Vec<MapSite>) -> SiteMap {
     SiteMap {
         language: Default::default(),
         go_provenance: None,
-        swift_fingerprint: None,
+        swift_inputs: None,
         go_runtime_targets: Vec::new(),
         mutation_target: Default::default(),
         cargo_features: Default::default(),

@@ -17,6 +17,8 @@ public struct Store {
     }
 }
 
+public func sourceLine() -> Int { return #line }
+
 public func platformFlag() -> Bool {
     #if os(macOS)
     siblingValue() == 7
@@ -139,7 +141,7 @@ let package = Package(
     products: [.library(name: "Fixture", targets: ["Fixture"])],
     dependencies: [.package(path: "../sibling")],
     targets: [
-        .target(name: "Fixture", dependencies: [.product(name: "Sibling", package: "sibling")]),
+        .target(name: "Fixture", dependencies: [.product(name: "Sibling", package: "sibling")], path: "target"),
         .testTarget(name: "FixtureTests", dependencies: ["Fixture"]),
     ]
 )
@@ -160,12 +162,12 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
         "sibling/Sources/Sibling/Sibling.swift",
         "public func siblingValue() -> Int { 7 }\n",
     );
-    let source_path = "nested/Sources/Fixture/Fixture.swift";
+    let source_path = "nested/target/Fixture.swift";
     write(&root, source_path, SOURCE);
     write(
         &root,
         "nested/Tests/FixtureTests/FixtureTests.swift",
-        r#"import XCTest
+        &r#"import XCTest
 import Testing
 @testable import Fixture
 
@@ -174,6 +176,7 @@ final class FixtureTests: XCTestCase {
         let result = try await Store().flag()
         XCTAssertTrue(result)
         _ = platformFlag()
+        XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
     }
 }
 
@@ -185,8 +188,57 @@ final class FixtureTests: XCTestCase {
 @Test(.disabled("regression fixture")) func disabledFailure() {
     #expect(Bool(false))
 }
-"#,
+"#
+        .replace(
+            "__SOURCE_LINE__",
+            &(SOURCE
+                .lines()
+                .position(|line| line.contains("public func sourceLine()"))
+                .unwrap()
+                + 1)
+            .to_string(),
+        ),
     );
+    // The helper must use the compiler selected by [build-env], both when
+    // discovering the toolchain and when compiling the SwiftSyntax helper.
+    #[cfg(unix)]
+    let compiler_log = {
+        use std::os::unix::fs::PermissionsExt;
+        let compiler = success(
+            Command::new("which").arg("swiftc").output().unwrap(),
+            "which swiftc",
+        );
+        let compiler = String::from_utf8(compiler.stdout).unwrap();
+        let wrapper_dir = tmp.path().join("compiler-bin");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        let log = tmp.path().join("swiftc-invocations");
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let wrapper = wrapper_dir.join("swiftc");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+                quote(log.to_str().unwrap()),
+                quote(compiler.trim()),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(wrapper_dir)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        write(
+            &root,
+            "nested/quicksilver.toml",
+            &format!(
+                "[build-env]\nPATH = {}\n",
+                serde_json::to_string(path.to_str().unwrap()).unwrap()
+            ),
+        );
+        log
+    };
     git(&root, &["init", "-q"]);
     git(&root, &["add", "."]);
     git(
@@ -214,6 +266,23 @@ final class FixtureTests: XCTestCase {
     };
     let must = |args: &[&str]| success(run(args), &format!("quicksilver {args:?}"));
     let list = must(&["list"]);
+    #[cfg(unix)]
+    {
+        let invocations = fs::read_to_string(&compiler_log).unwrap();
+        assert!(
+            invocations
+                .lines()
+                .any(|line| line.contains("-print-target-info")),
+            "{invocations}"
+        );
+        assert!(
+            invocations
+                .lines()
+                .any(|line| line.contains("helper.swift")),
+            "{invocations}"
+        );
+        fs::write(&compiler_log, "").unwrap();
+    }
     let list = String::from_utf8_lossy(&list.stdout);
     let platform_ids: std::collections::BTreeSet<_> = list
         .lines()
@@ -236,6 +305,16 @@ final class FixtureTests: XCTestCase {
     }
 
     must(&["map"]);
+    #[cfg(unix)]
+    {
+        let invocations = fs::read_to_string(&compiler_log).unwrap();
+        assert!(
+            invocations
+                .lines()
+                .any(|line| line.contains("-print-target-info")),
+            "{invocations}"
+        );
+    }
     let map_path = find_sitemap(&root.join(".git")).expect("Swift sitemap missing");
     let map = json(&map_path);
     let sites = map["sites"].as_array().unwrap();

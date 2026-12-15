@@ -91,7 +91,7 @@ fn wait_measured_unix(
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let mut timed_out = false;
     let mut interrupt_deadline = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut swift_children_killed = false;
     #[cfg(target_os = "linux")]
     let mut snapshot = None;
@@ -129,7 +129,7 @@ fn wait_measured_unix(
                 kill_tree(child);
             }
         } else if interrupt_deadline.is_some_and(|end| Instant::now() >= end) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if interrupt_swift && !swift_children_killed {
                 // XCTest has its own process group. Kill only direct children
                 // still owned by this SwiftPM process, then let it reap them.
@@ -206,6 +206,48 @@ fn kill_swift_children(parent: libc::pid_t) {
             }
         }
         return;
+    }
+}
+
+// /proc/<pid>/stat encloses the command in parentheses; it may itself
+// contain spaces or closing parentheses. State and PPID follow the final ')'.
+#[cfg(target_os = "linux")]
+fn linux_stat_parent(stat: &str) -> Option<libc::pid_t> {
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    fields.next()?; // state
+    fields.next()?.parse().ok()
+}
+
+/// Look only at tasks belonging to this SwiftPM process. Linux records each
+/// thread's direct children in that thread's children file.
+#[cfg(target_os = "linux")]
+fn kill_swift_children(parent: libc::pid_t) {
+    let tasks = std::path::PathBuf::from(format!("/proc/{parent}/task"));
+    let Ok(entries) = std::fs::read_dir(tasks) else {
+        return;
+    };
+    let mut pids = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let Ok(children) = std::fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        pids.extend(
+            children
+                .split_whitespace()
+                .filter_map(|p| p.parse::<libc::pid_t>().ok())
+                .filter(|p| *p > 1),
+        );
+    }
+    for pid in pids {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if linux_stat_parent(&stat) == Some(parent) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -451,8 +493,13 @@ pub fn run_swift_exact_with_env(
         .create_new(true)
         .open(output_dir.join("stderr"))?;
     let mut cmd = Command::new("swift");
+    if cwd.join("Package.resolved").is_file() {
+        cmd.args(["test", "--force-resolved-versions"]);
+    } else {
+        cmd.arg("test");
+    }
     cmd.current_dir(cwd)
-        .args(["test", "--skip-build", "--scratch-path"])
+        .args(["--skip-build", "--scratch-path"])
         .arg(scratch)
         .arg("--filter")
         .arg(filter)
@@ -1480,7 +1527,15 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_linux_stat_parent_handles_parentheses_and_spaces() {
+        assert_eq!(linux_stat_parent("123 (weird ) name) S 42 99 0"), Some(42));
+        assert_eq!(linux_stat_parent("123 (name) S not-a-pid"), None);
+        assert_eq!(linux_stat_parent("123 no-command S 42"), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn swift_timeout_kills_interrupt_resistant_direct_child() {
         use std::os::unix::process::CommandExt;
@@ -1488,10 +1543,18 @@ mod tests {
         let pid_file = dir.path().join("child.pid");
         let reaped_file = dir.path().join("reaped");
         let mut cmd = Command::new("/bin/sh");
-        // Job control places the child in a different process group. The
-        // marker is written only if the parent survives and reaps it.
-        cmd.args(["-c", "set -m; trap '' INT TERM; /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"", "sh"])
-            .arg(&pid_file).arg(&reaped_file).process_group(0).stdout(Stdio::null()).stderr(Stdio::null());
+        // The child uses a separate group. The marker is written only if the
+        // parent survives and reaps it.
+        #[cfg(target_os = "macos")]
+        let script = "set -m; trap '' INT TERM; /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"";
+        #[cfg(target_os = "linux")]
+        let script = "trap '' INT TERM; setsid /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"";
+        cmd.args(["-c", script, "sh"])
+            .arg(&pid_file)
+            .arg(&reaped_file)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = cmd.spawn().unwrap();
         let start = Instant::now();
         let pid = loop {
@@ -1510,7 +1573,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         let parent_group = unsafe { libc::getpgid(child.id() as i32) };
-        let child_group = unsafe { libc::getpgid(pid) };
+        let child_group = loop {
+            let group = unsafe { libc::getpgid(pid) };
+            if group != parent_group || start.elapsed() >= Duration::from_secs(5) {
+                break group;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let result = wait_swift_measured(&mut child, Duration::from_millis(100));
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         if alive {

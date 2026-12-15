@@ -20,7 +20,18 @@ pub(crate) fn build_and_list(
     let scratch = run_dir.join("build");
     let temp = run_dir.join("tmp");
     std::fs::create_dir_all(&temp)?;
-    let output = Command::new("swift")
+    let lockfile = worker.join("Package.resolved");
+    let pinned = match std::fs::symlink_metadata(&lockfile) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("SwiftPM lockfile is a symlink: {}", lockfile.display())
+        }
+        Ok(m) if m.is_file() => true,
+        Ok(_) => bail!("SwiftPM lockfile is not a file: {}", lockfile.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut command = Command::new("swift");
+    command
         .current_dir(worker)
         .args(["test", "list", "--scratch-path"])
         .arg(&scratch)
@@ -35,9 +46,11 @@ pub(crate) fn build_and_list(
         .env("CLANG_MODULE_CACHE_PATH", temp.join("clang-cache"))
         .envs(&cfg.build_env)
         .env_remove("QS_MUTANT")
-        .env_remove("QS_RECORD_SITES")
-        .output()
-        .context("running swift test list")?;
+        .env_remove("QS_RECORD_SITES");
+    if pinned {
+        command.arg("--force-resolved-versions");
+    }
+    let output = command.output().context("running swift test list")?;
     if !output.status.success() {
         bail!(
             "swift test list failed: {}",

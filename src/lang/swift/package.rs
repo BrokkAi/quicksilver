@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -11,6 +11,7 @@ pub(crate) struct Package {
     pub sources: BTreeMap<String, Vec<String>>,
     pub fingerprint: String,
     pub target: String,
+    pub resolution: Option<Vec<u8>>,
 }
 
 fn output(cmd: &mut Command) -> Result<Vec<u8>> {
@@ -121,20 +122,77 @@ fn safe_destination(tree: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-fn swift(cfg: &crate::config::Config, package: &Path, verb: &str) -> Result<Value> {
+fn swift(cfg: &crate::config::Config, package: &Path, verb: &str, pinned: bool) -> Result<Value> {
     let mut cmd = Command::new("swift");
     cmd.current_dir(package)
         .envs(&cfg.build_env)
         .args(["package", "--package-path"])
         .arg(package)
-        .args(["--manifest-cache", "none", verb]);
+        .args(["--manifest-cache", "none"]);
+    if pinned {
+        cmd.arg("--force-resolved-versions");
+    }
+    cmd.arg(verb);
     if verb == "describe" {
         cmd.args(["--type", "json"]);
     }
     serde_json::from_slice(&output(&mut cmd)?).context("parsing swift package JSON")
 }
 
-pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Package> {
+// Install by replacing a directory entry, never by following a lockfile link.
+fn install_resolution(tree: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
+    safe_destination(tree, rel)?;
+    let dst = tree.join(rel);
+    let dir = dst.parent().context("lockfile parent")?;
+    let mut tmp;
+    let mut file;
+    loop {
+        tmp = dir.join(format!(
+            ".quicksilver-resolved-{:016x}",
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                file = f;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        drop(file);
+        safe_destination(tree, rel)?;
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn remote_dependency(dep: &Value) -> Result<bool> {
+    if dep.get("fileSystem").is_some() {
+        Ok(false)
+    } else if dep.get("sourceControl").is_some() || dep.get("registry").is_some() {
+        Ok(true)
+    } else {
+        bail!("unrecognized SwiftPM dependency: {dep}")
+    }
+}
+
+pub(crate) fn prepare(
+    cfg: &crate::config::Config,
+    worker: &Path,
+    pinned: Option<&[u8]>,
+    resolve: bool,
+) -> Result<Package> {
     let original = crate::worktree::repo_of(&cfg.repo_root)?
         .toplevel
         .canonicalize()?;
@@ -147,7 +205,15 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
             .to_path_buf();
     }
     let tree = tree.canonicalize()?;
+    if tree == original {
+        bail!("Swift package worker must be separate from user repository");
+    }
     let selected_rel = selected.strip_prefix(&tree)?.to_path_buf();
+    let lock_rel = selected_rel.join("Package.resolved");
+    safe_destination(&tree, &lock_rel)?;
+    if let Some(bytes) = pinned {
+        install_resolution(&tree, &lock_rel, bytes)?;
+    }
     let mut hash = Sha256::new();
     hash.update(output(
         Command::new("swift").envs(&cfg.build_env).arg("--version"),
@@ -167,6 +233,7 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
     hash.update(serde_json::to_vec(&cfg.build_env)?);
     let mut pending = vec![selected_rel.clone()];
     let mut seen = BTreeSet::new();
+    let mut has_remote = false;
     while let Some(rel) = pending.pop() {
         if !seen.insert(rel.clone()) {
             continue;
@@ -175,8 +242,9 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
         if !package.canonicalize()?.starts_with(&tree) {
             bail!("package escapes worker tree");
         }
-        let manifest = swift(cfg, &package, "dump-package")?;
+        let manifest = swift(cfg, &package, "dump-package", false)?;
         for dep in manifest["dependencies"].as_array().into_iter().flatten() {
+            has_remote |= remote_dependency(dep)?;
             if let Some(local) = dep["fileSystem"].as_array() {
                 for item in local {
                     let path = Path::new(item["path"].as_str().context("local dependency path")?);
@@ -247,6 +315,38 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
             }
         }
     }
+    let resolution = if has_remote {
+        if let Some(bytes) = pinned {
+            Some(bytes.to_vec())
+        } else if resolve {
+            safe_destination(&tree, &lock_rel)?;
+            output(
+                Command::new("swift")
+                    .current_dir(&selected)
+                    .envs(&cfg.build_env)
+                    .args(["package", "--package-path"])
+                    .arg(&selected)
+                    .args(["--manifest-cache", "none", "resolve"]),
+            )?;
+            safe_destination(&tree, &lock_rel)?;
+            Some(
+                std::fs::read(tree.join(&lock_rel))
+                    .context("reading SwiftPM Package.resolved after resolve")?,
+            )
+        } else {
+            None
+        }
+    } else {
+        if pinned.is_some() {
+            bail!("pinned SwiftPM resolution supplied without remote dependencies");
+        }
+        None
+    };
+    if let Some(bytes) = &resolution {
+        hash.update(b"SwiftPM Package.resolved\0");
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
     let tracked = output(
         Command::new("git")
             .current_dir(&selected)
@@ -257,7 +357,7 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8(p.to_vec()))
         .collect::<std::result::Result<_, _>>()?;
-    let description = swift(cfg, &selected, "describe")?;
+    let description = swift(cfg, &selected, "describe", resolution.is_some())?;
     let mut sources = BTreeMap::new();
     for target in description["targets"]
         .as_array()
@@ -298,6 +398,44 @@ pub(crate) fn prepare(cfg: &crate::config::Config, worker: &Path) -> Result<Pack
     Ok(Package {
         sources,
         target,
+        resolution,
         fingerprint: format!("{:x}", hash.finalize()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn detects_source_control_and_registry_dependencies() {
+        assert!(!remote_dependency(&json!({"fileSystem": []})).unwrap());
+        assert!(remote_dependency(&json!({"sourceControl": []})).unwrap());
+        assert!(remote_dependency(&json!({"registry": []})).unwrap());
+        assert!(remote_dependency(&json!({"unknown": []})).is_err());
+    }
+
+    #[test]
+    fn installs_exact_resolution_and_replaces_existing_file() {
+        let tree = tempfile::tempdir().unwrap();
+        let lock = Path::new("Package.resolved");
+        std::fs::write(tree.path().join(lock), b"old").unwrap();
+        install_resolution(tree.path(), lock, b"pinned\n").unwrap();
+        assert_eq!(std::fs::read(tree.path().join(lock)).unwrap(), b"pinned\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_resolution_without_touching_target() {
+        let tree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, tree.path().join("Package.resolved")).unwrap();
+        assert!(
+            install_resolution(tree.path(), Path::new("Package.resolved"), b"changed").is_err()
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+    }
 }

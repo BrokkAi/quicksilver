@@ -18,6 +18,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 03:47Z) Verified the CLI fixture, real Apple packages, formatting, Clippy and library tests.
 - [x] (2026-12-15 03:50Z) Covered conditional declarations, test crashes and mixed edits raised during review.
 - [x] (2026-12-15 03:54Z) Verified termination of a separate XCTest process that ignored interrupts on macOS.
+- [x] (2026-12-15 04:05Z) Checked pinned SwiftPM dependencies, staged resources, source locations, custom targets, configured toolchain selection and simulated Linux process handling.
 
 ## Surprises & Discoveries
 
@@ -42,6 +43,8 @@ On 2026-12-15 Codex decided to record explicit baseline skips without coverage. 
 On 2026-12-15 Codex chose to disambiguate duplicate function names with declaration context, preserving identities across ordinary body edits. Require evidence of test execution and process failure before confirming a crash. Respect the existing skip-outside-bodies contract for Swift captures.
 
 On 2026-12-15 Codex chose to interrupt SwiftPM first so that it can forward the signal and reap the test. On macOS, after a one-second grace period, check which direct children still belong to SwiftPM before terminating them. Keep the timeout verdict when the test exits during the grace period.
+
+On 2026-12-15 Codex chose to store the resolved dependencies with the coverage map. A fresh worktree must build the same dependency graph as the original coverage run. A version range in Package.swift alone cannot establish that. A resumed test also needs the resource bundles used in the instrumented build.
 
 ## Outcomes & Retrospective
 
@@ -94,7 +97,7 @@ Repeat map on a clean commit and build after editing a function in the user's ch
 
 The following summaries are from the first complete smoke runs and checks. For the Go environment test on this host use a temporary Go installation on PATH and TMPDIR=/private/tmp. The camera tests depend on an optional external data set.
 
-    cargo test --locked --lib       250 passed, 2 ignored
+    cargo test --locked --lib       256 passed, 2 ignored
     cargo test --locked --test swift       1 passed
     AutocullAppleKit       92 sites, 23 tests, 2 skipped
     AutocullUI             33 sites, 13 tests
@@ -104,6 +107,8 @@ With run --limit 1 the UI suite caught a FinishConfirmationGate.permits replacem
 The ImagePrefetchStore.setEpoch replacement triggered a precondition failure in XCTest. SwiftPM returned exit code 1 and reported signal 5 for the selected test. Quicksilver classified the crash as caught and confirmed a pass with the mutation inactive. A separate XCTest that ignored SIGINT and SIGTERM exited after the timeout fallback. The probe verified that the test PID was gone.
 
 The final ImagePrefetchStore run caught setEpoch by crash and setVisible by timeout. The latter used 6.80 seconds of CPU against a baseline of 1.18 seconds. No XCTest process from this worktree remained. All 51 test sandboxes were removed. No test entered cancelWaiter.
+
+An isolated SwiftPM package with an external file URL and no committed lockfile resolved version 1.0.0 during map. After tagging 1.0.1 in the dependency, the edited generation retained the 1.0.0 revision. Its test failed twice with the edit active and passed without it. The Linux timeout fallback was checked against a simulated proc filesystem on macOS. A native Linux run remains unverified.
 
 ## Interfaces and Dependencies
 
@@ -121,3 +126,5 @@ Updated 2026-12-15 with successful real package launches and review cases.
 Updated 2026-12-15 after testing the review fixes and inspecting SwiftPM process behavior.
 
 Updated 2026-12-15 with macOS timeout recovery and the confirmed AppleKit crash verdict.
+
+Updated 2026-12-15 to record dependency pinning and the second review checks.

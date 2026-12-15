@@ -293,21 +293,25 @@ func run(_ request: Request) throws -> Any {
     }
     let end = block.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
     let original = String(decoding: bytes[arm.key..<end], as: UTF8.self)
-    var text = "{\n_ = __QuicksilverRuntime.site_\(arm.key)\n"
+    // Swift treats a bare carriage return as a lexical newline, but counts only
+    // line feeds in #line. Generated lines must not shift the original source.
+    var text = "{ _ = __QuicksilverRuntime.site_\(arm.key); "
     for (index, variant) in arm.variants.enumerated() {
       guard variant.count == 2,
         variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
         variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}")
       else { throw NSError(domain: "invalid replacement", code: 1) }
       let replacement = addReturn(variant[1], isVoid)
+        .replacingOccurrences(of: "\r\n", with: "\r")
+        .replacingOccurrences(of: "\n", with: "\r")
       text +=
-        "\(index == 0 ? "if" : "else if") __QuicksilverRuntime.active(\(swiftLiteral(variant[0]))) \(replacement)\n"
+        "\(index == 0 ? "if" : "else if") __QuicksilverRuntime.active(\(swiftLiteral(variant[0]))) \(replacement) "
     }
     let restored = addReturn(original, isVoid)
     if arm.variants.isEmpty {
-      text += String(restored.dropFirst().dropLast()) + "\n}"
+      text += String(restored.dropFirst().dropLast()) + " }"
     } else {
-      text += "else " + restored + "\n}"
+      text += "else " + restored + " }"
     }
     edits.append((arm.key, end, text))
   }

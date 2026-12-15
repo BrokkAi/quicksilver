@@ -46,6 +46,15 @@ pub struct MapSite {
     pub scaffolding: Option<String>,
 }
 
+/// Keep the exact resolution with its coverage, including when the package
+/// has no committed lockfile. The fingerprint also covers these bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwiftInputs {
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteMap {
     #[serde(default)]
@@ -53,7 +62,7 @@ pub struct SiteMap {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_provenance: Option<crate::lang::GoProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swift_fingerprint: Option<String>,
+    pub swift_inputs: Option<SwiftInputs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_runtime_targets: Vec<crate::lang::GoRuntimeTarget>,
     #[serde(default)]
@@ -177,7 +186,7 @@ impl SiteMap {
             p.display()
         );
         anyhow::ensure!(
-            (map.language == crate::lang::Language::Swift) == map.swift_fingerprint.is_some(),
+            (map.language == crate::lang::Language::Swift) == map.swift_inputs.is_some(),
             "map language and Swift build inputs disagree"
         );
         for target in &map.go_runtime_targets {
@@ -634,7 +643,11 @@ pub fn sites_from_functions(fns: &[FnDecl]) -> Result<(Vec<MapSite>, Vec<Dropped
 /// (`git ls-files --cached --others --exclude-standard`), keyed by
 /// repository-relative path with forward slashes. `target/` is skipped.
 pub fn tracked_file_hashes(root: &Path) -> Result<BTreeMap<String, String>> {
-    tracked_file_hashes_except(root, |_| false)
+    tracked_file_hashes_except(root, is_cargo_target)
+}
+
+pub(crate) fn is_cargo_target(rel: &str) -> bool {
+    rel == "target" || rel.starts_with("target/")
 }
 
 pub(crate) fn tracked_file_hashes_except(
@@ -666,7 +679,7 @@ pub(crate) fn tracked_file_hashes_except(
             continue;
         }
         let rel = String::from_utf8_lossy(rel).into_owned();
-        if rel == "target" || rel.starts_with("target/") || skip(&rel) {
+        if skip(&rel) {
             continue;
         }
         let path = root.join(&rel);
@@ -776,7 +789,7 @@ mod tests {
         let map = SiteMap {
             language: Default::default(),
             go_provenance: None,
-            swift_fingerprint: None,
+            swift_inputs: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
@@ -846,7 +859,7 @@ mod tests {
         let mut map = SiteMap {
             language: Default::default(),
             go_provenance: None,
-            swift_fingerprint: None,
+            swift_inputs: None,
             go_runtime_targets: Vec::new(),
             mutation_target: Default::default(),
             cargo_features: Default::default(),
