@@ -46,10 +46,18 @@ pub struct MapSite {
     pub scaffolding: Option<String>,
 }
 
+/// Standard type spellings shadowed by declarations in a Swift target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwiftShadows {
+    pub names: Vec<String>,
+    pub generics: BTreeMap<String, Vec<String>>,
+}
+
 /// Keep the exact resolution with its coverage, including when the package
 /// has no committed lockfile. The fingerprint also covers these bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwiftInputs {
+    pub shadows: BTreeMap<String, SwiftShadows>,
     pub execution_digest: String,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

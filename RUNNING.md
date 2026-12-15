@@ -104,6 +104,10 @@ sources. It maps functions and methods, including actor methods and
 `async throws` functions. Built-ins cover common numeric, Boolean, string,
 optional and void returns. The map lists unsupported declarations in
 `dropped`. Local functions inside a mapped function belong to its body.
+Quicksilver checks the target's tracked sources for declarations and generic
+parameters that shadow standard types. It can omit literal replacements
+when a type name is ambiguous. SwiftSyntax cannot resolve types imported
+from other modules.
 Instrumentation can change column numbers, so Quicksilver reports and
 skips files containing an explicit Swift `#column` expression. Comments
 and ordinary strings mentioning `#column` are safe. Calls to a function

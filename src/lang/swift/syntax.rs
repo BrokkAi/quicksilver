@@ -14,6 +14,7 @@ use std::{
 };
 
 use super::environment::{self, Environment};
+use crate::sitemap::SwiftShadows;
 
 const SOURCE: &str = include_str!("helper.swift");
 static TOOLCHAINS: OnceLock<Mutex<BTreeMap<String, Toolchain>>> = OnceLock::new();
@@ -155,18 +156,38 @@ fn call(session: &Path, request: serde_json::Value) -> Result<serde_json::Value>
         .context("missing SwiftSyntax helper value")
 }
 pub(crate) fn scan(session: &Path, source: &str) -> Result<Vec<Function>> {
+    scan_with_types(session, source, None)
+}
+
+pub(super) fn target_types(session: &Path, sources: &[String]) -> Result<SwiftShadows> {
     Ok(serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"scan", "source":source}),
+        serde_json::json!({"cmd":"types", "source":"", "sources":sources}),
+    )?)?)
+}
+
+pub(super) fn scan_with_types(
+    session: &Path,
+    source: &str,
+    shadows: Option<&SwiftShadows>,
+) -> Result<Vec<Function>> {
+    Ok(serde_json::from_value(call(
+        session,
+        serde_json::json!({"cmd":"scan", "source":source, "shadows":shadows}),
     )?)?)
 }
 pub(crate) type RenderArms = BTreeMap<usize, (u32, Vec<(String, String)>)>;
 
-pub(crate) fn render(session: &Path, source: &str, arms: &RenderArms) -> Result<String> {
+pub(super) fn render(
+    session: &Path,
+    source: &str,
+    arms: &RenderArms,
+    shadows: &SwiftShadows,
+) -> Result<String> {
     let arms: Vec<_> = arms.iter().map(|(key, (site, variants))| serde_json::json!({"key":key,"site":site,"variants":variants})).collect();
     Ok(serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"render", "source":source, "arms":arms}),
+        serde_json::json!({"cmd":"render", "source":source, "arms":arms, "shadows":shadows}),
     )?)?)
 }
 

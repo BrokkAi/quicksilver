@@ -1741,6 +1741,7 @@ mod swift_capture_tests {
             language: crate::lang::Language::Swift,
             go_provenance: None,
             swift_inputs: Some(crate::sitemap::SwiftInputs {
+                shadows: Default::default(),
                 execution_digest: "test".into(),
                 fingerprint: "test".into(),
                 resolution: None,

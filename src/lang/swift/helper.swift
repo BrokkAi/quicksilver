@@ -17,10 +17,16 @@ struct Arm: Codable {
   var site: UInt32
   var variants: [[String]]
 }
+struct ShadowInfo: Codable {
+  var names: [String]
+  var generics: [String: [String]]
+}
 struct Request: Codable {
   var cmd: String
   var source: String
   var arms: [Arm]?
+  var sources: [String]?
+  var shadows: ShadowInfo?
 }
 
 // Inspect the entire file, including signatures, closures, and inactive #if clauses.
@@ -38,12 +44,61 @@ func containsColumn(_ tree: some SyntaxProtocol) -> Bool {
   return finder.found
 }
 
+// File-local declarations may shadow standard library type spellings. Conservatively
+// consider declarations in any scope; generic parameters are tracked per enclosing type.
+let builtinTypeNames: Set<String> = [
+  "Void", "Never", "Optional", "Bool", "Int", "Int8", "Int16", "Int32", "Int64",
+  "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Double", "String",
+]
+
+final class TypeNameFinder: SyntaxVisitor {
+  var names: Set<String> = []
+  var generics: [String: Set<String>] = [:]
+
+  func record(_ name: String, _ clause: GenericParameterClauseSyntax?) {
+    names.insert(name)
+    if let clause {
+      generics[name, default: []].formUnion(clause.parameters.map { $0.name.text })
+    }
+  }
+  override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+    record(node.name.text, node.genericParameterClause)
+    return .visitChildren
+  }
+  override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+    record(node.name.text, node.genericParameterClause)
+    return .visitChildren
+  }
+  override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+    record(node.name.text, node.genericParameterClause)
+    return .visitChildren
+  }
+  override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+    record(node.name.text, node.genericParameterClause)
+    return .visitChildren
+  }
+  override func visit(_ node: ProtocolDeclSyntax) -> SyntaxVisitorContinueKind {
+    names.insert(node.name.text)
+    return .visitChildren
+  }
+  override func visit(_ node: TypeAliasDeclSyntax) -> SyntaxVisitorContinueKind {
+    names.insert(node.name.text)
+    return .visitChildren
+  }
+  override func visit(_ node: AssociatedTypeDeclSyntax) -> SyntaxVisitorContinueKind {
+    names.insert(node.name.text)
+    return .visitChildren
+  }
+}
+
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
+  let typeNames: TypeNameFinder
   var functions: [Function] = []
   var contexts: [[String]] = []
   var bodies: [Int: (CodeBlockSyntax, Bool)] = [:]
-  init(_ source: String) {
+  init(_ source: String, _ typeNames: TypeNameFinder) {
+    self.typeNames = typeNames
     self.lineStarts =
       [0] + source.utf8.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil }
     super.init(viewMode: .sourceAccurate)
@@ -54,17 +109,44 @@ final class Collector: SyntaxVisitor {
     var context: [String] = []
     var parent = node.parent
     var local = false
+    var shadowed = typeNames.names
+    var genericNames: Set<String> = []
+    func addGenerics(_ clause: GenericParameterClauseSyntax?) {
+      if let clause {
+        let names = clause.parameters.map { $0.name.text }
+        shadowed.formUnion(names)
+        genericNames.formUnion(names)
+      }
+    }
+    addGenerics(node.genericParameterClause)
     while let p = parent {
       if p.is(FunctionDeclSyntax.self) || p.is(ClosureExprSyntax.self) || p.is(CodeBlockSyntax.self)
       {
         local = true
       }
-      if let n = p.as(StructDeclSyntax.self) { scopes.append(n.name.text) }
-      if let n = p.as(ClassDeclSyntax.self) { scopes.append(n.name.text) }
-      if let n = p.as(EnumDeclSyntax.self) { scopes.append(n.name.text) }
-      if let n = p.as(ActorDeclSyntax.self) { scopes.append(n.name.text) }
+      if let n = p.as(StructDeclSyntax.self) {
+        scopes.append(n.name.text)
+        addGenerics(n.genericParameterClause)
+      }
+      if let n = p.as(ClassDeclSyntax.self) {
+        scopes.append(n.name.text)
+        addGenerics(n.genericParameterClause)
+      }
+      if let n = p.as(EnumDeclSyntax.self) {
+        scopes.append(n.name.text)
+        addGenerics(n.genericParameterClause)
+      }
+      if let n = p.as(ActorDeclSyntax.self) {
+        scopes.append(n.name.text)
+        addGenerics(n.genericParameterClause)
+      }
       if let n = p.as(ExtensionDeclSyntax.self) {
         scopes.append(n.extendedType.trimmedDescription)
+        if let typeName = n.extendedType.trimmedDescription.split(separator: ".").last {
+          let names = typeNames.generics[String(typeName)] ?? []
+          shadowed.formUnion(names)
+          genericNames.formUnion(names)
+        }
         if let constraints = n.genericWhereClause {
           context.append(
             "extension " + n.extendedType.trimmedDescription + " " + constraints.trimmedDescription)
@@ -89,13 +171,18 @@ final class Collector: SyntaxVisitor {
       + effects + result + constraints
     let name = (scopes.reversed() + [member]).joined(separator: ".")
     let type = node.signature.returnClause?.type.trimmedDescription ?? "Void"
-    let isVoid = type == "Void" || type == "()" || type == "Swift.Void"
+    let isVoid =
+      node.signature.returnClause == nil || type == "()" || type == "Swift.Void"
+      || (type == "Void" && !shadowed.contains("Void"))
+    let builtinType = type.hasPrefix("Swift.") ? String(type.dropFirst(6)) : type
+    let isBuiltin = type.hasPrefix("Swift.") || !shadowed.contains(builtinType)
     let returnType = node.signature.returnClause?.type
     let identifier = returnType?.as(IdentifierTypeSyntax.self)
     let memberType = returnType?.as(MemberTypeSyntax.self)
     let isOptional =
       returnType?.is(OptionalTypeSyntax.self) == true
-      || (identifier?.name.text == "Optional" && identifier?.genericArgumentClause != nil)
+      || (identifier?.name.text == "Optional" && identifier?.genericArgumentClause != nil
+        && !shadowed.contains("Optional"))
       || (memberType?.baseType.trimmedDescription == "Swift" && memberType?.name.text == "Optional"
         && memberType?.genericArgumentClause != nil)
     var replacements: [String] = []
@@ -115,20 +202,24 @@ final class Collector: SyntaxVisitor {
       reason = "unsupported function modifier"
     } else if node.signature.effectSpecifiers?.trimmedDescription.contains("rethrows") == true {
       reason = "rethrows"
+    } else if node.signature.returnClause != nil && type == "Void"
+      && shadowed.contains("Void") && !genericNames.contains("Void")
+    {
+      reason = "ambiguous shadowed Void return type"
     } else if isVoid {
       replacements = ["{ return }"]
-    } else if type == "Bool" || type == "Swift.Bool" {
+    } else if isBuiltin && builtinType == "Bool" {
       replacements = ["{ return true }", "{ return false }"]
     } else if [
       "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
       "Float", "Double",
-    ].contains(type) {
+    ].contains(builtinType) && isBuiltin {
       replacements = ["{ return 0 }", "{ return 1 }"]
-    } else if type == "String" || type == "Swift.String" {
+    } else if isBuiltin && builtinType == "String" {
       replacements = ["{ return \"\" }"]
     } else if isOptional {
       replacements = ["{ return nil }"]
-    } else if type == "Never" || type == "Swift.Never" {
+    } else if isBuiltin && builtinType == "Never" {
       reason = "non-returning function"
     } else if type.hasPrefix("some ") {
       reason = "opaque return type: \(type)"
@@ -221,8 +312,10 @@ func addReturn(_ body: String, _ isVoid: Bool) -> String {
   return String(decoding: bytes, as: UTF8.self)
 }
 func runtime(_ arms: [Arm]) -> String {
-  let sites = arms.map { "    nonisolated static let site_\($0.key): Void = record(\($0.site))" }
-    .joined(separator: "\n")
+  let sites = arms.map {
+    "    nonisolated static let site_\($0.key): Swift.Void = record(\($0.site))"
+  }
+  .joined(separator: "\n")
   return """
 
     #if canImport(Darwin)
@@ -242,18 +335,18 @@ func runtime(_ arms: [Arm]) -> String {
     #endif
     private enum __QuicksilverRuntime {
     \(sites)
-        nonisolated static func record(_ id: UInt32) {
+        nonisolated static func record(_ id: Swift.UInt32) {
             guard let path = getenv("QS_RECORD_SITES") else { return }
             let fd = open(path, O_WRONLY | O_APPEND)
             guard fd >= 0 else { fatalError("quicksilver: cannot open site record file") }
-            let line = String(id) + "\\n"
+            let line = Swift.String(id) + "\\n"
             let written = line.withCString { ptr in write(fd, ptr, line.utf8.count) }
             guard written == line.utf8.count else { fatalError("quicksilver: cannot write site record") }
             guard close(fd) == 0 else { fatalError("quicksilver: cannot close site record file") }
         }
-        nonisolated static func active(_ arm: String) -> Bool {
+        nonisolated static func active(_ arm: Swift.String) -> Swift.Bool {
             guard let value = getenv("QS_MUTANT") else { return false }
-            return String(cString: value) == arm
+            return Swift.String(cString: value) == arm
         }
     }
     """
@@ -272,8 +365,27 @@ func swiftLiteral(_ value: String) -> String {
 }
 
 func run(_ request: Request) throws -> Any {
+  let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
+  if request.cmd == "types" {
+    for source in request.sources ?? [] { typeNames.walk(Parser.parse(source: source)) }
+    let names = typeNames.names.intersection(builtinTypeNames).sorted()
+    var generics: [String: [String]] = [:]
+    for (name, params) in typeNames.generics {
+      let relevant = params.intersection(builtinTypeNames).sorted()
+      if !relevant.isEmpty { generics[name] = relevant }
+    }
+    let info = ShadowInfo(names: names, generics: generics)
+    return try JSONSerialization.jsonObject(with: JSONEncoder().encode(info))
+  }
   let tree = Parser.parse(source: request.source)
-  let visitor = Collector(request.source)
+  if let shadows = request.shadows {
+    typeNames.names.formUnion(shadows.names)
+    for (name, params) in shadows.generics {
+      typeNames.generics[name, default: []].formUnion(params)
+    }
+  }
+  typeNames.walk(tree)
+  let visitor = Collector(request.source, typeNames)
   visitor.walk(tree)
   let hasColumn = containsColumn(tree)
   if request.cmd == "scan" {

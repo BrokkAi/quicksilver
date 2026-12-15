@@ -69,6 +69,13 @@ pub(super) fn artifact(src: &Path, root: &Path, hash: &mut Sha256, depth: usize)
     } else if resolved.is_file() {
         hash.update(b"file\0");
         let mut file = std::fs::File::open(&resolved)?;
+        // SwiftPM artifact bundles can supply executable tools. The same
+        // bytes without execute permission are not the same build input.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hash.update((file.metadata()?.permissions().mode() & 0o111).to_le_bytes());
+        }
         let mut file_hash = Sha256::new();
         let mut buf = [0u8; 65536];
         loop {
@@ -518,6 +525,28 @@ mod tests {
         let siblings = digest()?;
         std::fs::rename(root.join("B"), root.join("A/B"))?;
         assert_ne!(siblings, digest()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_digest_tracks_executable_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let tool = root.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\n")?;
+        let digest = |mode| -> Result<_> {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode))?;
+            let mut hash = Sha256::new();
+            artifact(&root, &root, &mut hash, 0)?;
+            Ok(hash.finalize())
+        };
+        let plain = digest(0o644)?;
+        let executable = digest(0o755)?;
+        assert_ne!(plain, executable);
+        assert_ne!(executable, digest(0o744)?);
+        assert_eq!(plain, digest(0o644)?);
         Ok(())
     }
 

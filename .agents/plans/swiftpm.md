@@ -21,6 +21,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:05Z) Checked pinned SwiftPM dependencies, staged resources, source locations, custom targets, configured toolchain selection and simulated Linux process handling.
 - [x] (2026-12-15 04:16Z) Validated the controlled Swift environment, timeout changes, explicit source columns and partially tracked frameworks.
 - [x] (2026-12-15 04:22Z) Verified slow baseline timing, directory boundaries, untracked worker inputs and Linux XCTest diagnostics in library tests.
+- [x] (2026-12-15 04:33Z) Verified function, enclosing type and cross-file generic shadows, plus changes to executable permissions on local Swift artifacts.
 
 ## Surprises & Discoveries
 
@@ -101,7 +102,7 @@ Repeat map on a clean commit and build after editing a function in the user's ch
 
 The following summaries are from the first complete smoke runs and checks. For the Go environment test on this host use a temporary Go installation on PATH and TMPDIR=/private/tmp. The camera tests depend on an optional external data set.
 
-    cargo test --locked --lib       265 passed, 2 ignored
+    cargo test --locked --lib       266 passed, 2 ignored
     cargo test --locked --test swift       1 passed
     AutocullAppleKit       92 sites, 23 tests, 2 skipped
     AutocullUI             33 sites, 13 tests
@@ -138,3 +139,5 @@ Updated 2026-12-15 to record dependency pinning and the second review checks.
 Updated 2026-12-15 after the design check-in. The Swift CLI fixture confirmed that the manifest and tests received configured variables while unrelated inherited variables stayed out. Changing the timeout floor invalidated saved results. An edited test retry rejected a modified Package.resolved. A separate local xcframework fixture failed before the fix because libNative.a was ignored. After the fix its staged library had the same SHA-256 as the source, and the test caught the mutation.
 
 Updated 2026-12-15 after review of saved worker inputs and baseline timing. Include untracked fixtures in the receipt, count directory children in the artifact hash and retain the maximum observed wall time and CPU time independently. Verify Linux XCTest diagnostics with example output on macOS.
+
+Updated 2026-12-15 to treat execute permissions as part of the shared file hash. A generic type parameter can have the same name as a standard Swift type. In that scope, replacing a generic return value with an integer or Boolean literal could break the entire instrumented build.

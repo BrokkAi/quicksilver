@@ -20,6 +20,14 @@ public struct Store {
     }
 }
 
+public func identity<Int>(_ value: Int) -> Int { value }
+
+public struct GenericBox<Bool> {
+    private let item: Bool
+    public init(_ item: Bool) { self.item = item }
+    public func unwrap() -> Bool { item }
+}
+
 public func sourceLine() -> Int { return #line }
 
 public func platformFlag() -> Bool {
@@ -175,6 +183,11 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
     write(&root, "nested/target/Column.swift", COLUMN_SOURCE);
     write(
         &root,
+        "nested/target/GenericExtension.swift",
+        "public extension GenericBox { func extendedValue() -> Bool { unwrap() } }\n",
+    );
+    write(
+        &root,
         "nested/Tests/FixtureTests/FixtureTests.swift",
         &r#"import XCTest
 import Testing
@@ -186,6 +199,9 @@ final class FixtureTests: XCTestCase {
         let result = try await Store().flag()
         XCTAssertTrue(result)
         _ = platformFlag()
+        XCTAssertEqual(identity(7), 7)
+        XCTAssertTrue(GenericBox(true).unwrap())
+        XCTAssertTrue(GenericBox(true).extendedValue())
         XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
         XCTAssertEqual(sourceColumn(), __SOURCE_COLUMN__)
         XCTAssertNil(ProcessInfo.processInfo.environment["FIXTURE_INHERITED"])
@@ -310,6 +326,12 @@ final class FixtureTests: XCTestCase {
     assert!(
         !list.contains("sourceColumn()") && !list.contains("excludedValue()"),
         "{list}"
+    );
+    assert!(
+        !list.contains("identity<")
+            && !list.contains("GenericBox.unwrap()")
+            && !list.contains("GenericBox.extendedValue()"),
+        "generic shadowed types must not get literal replacements: {list}"
     );
     let platform_ids: std::collections::BTreeSet<_> = list
         .lines()

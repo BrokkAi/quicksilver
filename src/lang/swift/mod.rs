@@ -103,17 +103,28 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     let mut dropped = Vec::new();
     let mut mutants = Vec::new();
     let mut seeds = Vec::new();
+    let mut shadows = BTreeMap::new();
     for (target, sources) in &package.sources {
         if !cfg.packages.is_empty() && !cfg.packages.contains(target) {
             continue;
         }
-        for path in sources {
+        // An extension can use a generic parameter declared in another
+        // source file, even when --file selects only the extension.
+        let contents = sources
+            .iter()
+            .map(|path| {
+                Ok(std::fs::read_to_string(worktree::checked_source_path(
+                    &worker, path,
+                )?)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let types = syntax::target_types(&paths.session, &contents)?;
+        for (path, source) in sources.iter().zip(contents) {
             if globs.as_ref().is_some_and(|g| !g.is_match(path)) {
                 continue;
             }
-            let source = std::fs::read_to_string(worktree::checked_source_path(&worker, path)?)?;
-            let functions =
-                syntax::scan(&paths.session, &source).with_context(|| format!("scan {path}"))?;
+            let functions = syntax::scan_with_types(&paths.session, &source, Some(&types))
+                .with_context(|| format!("scan {path}"))?;
             if let Some(reason) = functions
                 .first()
                 .and_then(|f| f.dropped.as_deref())
@@ -166,6 +177,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 });
             }
         }
+        shadows.insert(target.clone(), types);
     }
     for (site, (id, salt)) in sites
         .iter_mut()
@@ -177,6 +189,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     let map = SiteMap {
         language: Language::Swift,
         swift_inputs: Some(sitemap::SwiftInputs {
+            shadows,
             execution_digest: execution_digest(cfg)?,
             fingerprint: package.fingerprint,
             resolution: package.resolution.map(String::from_utf8).transpose()?,
@@ -267,19 +280,27 @@ pub(crate) fn compile(
     for site in &map.sites {
         let variants = by_site.remove(&site.site_id).unwrap_or_default();
         files
-            .entry(&site.path)
+            .entry((&site.package, &site.path))
             .or_default()
             .insert(site.body_start_byte, (site.site_id, variants));
     }
     ensure!(by_site.is_empty(), "unknown Swift mutation site");
-    for (path, edits) in files {
+    let inputs = map
+        .swift_inputs
+        .as_ref()
+        .context("missing Swift map inputs")?;
+    for ((target, path), edits) in files {
         let file = worktree::checked_source_path(worker, path)?;
         let source = std::fs::read_to_string(&file)?;
         ensure!(
             map.files.get(path) == Some(&crate::util::sha256_bytes(source.as_bytes())),
             "Swift source changed before instrumentation: {path}"
         );
-        let rendered = syntax::render(&cfg.paths().session, &source, &edits)
+        let shadows = inputs
+            .shadows
+            .get(target)
+            .context("missing Swift target type information")?;
+        let rendered = syntax::render(&cfg.paths().session, &source, &edits, shadows)
             .with_context(|| format!("instrument {path}"))?;
         std::fs::write(file, rendered)?;
     }

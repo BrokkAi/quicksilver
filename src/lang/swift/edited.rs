@@ -180,14 +180,6 @@ fn swift_worker_diff_hash(worker: &Path) -> Result<String> {
         }
         hash.update((raw.len() as u64).to_le_bytes());
         hash.update(raw);
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111
-        };
-        #[cfg(not(unix))]
-        let mode = 0u32;
-        hash.update(mode.to_le_bytes());
         if metadata.file_type().is_symlink() {
             hash.update(b"link\0");
             let target = std::fs::read_link(&path)?;
