@@ -554,17 +554,7 @@ pub fn run_swift_exact_with_env(
         .stderr(Stdio::piped());
     let _sandbox = sandbox(&mut cmd)?;
     if let Some(sandbox) = _sandbox.as_ref() {
-        if !extra_env
-            .iter()
-            .any(|(k, _)| k == "CLANG_MODULE_CACHE_PATH")
-            && !crate::sandbox::current()
-                .is_some_and(|settings| settings.sets("CLANG_MODULE_CACHE_PATH"))
-        {
-            cmd.env(
-                "CLANG_MODULE_CACHE_PATH",
-                sandbox.dir().join("tmp").join("clang-cache"),
-            );
-        }
+        set_swift_cache_default(&mut cmd, sandbox.dir(), extra_env);
     }
     for (key, value) in extra_env {
         cmd.env(key, value);
@@ -575,6 +565,17 @@ pub fn run_swift_exact_with_env(
         cmd.process_group(0);
     }
     run_swift_command(&mut cmd, test_name, timeout)
+}
+
+#[cfg(unix)]
+fn set_swift_cache_default(cmd: &mut Command, sandbox: &Path, extra_env: &[(String, String)]) {
+    let key = "CLANG_MODULE_CACHE_PATH";
+    let configured = cmd
+        .get_envs()
+        .any(|(name, value)| name == key && value.is_some());
+    if !configured && !extra_env.iter().any(|(name, _)| name == key) {
+        cmd.env(key, sandbox.join("tmp").join("clang-cache"));
+    }
 }
 
 #[cfg(unix)]
@@ -620,6 +621,7 @@ fn run_swift_command(
     output.push('\n');
     output.push_str(&String::from_utf8_lossy(&err));
     let result = match wait {
+        _ if evidence.fault => RunStatus::HarnessFault,
         WaitResult::Timeout => RunStatus::Timeout,
         WaitResult::Exited(exit) => evidence.classify(exit),
     };
@@ -1954,16 +1956,65 @@ mod swift_result_tests {
     }
 
     #[test]
-    fn swift_pipes_keep_timeout_precedence_under_two_stream_flood() {
+    fn swift_pipes_preserve_faults_and_timeouts_under_two_stream_flood() {
         let (status, elapsed, _, _) = run_script(
             "printf '__qs_rt_fatal:early' >&2; while :; do printf 'stdoutxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; printf 'stderrxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; done",
             Duration::from_millis(200),
         );
-        assert_eq!(status, RunStatus::Timeout);
+        assert_eq!(status, RunStatus::HarnessFault);
         assert!(
             elapsed < Duration::from_secs(5),
             "flood prevented timeout cleanup"
         );
+        let (status, _, _, _) = run_script(
+            "while :; do printf 'stdoutxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; printf 'stderrxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; done",
+            Duration::from_millis(200),
+        );
+        assert_eq!(status, RunStatus::Timeout);
+        let (status, _, _, _) = run_script(
+            "printf \"Test Case '\"; head -c 70000 /dev/zero; while :; do printf x; done",
+            Duration::from_secs(1),
+        );
+        assert_eq!(status, RunStatus::HarnessFault);
+    }
+
+    #[test]
+    fn swift_cache_default_respects_build_test_and_extra_environment() {
+        let key = "CLANG_MODULE_CACHE_PATH";
+        let sandbox = Path::new("/tmp/swift-cache-sandbox");
+        let configured = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .unwrap()
+                .to_os_string()
+        };
+        let mut cmd = Command::new("swift");
+        cmd.env_clear();
+        set_swift_cache_default(&mut cmd, sandbox, &[]);
+        assert_eq!(configured(&cmd), sandbox.join("tmp/clang-cache"));
+
+        let mut cmd = Command::new("swift");
+        cmd.env_clear().env(key, "/build/cache");
+        set_swift_cache_default(&mut cmd, sandbox, &[]);
+        assert_eq!(configured(&cmd), "/build/cache");
+        cmd.env(key, "/test/cache");
+        set_swift_cache_default(&mut cmd, sandbox, &[]);
+        assert_eq!(configured(&cmd), "/test/cache");
+
+        let mut cmd = Command::new("swift");
+        cmd.env_clear().env(key, "/build/cache");
+        let extra = vec![(key.to_string(), "/extra/cache".to_string())];
+        set_swift_cache_default(&mut cmd, sandbox, &extra);
+        cmd.envs(extra.iter().map(|(key, value)| (key, value)));
+        assert_eq!(configured(&cmd), "/extra/cache");
+
+        let mut cmd = Command::new("swift");
+        cmd.env_clear();
+        set_swift_cache_default(&mut cmd, sandbox, &extra);
+        assert!(!cmd.get_envs().any(|(name, _)| name == key));
+        cmd.envs(extra.iter().map(|(key, value)| (key, value)));
+        assert_eq!(configured(&cmd), "/extra/cache");
     }
     #[test]
     fn streaming_swift_evidence_handles_large_output_and_early_records() {

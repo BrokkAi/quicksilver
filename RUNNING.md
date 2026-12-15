@@ -111,6 +111,16 @@ extensions of type aliases. A type declaration named `Swift` or sharing
 the host's system module name (`Darwin` or `Glibc`) can prevent
 instrumentation of the target because the recorder uses those modules
 by name. SwiftSyntax cannot resolve types imported from other modules.
+
+Swift can infer a result builder for a method that implements a protocol
+requirement. Adding an explicit return can silently disable that builder.
+Quicksilver skips methods declared directly in a type or extension with
+an inheritance clause unless it finds an explicit return in the method
+outside conditional compilation. This also excludes some ordinary methods,
+including methods on types that only conform to marker protocols. Check
+`dropped` for these exclusions. A method in a separate extension without
+an inheritance clause remains eligible.
+
 When rewriting implicit returns, Quicksilver treats direct calls to
 `fatalError` and `preconditionFailure` as terminating the function.
 Custom overloads that return a value and other calls that return `Never`

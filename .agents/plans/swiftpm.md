@@ -30,6 +30,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 14:17Z) Verified process-group cleanup and staged framework changes in 278 active library tests. Formatting and Clippy passed.
 - [x] (2026-12-15 14:31Z) Exercised the shared reader and permission checks with 284 active library tests, both Swift integrations, the verbose XCTest and targeted Autocull runs. The four Go integration suites had 100 passes and three failures on this host.
 - [x] (2026-12-15 14:41Z) Verified an ad hoc signed framework after staging and tested manifest library conflicts with sandboxing on and off. All 290 active library tests, formatting and Clippy passed.
+- [x] (2026-12-15 14:51Z) Checked builder inference, timeout precedence and Clang cache overrides. All 292 active library tests, formatting and Clippy passed.
 
 ## Surprises & Discoveries
 
@@ -72,6 +73,10 @@ On 2026-12-15 a further timeout check identified helpers in the test runner's pr
 On 2026-12-15 the user chose to share nonblocking Unix pipe reads and bounded diagnostic tails with Go. Keep each language's output parser, deadline handling and cleanup separate. A green XCTest produced 3,277,531 bytes of scratch output before the previous scanner ran. Read each stream while the test runs and drain the bytes pending at SwiftPM exit, without waiting for a descendant to close the pipe. Use the Swift package artifact hash for staged runtime files so both checks include execute permissions.
 
 On 2026-12-15 Codex extended the shared toolchain policy to SwiftPM's manifest library, binary directory and platform path overrides. The current driver still recognizes older names for its manifest and executable paths. Preserve internal relative symlinks when copying versioned frameworks so staging leaves the original bundle layout intact. A link to the entire ignored artifact still refers to an input snapshot taken from the original repository.
+
+On 2026-12-15 Codex made recorder faults and ambiguous output take precedence over Swift test timeouts. A stalled runner can outlive a recorder failure, so a timeout alone cannot establish that the mutant caused the failure. Apply the private Clang cache default only when the effective Swift command and per-attempt overrides leave the cache unspecified.
+
+On 2026-12-15 Codex chose to drop possible inferred result builder witnesses at the syntax scan shared by mapping and capture. Swift 6.4 inferred the builder for a witness declared directly with a conformance on a type or extension. Moving the conformance into a separate extension, even in the same file, removed the inference. Restrict this check to the nearest declaration and keep methods with an explicit return outside conditional compilation. Imported requirements cannot be resolved by SwiftSyntax, so this also excludes ordinary methods in some conforming types.
 
 ## Outcomes & Retrospective
 
@@ -186,3 +191,5 @@ Updated 2026-12-15 after the fourth design check-in. The same 3,276,800-byte XCT
 On Apple Silicon, all three Go integration failures reproduced at the same lines in a pristine archive of upstream d43e71e. The mixed-language fixture needs mbx for its Rust step. Two Go fixtures expect GOAMD64 to change on ARM64 or use macos in place of Go's darwin platform name. All 46 go_spike tests and all 13 go_campaign tests passed.
 
 Updated 2026-12-15 with a versioned macOS framework inside an ignored xcframework. The earlier staging code replaced five links with copies, and strict signature verification reported an ambiguous bundle format. The revised staging code preserved all five links. The original and staged bundles passed codesign --verify --strict. The CLI completed list, map, build and test and XCTest caught an edited return value. Both SwiftPM manifest-library overrides failed early when set only for tests.
+
+Updated 2026-12-15 after measuring the builder exclusion on the same Autocull revision. The AppleKit list fell from 84 to 81 and the UI list from 39 to 23. The exclusion costs ordinary methods such as GroupDrag.matches and GroupFilter.includes. The keyboard event handler, reviewKey, FinishConfirmationGate.permits and ImagePrefetchStore.setEpoch and setVisible remain eligible. A regression fixture uses a builder that adds ten to the sum of the expressions. Both the single-expression and two-expression witnesses must return 13.

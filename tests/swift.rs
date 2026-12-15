@@ -32,6 +32,15 @@ public struct GenericBox<Bool> {
     public func unwrap() -> Bool { item }
 }
 
+@resultBuilder struct SumBuilder {
+    static func buildBlock(_ args: Int...) -> Int { args.reduce(10, +) }
+}
+protocol BuilderProtocol {
+    @SumBuilder func builderMulti() -> Int
+    @SumBuilder func builderSingle() -> Int
+}
+struct BuilderWitness {}
+
 struct Outer<Int> {
     struct Inner { let value: Int }
 }
@@ -201,6 +210,11 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
     );
     write(
         &root,
+        "nested/target/BuilderConformance.swift",
+        "extension BuilderWitness: BuilderProtocol {\n    func builderMulti() -> Int { 1; 2 }\n    func builderSingle() -> Int { 3 }\n}\n",
+    );
+    write(
+        &root,
         "nested/Tests/FixtureTests/FixtureTests.swift",
         &r#"import XCTest
 import Testing
@@ -219,6 +233,8 @@ final class FixtureTests: XCTestCase {
         XCTAssertTrue(GenericBox(true).unwrap())
         XCTAssertTrue(GenericBox(true).extendedValue())
         XCTAssertEqual(Outer<Swift.Int>.Inner(value: 7).nestedValue(), 7)
+        XCTAssertEqual(BuilderWitness().builderMulti(), 13)
+        XCTAssertEqual(BuilderWitness().builderSingle(), 13)
         XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
         XCTAssertEqual(sourceColumn(), __SOURCE_COLUMN__)
         XCTAssertEqual(relocatedValue(), 7)

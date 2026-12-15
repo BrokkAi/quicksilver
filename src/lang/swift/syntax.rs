@@ -303,4 +303,98 @@ exit 1
             "Swift.Int resolves to the nested user type, not the Swift module"
         );
     }
+    #[test]
+    fn implicit_builder_witnesses_are_dropped_and_rescanned() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let source = r#"
+protocol BuilderProtocol {}
+struct Candidate: BuilderProtocol {
+    func single() -> Int { 1 }
+    func multiple() -> Int { 1; 2 }
+    func voidMethod() { print("x") }
+    func conditional() -> Int {
+        #if DEBUG
+        return 1
+        #else
+        return 2
+        #endif
+    }
+    func closure() -> Int { let f = { return 1 }; f() }
+    func innerDecl() -> Int { func f() -> Int { return 1 }; f() }
+    func explicit(_ x: Bool) -> Int { if x { return 1 }; return 2 }
+    @MainActorCustomBuilder func fakeAttribute() -> Int { return 1 }
+    @available(*, deprecated) func allowedAttribute() -> Int { return 1 }
+    struct Nested { func ordinary() -> Int { 1 } }
+}
+struct Plain {
+    func ordinary() -> Int { 1 }
+    struct NestedWitness: BuilderProtocol { func nested() -> Int { 1 } }
+}
+extension Plain { func separate() -> Int { 2 } }
+extension Plain: BuilderProtocol { func witness() -> Int { 3 } }
+func free() -> Int { 4 }
+"#;
+        let functions = scan(session.path(), source).unwrap();
+        let get = |name: &str| {
+            functions
+                .iter()
+                .find(|function| function.name.contains(name))
+                .unwrap_or_else(|| panic!("missing {name}: {functions:?}"))
+        };
+        for name in [
+            ".single(",
+            ".multiple(",
+            ".voidMethod(",
+            ".conditional(",
+            ".closure(",
+            ".innerDecl(",
+            ".witness(",
+            ".nested(",
+        ] {
+            let function = get(name);
+            assert_eq!(
+                function.dropped.as_deref(),
+                Some("potential implicit result builder witness"),
+                "{}",
+                function.name
+            );
+            assert!(function.replacements.is_empty());
+        }
+        for name in [
+            ".explicit(",
+            ".allowedAttribute(",
+            "Candidate.Nested.ordinary(",
+            "Plain.ordinary(",
+            ".separate(",
+            "free(",
+        ] {
+            assert!(get(name).dropped.is_none(), "{}", get(name).name);
+        }
+        assert_eq!(
+            get(".fakeAttribute(").dropped.as_deref(),
+            Some("unsupported function attribute")
+        );
+
+        // Capturing an edit which removes the only explicit return must rescan as unsafe.
+        let edited = source.replace(
+            "func explicit(_ x: Bool) -> Int { if x { return 1 }; return 2 }",
+            "func explicit(_ x: Bool) -> Int { 2 }",
+        );
+        let edited_functions = scan(session.path(), &edited).unwrap();
+        let edited_function = edited_functions
+            .iter()
+            .find(|f| f.name.contains(".explicit("))
+            .unwrap();
+        assert_eq!(
+            edited_function.dropped.as_deref(),
+            Some("potential implicit result builder witness")
+        );
+    }
 }

@@ -147,6 +147,7 @@ final class Collector: SyntaxVisitor {
     var context: [String] = []
     var parent = node.parent
     var local = false
+    var nearestHasInheritance: Bool?
     var shadowed = typeNames.names
     var genericNames: Set<String> = []
     var throughAlias = false
@@ -164,22 +165,27 @@ final class Collector: SyntaxVisitor {
         local = true
       }
       if let n = p.as(StructDeclSyntax.self) {
+        if nearestHasInheritance == nil { nearestHasInheritance = n.inheritanceClause != nil }
         scopes.append(n.name.text)
         addGenerics(n.genericParameterClause)
       }
       if let n = p.as(ClassDeclSyntax.self) {
+        if nearestHasInheritance == nil { nearestHasInheritance = n.inheritanceClause != nil }
         scopes.append(n.name.text)
         addGenerics(n.genericParameterClause)
       }
       if let n = p.as(EnumDeclSyntax.self) {
+        if nearestHasInheritance == nil { nearestHasInheritance = n.inheritanceClause != nil }
         scopes.append(n.name.text)
         addGenerics(n.genericParameterClause)
       }
       if let n = p.as(ActorDeclSyntax.self) {
+        if nearestHasInheritance == nil { nearestHasInheritance = n.inheritanceClause != nil }
         scopes.append(n.name.text)
         addGenerics(n.genericParameterClause)
       }
       if let n = p.as(ExtensionDeclSyntax.self) {
+        if nearestHasInheritance == nil { nearestHasInheritance = n.inheritanceClause != nil }
         scopes.append(n.extendedType.trimmedDescription)
         for typeName in typePathComponents(n.extendedType) {
           let names = typeNames.generics[typeName] ?? []
@@ -200,6 +206,12 @@ final class Collector: SyntaxVisitor {
           clause.poundKeyword.text + (clause.condition.map { " " + $0.trimmedDescription } ?? ""))
       }
       parent = p.parent
+    }
+    var hasDefiniteReturn = false
+    if nearestHasInheritance == true {
+      let returnFinder = BranchExitFinder(traverseConfig: false)
+      returnFinder.walk(body)
+      hasDefiniteReturn = returnFinder.found
     }
     let labels = node.signature.parameterClause.parameters.map {
       $0.firstName.text + ": " + $0.type.trimmedDescription
@@ -246,11 +258,13 @@ final class Collector: SyntaxVisitor {
       reason = "local function"
     } else if !node.attributes.isEmpty
       && node.attributes.contains(where: {
-        !$0.trimmedDescription.hasPrefix("@MainActor")
-          && !$0.trimmedDescription.hasPrefix("@available")
+        guard let attribute = $0.as(AttributeSyntax.self) else { return true }
+        return !["MainActor", "available"].contains(attribute.attributeName.trimmedDescription)
       })
     {
       reason = "unsupported function attribute"
+    } else if nearestHasInheritance == true && !hasDefiniteReturn {
+      reason = "potential implicit result builder witness"
     } else if node.modifiers.contains(where: {
       ["distributed"].contains($0.name.text)
     }) {
@@ -314,11 +328,17 @@ final class Collector: SyntaxVisitor {
 }
 // Returns nested in closures and declarations belong to another scope.
 final class BranchExitFinder: SyntaxAnyVisitor {
+  let traverseConfig: Bool
   var found = false
+
+  init(traverseConfig: Bool) {
+    self.traverseConfig = traverseConfig
+    super.init(viewMode: .sourceAccurate)
+  }
 
   override func visitAny(_ node: Syntax) -> SyntaxVisitorContinueKind {
     if node.is(ClosureExprSyntax.self)
-      || (node.is(DeclSyntax.self) && !node.is(IfConfigDeclSyntax.self))
+      || (node.is(DeclSyntax.self) && !(traverseConfig && node.is(IfConfigDeclSyntax.self)))
     {
       return .skipChildren
     }
@@ -361,7 +381,7 @@ func returnOffsets(_ items: CodeBlockItemListSyntax) -> [Int] {
     if name == "fatalError" || name == "preconditionFailure" { return [] }
   }
   if expr.is(IfExprSyntax.self) || expr.is(SwitchExprSyntax.self) {
-    let finder = BranchExitFinder(viewMode: .sourceAccurate)
+    let finder = BranchExitFinder(traverseConfig: true)
     finder.walk(expr)
     if finder.found { return [] }
   }
