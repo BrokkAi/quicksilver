@@ -514,17 +514,23 @@ pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
     let mut settings = Settings::new(parent, cfg.test_env.clone(), &RealDirs::from_env())?;
     configure_go(&mut settings, cfg)?;
     if cfg.language == crate::lang::Language::Swift {
-        settings.fixed.clear();
-        settings.copies.clear();
-        settings.swift_fixed = cfg
-            .build_env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        configure_swift(&mut settings, &cfg.build_env);
     }
     settings.record = Some(records.join(std::process::id().to_string()));
     *SETTINGS.write().unwrap() = Some(Arc::new(settings));
     Ok(())
+}
+
+fn configure_swift(settings: &mut Settings, build_env: &BTreeMap<String, String>) {
+    // The matching test PATH was validated above. Swift commands already use
+    // the normalized build PATH; do not replay its relative spelling.
+    settings.test_env.remove("PATH");
+    settings.fixed.clear();
+    settings.copies.clear();
+    settings.swift_fixed = build_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 }
 
 fn configure_go(settings: &mut Settings, cfg: &Config) -> Result<()> {
@@ -1188,6 +1194,49 @@ mod tests {
                 error.contains("PATH") && error.contains("[build-env]"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn swift_matching_test_path_does_not_replace_normalized_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        for sandbox in [true, false] {
+            let test_env = [
+                ("PATH".into(), "bin".into()),
+                ("APP_SETTING".into(), "kept".into()),
+            ]
+            .into_iter()
+            .collect();
+            let mut settings = Settings::new(
+                sandbox.then(|| tmp.path().join("sandbox")),
+                test_env,
+                &RealDirs::default(),
+            )
+            .unwrap();
+            configure_swift(
+                &mut settings,
+                &[("PATH".into(), "bin".into())].into_iter().collect(),
+            );
+            let settings = Arc::new(settings);
+            let mut command = Command::new("/bin/true");
+            command.env_clear().env("PATH", "/invocation/bin");
+            let guard = settings.prepare(&mut command).unwrap();
+            let vars: BTreeMap<_, _> = command
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+                .collect();
+            assert_eq!(
+                vars.get(std::ffi::OsStr::new("PATH")).unwrap().as_deref(),
+                Some(std::ffi::OsStr::new("/invocation/bin"))
+            );
+            assert_eq!(
+                vars.get(std::ffi::OsStr::new("APP_SETTING"))
+                    .unwrap()
+                    .as_deref(),
+                Some(std::ffi::OsStr::new("kept"))
+            );
+            drop(guard);
+            settings.finish();
         }
     }
 

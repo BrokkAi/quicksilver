@@ -141,8 +141,10 @@ variables, including `PATH`, `HOME`, `TMPDIR`, `DEVELOPER_DIR`, `SDKROOT` and
 Set other inputs in the selected package's `quicksilver.toml`. SwiftPM
 launches the tests, so builds and tests share one toolchain. Set `PATH`,
 `DEVELOPER_DIR`, `SDKROOT` and other toolchain selectors in `[build-env]`.
-Quicksilver rejects conflicting values in `[test-env]`. If a test needs an
-extra executable, include its directory in the build's `PATH` too.
+Quicksilver rejects conflicting values in `[test-env]`. Relative entries in
+`PATH` resolve from the directory where you launch Quicksilver, including
+when SwiftPM runs inside a worktree. If a test needs an extra executable,
+include its directory in the build's `PATH` too.
 
 Use `[test-env]` for test-specific settings. For example, a package with
 optional camera fixtures can enable them with this setting.

@@ -216,7 +216,7 @@ fn ignored_entries(original: &Path, requested: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn swift(package: &Path, verb: &str, pinned: bool) -> Result<Value> {
-    let mut cmd = super::environment::current().command("swift");
+    let mut cmd = super::environment::current()?.command("swift");
     cmd.current_dir(package)
         .args(["package", "--package-path"])
         .arg(package)
@@ -322,7 +322,7 @@ pub(crate) fn prepare(
         }
     }
     let mut hash = Sha256::new();
-    let env = super::environment::current();
+    let env = super::environment::current()?;
     hash.update(output(env.command("swift").arg("--version"))?);
     let target_info = output(env.command("swift").arg("-print-target-info"))?;
     let target_json: Value =

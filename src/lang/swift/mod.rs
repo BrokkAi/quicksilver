@@ -35,7 +35,7 @@ fn execution_digest(cfg: &Config) -> Result<String> {
         // Bump when changes to test execution or result interpretation
         // invalidate recorded coverage or verdicts from earlier runners.
         "swift-runner-v1",
-        environment::current().digest(),
+        environment::current()?.digest(),
         &cfg.test_env,
         &cfg.skip_tests,
         cfg.sandbox,

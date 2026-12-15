@@ -128,7 +128,7 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     Ok(target)
 }
 fn call(session: &Path, request: serde_json::Value) -> Result<serde_json::Value> {
-    let env = environment::current();
+    let env = environment::current()?;
     let mut child = env
         .command(helper(session, &env)?)
         .stdin(Stdio::piped())

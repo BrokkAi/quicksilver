@@ -3,7 +3,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 // Inherited compiler and toolchain inputs are also protected from a
@@ -85,6 +87,31 @@ impl Environment {
         command
     }
 
+    fn normalize_path(&mut self, cwd: &Path) -> anyhow::Result<()> {
+        if let Some(path) = self.values.get_mut(OsStr::new("PATH")) {
+            let entries = std::env::split_paths(path.as_os_str()).map(|entry| {
+                if entry.is_absolute() {
+                    entry
+                } else {
+                    cwd.join(entry)
+                }
+            });
+            *path = std::env::join_paths(entries).map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot normalize Swift PATH relative to {}: {e}",
+                    cwd.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn has_relative_path(&self) -> bool {
+        self.values.get(OsStr::new("PATH")).is_some_and(|path| {
+            std::env::split_paths(path.as_os_str()).any(|entry| !entry.is_absolute())
+        })
+    }
+
     fn validate_test_env(&self, test_env: &BTreeMap<String, String>) -> anyhow::Result<()> {
         for (key, value) in test_env {
             if is_toolchain_selector(key)
@@ -121,7 +148,7 @@ pub(crate) fn validate_test_env(
     Environment::from_values(std::env::vars_os(), overrides).validate_test_env(test_env)
 }
 
-pub(crate) fn current() -> Environment {
+pub(crate) fn current() -> anyhow::Result<Environment> {
     let overrides = crate::sandbox::current()
         .map(|settings| {
             settings
@@ -131,7 +158,16 @@ pub(crate) fn current() -> Environment {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Environment::from_values(std::env::vars_os(), overrides)
+    let mut env = Environment::from_values(std::env::vars_os(), overrides);
+    if env.has_relative_path() {
+        static INVOCATION_DIR: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+        let cwd = INVOCATION_DIR
+            .get_or_init(|| std::env::current_dir().map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("cannot resolve relative Swift PATH: {e}"))?;
+        env.normalize_path(cwd)?;
+    }
+    Ok(env)
 }
 
 #[cfg(test)]
@@ -238,6 +274,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn relative_path_entries_are_anchored_without_resolving_symlinks() {
+        let mut env = Environment::from_values([pair("PATH", "bin::../tools:/usr/bin")], []);
+        assert!(env.has_relative_path());
+        env.normalize_path(Path::new("/invocation/link")).unwrap();
+        let entries: Vec<_> =
+            std::env::split_paths(env.values.get(OsStr::new("PATH")).unwrap()).collect();
+        assert_eq!(
+            entries,
+            [
+                "/invocation/link/bin",
+                "/invocation/link/",
+                "/invocation/link/../tools",
+                "/usr/bin"
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(!env.has_relative_path());
+        let first_digest = env.digest();
+        let mut other = Environment::from_values([pair("PATH", "bin::../tools:/usr/bin")], []);
+        other.normalize_path(Path::new("/other")).unwrap();
+        assert_ne!(first_digest, other.digest());
+        let mut absolute = Environment::from_values([pair("PATH", "/usr/bin:/bin")], []);
+        assert!(!absolute.has_relative_path());
+        absolute.normalize_path(Path::new("/ignored")).unwrap();
+        assert_eq!(
+            absolute.values[OsStr::new("PATH")],
+            OsStr::new("/usr/bin:/bin")
+        );
+        assert!(!Environment::from_values([], []).has_relative_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_with_unrepresentable_working_directory_is_an_error() {
+        let mut env = Environment::from_values([pair("PATH", "bin")], []);
+        assert!(env
+            .normalize_path(Path::new("/tmp/colon:directory"))
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn non_utf8_values_are_not_lossily_hashed() {
         use std::os::unix::ffi::OsStringExt;
         let env = |byte| {
@@ -251,5 +329,14 @@ mod tests {
             .into_iter()
             .collect();
         assert!(env(0xfe).validate_test_env(&test).is_err());
+        let mut relative = Environment::from_values(
+            [(OsString::from("PATH"), OsString::from_vec(vec![0xfe]))],
+            [],
+        );
+        relative.normalize_path(Path::new("/base")).unwrap();
+        assert_eq!(
+            relative.values[OsStr::new("PATH")].as_encoded_bytes(),
+            b"/base/\xfe"
+        );
     }
 }

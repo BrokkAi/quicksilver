@@ -254,40 +254,50 @@ final class FixtureTests: XCTestCase {
     // The helper must use the compiler selected by [build-env], both when
     // discovering the toolchain and when compiling the SwiftSyntax helper.
     #[cfg(unix)]
-    let compiler_log = {
+    let (compiler_log, swift_log, test_path_line) = {
         use std::os::unix::fs::PermissionsExt;
-        let compiler = success(
-            Command::new("which").arg("swiftc").output().unwrap(),
-            "which swiftc",
-        );
-        let compiler = String::from_utf8(compiler.stdout).unwrap();
         let wrapper_dir = tmp.path().join("compiler-bin");
         fs::create_dir_all(&wrapper_dir).unwrap();
-        let log = tmp.path().join("swiftc-invocations");
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let wrapper = wrapper_dir.join("swiftc");
-        fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
-                quote(log.to_str().unwrap()),
-                quote(compiler.trim()),
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut logs = Vec::new();
+        for executable in ["swiftc", "swift"] {
+            let real = success(
+                Command::new("which").arg(executable).output().unwrap(),
+                &format!("which {executable}"),
+            );
+            let real = String::from_utf8(real.stdout).unwrap();
+            let log = tmp.path().join(format!("{executable}-invocations"));
+            let wrapper = wrapper_dir.join(executable);
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+                    quote(log.to_str().unwrap()),
+                    quote(real.trim()),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            logs.push(log);
+        }
+        // This entry is relative to QS's invocation directory, not a Swift
+        // worker or an individual test's sandbox.
         let path = std::env::join_paths(
-            std::iter::once(wrapper_dir)
+            std::iter::once(PathBuf::from("../compiler-bin"))
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        fixture_config.push_str(&format!(
+        let path_line = format!(
             "PATH = {}\n",
             serde_json::to_string(path.to_str().unwrap()).unwrap()
-        ));
-        log
+        );
+        fixture_config.push_str(&path_line);
+        (logs.remove(0), logs.remove(0), path_line)
     };
+    #[cfg(not(unix))]
+    let test_path_line = String::new();
     fixture_config.push_str("[test-env]\nFIXTURE_TEST = 'test-ok'\n");
+    fixture_config.push_str(&test_path_line);
     write(&root, "nested/quicksilver.toml", &fixture_config);
     git(&root, &["init", "-q"]);
     git(&root, &["add", "."]);
@@ -320,7 +330,10 @@ final class FixtureTests: XCTestCase {
     write(
         &root,
         "nested/quicksilver.toml",
-        &format!("{fixture_config}PATH = '/fixture/conflicting-path'\n"),
+        &format!(
+            "{}PATH = '/fixture/conflicting-path'\n",
+            fixture_config.strip_suffix(&test_path_line).unwrap()
+        ),
     );
     let conflict = run(&["map"]);
     assert!(
@@ -350,6 +363,14 @@ final class FixtureTests: XCTestCase {
             "{invocations}"
         );
         fs::write(&compiler_log, "").unwrap();
+        let invocations = fs::read_to_string(&swift_log).unwrap();
+        assert!(
+            invocations
+                .lines()
+                .any(|line| line.starts_with("package ") && line.contains("describe")),
+            "{invocations}"
+        );
+        fs::write(&swift_log, "").unwrap();
     }
     let check_diagnostics = |out: &Output| {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -413,6 +434,22 @@ final class FixtureTests: XCTestCase {
             invocations
                 .lines()
                 .any(|line| line.contains("-print-target-info")),
+            "{invocations}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let invocations = fs::read_to_string(&swift_log).unwrap();
+        assert!(
+            invocations
+                .lines()
+                .any(|line| line.starts_with("test list ")),
+            "{invocations}"
+        );
+        assert!(
+            invocations.lines().any(|line| line.starts_with("test ")
+                && line.contains("--skip-build")
+                && line.contains("--filter")),
             "{invocations}"
         );
     }

@@ -91,8 +91,6 @@ fn wait_measured_unix(
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let mut timed_out = false;
     let mut interrupt_deadline = None;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let mut swift_children_killed = false;
     #[cfg(target_os = "linux")]
     let mut snapshot = None;
     loop {
@@ -119,27 +117,33 @@ fn wait_measured_unix(
             }
             timed_out = true;
             if interrupt_swift {
-                // SwiftPM starts XCTest in a different process group, but
-                // forwards SIGINT and waits for its child to finish.
-                unsafe {
-                    libc::kill(-pid, libc::SIGINT);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    // SwiftPM keeps test runners in other process groups.
+                    // Kill verified direct children while the parent is still
+                    // unreaped, then allow it to reap them before fallback.
+                    kill_swift_children(pid);
+                    interrupt_deadline = Some(Instant::now() + Duration::from_millis(250));
                 }
-                interrupt_deadline = Some(Instant::now() + Duration::from_secs(1));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGINT);
+                    }
+                    interrupt_deadline = Some(Instant::now() + Duration::from_secs(1));
+                }
             } else {
                 kill_tree(child);
             }
         } else if interrupt_deadline.is_some_and(|end| Instant::now() >= end) {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if interrupt_swift && !swift_children_killed {
-                // XCTest has its own process group. Kill only direct children
-                // still owned by this SwiftPM process, then let it reap them.
+            if interrupt_swift {
                 kill_swift_children(pid);
-                swift_children_killed = true;
-                interrupt_deadline = Some(Instant::now() + Duration::from_millis(250));
-                continue;
             }
-            // Keep the timeout bounded if SwiftPM or its test ignores SIGINT.
+            // The group might have vanished or SwiftPM might have left it.
+            // Signal the owned child directly as well before the sole wait4.
             kill_tree(child);
+            let _ = child.kill();
             interrupt_deadline = None;
         } else {
             let until = interrupt_deadline.unwrap_or(deadline);
@@ -492,7 +496,7 @@ pub fn run_swift_exact_with_env(
         .write(true)
         .create_new(true)
         .open(output_dir.join("stderr"))?;
-    let mut cmd = crate::lang::swift::environment::current().command("swift");
+    let mut cmd = crate::lang::swift::environment::current()?.command("swift");
     if cwd.join("Package.resolved").is_file() {
         cmd.args(["test", "--force-resolved-versions"]);
     } else {
@@ -1673,65 +1677,76 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn swift_timeout_kills_interrupt_resistant_direct_child() {
+    fn swift_timeout_reaps_resistant_child_before_signaling_parent() {
         use std::os::unix::process::CommandExt;
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("child.pid");
-        let reaped_file = dir.path().join("reaped");
-        let mut cmd = Command::new("/bin/sh");
-        // The child uses a separate group. The marker is written only if the
-        // parent survives and reaps it.
-        #[cfg(target_os = "macos")]
-        let script = "set -m; trap '' INT TERM; /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"";
-        #[cfg(target_os = "linux")]
-        let script = "trap '' INT TERM; setsid /bin/sh -c 'trap \"\" INT TERM; exec /bin/sleep 15' & echo $! > \"$1\"; wait; echo reaped > \"$2\"";
-        cmd.args(["-c", script, "sh"])
-            .arg(&pid_file)
-            .arg(&reaped_file)
-            .process_group(0)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = cmd.spawn().unwrap();
-        let start = Instant::now();
-        let pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&pid_file)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-            {
-                break pid;
-            }
-            if start.elapsed() >= Duration::from_secs(5) {
-                kill_swift_children(child.id() as i32);
-                kill_tree(&mut child);
-                let _ = child.wait();
-                panic!("test child did not start");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let parent_group = unsafe { libc::getpgid(child.id() as i32) };
-        let child_group = loop {
-            let group = unsafe { libc::getpgid(pid) };
-            if group != parent_group || start.elapsed() >= Duration::from_secs(5) {
-                break group;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let result = wait_swift_measured(&mut child, Duration::from_millis(100));
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        if alive {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+        struct Cleanup {
+            parent: std::process::Child,
+            waited: bool,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if !self.waited {
+                    // The parent is still owned and unreaped: never signal a
+                    // remembered numeric child PID after its parent exits.
+                    kill_swift_children(self.parent.id() as i32);
+                    kill_tree(&mut self.parent);
+                    let _ = self.parent.kill();
+                    let _ = self.parent.wait();
+                } else if std::thread::panicking() {
+                    // Let a potentially orphaned bounded child exit naturally.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
             }
         }
-        let (status, _) = result.unwrap();
-        assert!(matches!(status, WaitResult::Timeout));
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let ready = dir.path().join("ready");
+        let reaped = dir.path().join("reaped");
+        #[cfg(target_os = "macos")]
+        let script = "set -m; trap 'exit 0' INT; /bin/sh -c 'trap \"\" INT TERM; echo ready > \"$1\"; exec /bin/sleep 3' sh \"$2\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
+        #[cfg(target_os = "linux")]
+        let script = "trap 'exit 0' INT; setsid /bin/sh -c 'trap \"\" INT TERM; echo ready > \"$1\"; exec /bin/sleep 3' sh \"$2\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
+        let parent = Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&pid_file)
+            .arg(&ready)
+            .arg(&reaped)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let mut cleanup = Cleanup {
+            parent,
+            waited: false,
+        };
+        let pid = loop {
+            let pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if let Some(pid) = pid {
+                if ready.is_file() {
+                    break pid;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "child did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let parent_group = unsafe { libc::getpgid(cleanup.parent.id() as i32) };
+        let child_group = unsafe { libc::getpgid(pid) };
+        assert!(parent_group > 0 && child_group > 0 && parent_group != child_group);
+        let (result, _) =
+            wait_swift_measured(&mut cleanup.parent, Duration::from_millis(100)).unwrap();
+        cleanup.waited = true;
+        assert!(matches!(result, WaitResult::Timeout));
         assert!(
-            parent_group > 0 && child_group > 0 && parent_group != child_group,
-            "test child must be in a separate process group"
+            reaped.is_file(),
+            "parent exited before reaping the resistant child"
         );
-        assert!(!alive, "interrupt-resistant child survived");
-        assert!(reaped_file.is_file(), "parent did not reap child");
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
