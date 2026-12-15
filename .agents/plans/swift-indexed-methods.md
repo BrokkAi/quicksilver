@@ -25,6 +25,8 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 22:31Z) Reproduced an escaped method name mismatch after review. Used SwiftSyntax's existing name tokens to match the compiler index, including the opening backtick. Removed the indexed rescan from list.
 - [x] (2026-12-15 22:34Z) Verified the escaped helpers and escaped imported witness in the CLI campaign. The new native tests also cover collisions at both positions of an escaped name.
 - [x] (2026-12-15 22:37Z) Simplified capture and verified the native regression for separate #else branches with proof for either declaration. The Swift CLI and staged-binding tests also passed after the index changes.
+- [x] (2026-12-15 22:39Z) Verified edited capture across separate #else branches in the CLI fixture. The library tests passed with two ignored.
+- [x] (2026-12-15 22:42Z) Batched the selected targets by index store so each compilation unit is opened once per discovery.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -72,6 +74,9 @@ Two separate conditional blocks can each have an #else branch that defines the s
   Date/Author: 2026-12-15, Codex.
 - Decision: Use the ordered, qualified function names already assigned by discovery to pair the two scans in edited capture.
   Rationale: A body edit can move offsets without changing the sequence of declarations. Each original token with proof may enable its matching edited candidate. The Rust adapter still reconstructs the entire file and checks every byte outside the mapped bodies.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Collect syntax results for the selected targets and ask the Swift helper for one inventory per fresh index store. Separate the records and witness checks by exact compiler module name.
+  Rationale: A per-target helper invocation opened every unit of the same store for each target. The batch opens each unit once, keeps unrelated targets isolated when one lacks complete evidence and needs no persistent cache.
   Date/Author: 2026-12-15, Codex.
 
 
@@ -144,7 +149,7 @@ In the initial probe, both Item.isEmpty and a Void helper had only the parent re
 ## Interfaces and Dependencies
 
 
-The Swift function `ordinaryMethods(library:store:module:files:candidates:)` returns one array of byte offsets per input file. The Rust adapter checks the offsets against the candidate tokens before using any matches. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
+The Swift function `ordinaryMethods(library:store:targets:)` returns results in target order. Each target has one array of byte offsets per input file or a null result for missing or ambiguous evidence. The Rust adapter checks the offsets against the candidate tokens before using any matches. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
 
 Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation before integration.
 
@@ -157,3 +162,5 @@ Revision 4, 2026-12-15. Narrowed list builds to changes that can affect the outp
 Revision 5, 2026-12-15. Moved name matching onto the tokens from discovery to support escaped identifiers without another parse.
 
 Revision 6, 2026-12-15. Reused the qualified names from discovery during edited capture to distinguish methods in separate fallback branches.
+
+Revision 7, 2026-12-15. Shared the unit inventory across targets within a single discovery and added a second indexed production module to the CLI fixture.

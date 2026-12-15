@@ -108,7 +108,7 @@ let package = Package(name: "IndexFixture", platforms: [.macOS(.v13)],
     products: [.library(name: "Contracts", targets: ["Contracts"])], targets: [
     .target(name: "Contracts"),
     .target(name: "Fixture-Model", dependencies: ["Contracts"], path: "Sources/Fixture"),
-    .testTarget(name: "FixtureTests", dependencies: ["Fixture-Model"]),
+    .testTarget(name: "FixtureTests", dependencies: ["Fixture-Model", "Contracts"]),
 ])
 "#,
     );
@@ -128,16 +128,23 @@ public protocol Buildable {
 }
 "#,
     );
+    write(
+        &root,
+        "Sources/Contracts/Helpers.swift",
+        "public struct Other: Codable { public static func isEmpty() -> Bool { 2 == 1 } }\n",
+    );
     write(&root, "Sources/Fixture/Model.swift", MODEL);
     write(&root, "Sources/Fixture/Extension.swift", EXTENSION);
     write(
         &root,
         "Tests/FixtureTests/FixtureTests.swift",
         r#"import XCTest
+import Contracts
 @testable import Fixture_Model
 final class FixtureTests: XCTestCase {
     func testBehaviors() {
         XCTAssertTrue(safeFallback())
+        XCTAssertFalse(Other.isEmpty())
         let item = Item(value: 1)
         XCTAssertFalse(item.isEmpty())
         XCTAssertFalse(item.`class`())
@@ -189,7 +196,14 @@ final class FixtureTests: XCTestCase {
             .env("TMPDIR", &temp)
             .env_remove("QS_MUTANT")
             .env_remove("QS_RECORD_SITES")
-            .args(["--lang", "swift", "--file", "Sources/Fixture/*.swift"])
+            .args([
+                "--lang",
+                "swift",
+                "--file",
+                "Sources/Fixture/*.swift",
+                "--file",
+                "Sources/Contracts/Helpers.swift",
+            ])
             .args(args)
             .output()
             .unwrap()
@@ -233,6 +247,25 @@ final class FixtureTests: XCTestCase {
             "{listed}"
         );
     }
+    for replacement in ["true", "false"] {
+        assert!(
+            mutants.iter().any(|m| m["package"] == "Contracts"
+                && m["path"] == "Sources/Contracts/Helpers.swift"
+                && m["fqn"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("Other.static isEmpty()"))
+                && m["replacement"]
+                    .as_str()
+                    .is_some_and(|r| r.contains(replacement))),
+            "missing Contracts variant {replacement}: {listed}"
+        );
+    }
+    assert!(
+        !mutants
+            .iter()
+            .any(|m| m["path"] == "Sources/Contracts/Contracts.swift"),
+        "{listed}"
+    );
     let witnesses = [
         "Escaped.`witness`()",
         "Local.single()",
@@ -262,6 +295,14 @@ final class FixtureTests: XCTestCase {
         .map(|site| site["fqn"].as_str().unwrap())
         .collect();
     assert_eq!(listed_names, mapped_names, "list and map disagree: {map}");
+    assert!(
+        sites.iter().any(|site| site["package"] == "Contracts"
+            && site["path"] == "Sources/Contracts/Helpers.swift"
+            && site["fqn"]
+                .as_str()
+                .is_some_and(|f| f.contains("Other.static isEmpty()"))),
+        "missing Contracts site: {map}"
+    );
     let conditional_sites: Vec<_> = sites
         .iter()
         .filter(|s| {
@@ -388,6 +429,22 @@ final class FixtureTests: XCTestCase {
                     .is_some_and(|r| r.contains("true"))
                 && o["kind"] == "caught"),
         "{report}"
+    );
+    assert!(
+        report["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["mutant"]["package"] == "Contracts"
+                && o["mutant"]["path"] == "Sources/Contracts/Helpers.swift"
+                && o["mutant"]["fqn"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("Other.static isEmpty()"))
+                && o["mutant"]["replacement"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("true"))
+                && o["kind"] == "caught"),
+        "missing caught Contracts mutant: {report}"
     );
     // A failed fresh indexing build must not reuse the earlier proof. The
     // parser can still list declarations that need no compiler evidence.

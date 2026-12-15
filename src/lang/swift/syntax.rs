@@ -193,46 +193,88 @@ pub(super) struct Discovery {
     pub functions: Vec<Vec<Function>>,
 }
 
-impl Discovery {
-    /// Keep the compiler's view of the whole target, including files outside
-    /// the selection that can introduce conformances. Only send name tokens
-    /// for methods that discovery can use.
-    pub(super) fn apply_index(
-        &mut self,
-        session: &Path,
-        store: &Path,
-        module: &str,
-        files: &[PathBuf],
-        indices: &[usize],
-    ) -> Result<Vec<Vec<usize>>> {
-        let mut candidates = vec![Vec::new(); files.len()];
-        for (&i, functions) in indices.iter().zip(&self.functions) {
-            candidates[i].extend(functions.iter().filter_map(|f| f.candidate.as_ref()));
+#[derive(Serialize)]
+pub(super) struct IndexTarget<'a> {
+    module: &'a str,
+    files: &'a [PathBuf],
+    candidates: Vec<Vec<&'a IndexCandidate>>,
+}
+
+type MethodOffsets = Vec<Vec<usize>>;
+
+/// The baseline index includes tests and dependencies. Open its units once
+/// for all selected modules and attach each response to its request.
+pub(super) fn read_index(
+    session: &Path,
+    store: &Path,
+    targets: &BTreeMap<&str, IndexTarget<'_>>,
+) -> Result<BTreeMap<String, MethodOffsets>> {
+    let tc = toolchain(&environment::current()?)?;
+    let results: Vec<Option<MethodOffsets>> = serde_json::from_value(call(
+        session,
+        serde_json::json!({"cmd":"index","source":"","index":{
+            "library":tc.index_library,"store":store,"targets":targets.values().collect::<Vec<_>>()
+        }}),
+    )?)?;
+    anyhow::ensure!(
+        results.len() == targets.len(),
+        "Swift index target count mismatch"
+    );
+    let mut evidence = BTreeMap::new();
+    for ((&name, request), result) in targets.iter().zip(results) {
+        if let Some(methods) = result.filter(|methods| request.valid_offsets(methods)) {
+            evidence.insert(name.to_owned(), methods);
+        } else {
+            eprintln!(
+                "warning: incomplete Swift index for {name}, retaining conservative exclusions"
+            );
         }
-        if candidates.iter().all(Vec::is_empty) {
-            return Ok(vec![Vec::new(); files.len()]);
-        }
-        let tc = toolchain(&environment::current()?)?;
-        let methods: Vec<Vec<usize>> = serde_json::from_value(call(
-            session,
-            serde_json::json!({"cmd":"index","source":"","index":{
-                "library":tc.index_library,"store":store,"module":module,"files":files,
-                "candidates":candidates
-            }}),
-        )?)?;
-        anyhow::ensure!(
-            methods.len() == files.len()
-                && methods.iter().zip(&candidates).all(|(offsets, tokens)| {
+    }
+    Ok(evidence)
+}
+
+impl IndexTarget<'_> {
+    fn valid_offsets(&self, methods: &MethodOffsets) -> bool {
+        methods.len() == self.files.len()
+            && methods
+                .iter()
+                .zip(&self.candidates)
+                .all(|(offsets, tokens)| {
                     offsets.windows(2).all(|w| w[0] < w[1])
                         && offsets.iter().all(|offset| {
                             tokens
                                 .binary_search_by_key(offset, |token| token.offset)
                                 .is_ok()
                         })
-                }),
-            "Swift index returned invalid method offsets"
-        );
-        // Leave the conservative scan intact if any part of the request failed.
+                })
+    }
+}
+
+impl Discovery {
+    /// Keep the compiler's view of the whole target, including files outside
+    /// the selection that can introduce conformances. Only send name tokens
+    /// for methods that discovery can use.
+    pub(super) fn index_target<'a>(
+        &'a self,
+        module: &'a str,
+        files: &'a [PathBuf],
+        indices: &[usize],
+    ) -> Option<IndexTarget<'a>> {
+        let mut candidates = vec![Vec::new(); files.len()];
+        for (&i, functions) in indices.iter().zip(&self.functions) {
+            candidates[i].extend(functions.iter().filter_map(|f| f.candidate.as_ref()));
+        }
+        candidates
+            .iter()
+            .any(|c| !c.is_empty())
+            .then_some(IndexTarget {
+                module,
+                files,
+                candidates,
+            })
+    }
+
+    pub(super) fn apply_index(&mut self, indices: &[usize], methods: &MethodOffsets) {
         for (&i, functions) in indices.iter().zip(&mut self.functions) {
             for f in functions {
                 if let Some(candidate) = f.candidate.take() {
@@ -244,7 +286,6 @@ impl Discovery {
                 }
             }
         }
-        Ok(methods)
     }
 }
 

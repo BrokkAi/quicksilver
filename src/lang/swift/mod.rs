@@ -84,6 +84,13 @@ pub(crate) fn check_inputs(cfg: &Config, map: &SiteMap) -> Result<()> {
     verify(cfg, map, &dir, true)
 }
 
+struct TargetScan {
+    paths: Vec<PathBuf>,
+    indices: Vec<usize>,
+    discovered: syntax::Discovery,
+    store: Option<PathBuf>,
+}
+
 pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>)> {
     let commit = worktree::require_committed(&cfg.repo_root)?;
     let worker = worker(cfg, worktree::MAIN, &commit)?;
@@ -120,12 +127,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         diff.as_ref()
             .is_none_or(|d| d.selects(path, f.start_line, f.end_line))
     };
-    let mut ordinary_methods = BTreeMap::new();
-    let mut sites = Vec::new();
-    let mut dropped = Vec::new();
-    let mut mutants = Vec::new();
-    let mut seeds = Vec::new();
-    let mut shadows = BTreeMap::new();
+    let mut scans = BTreeMap::new();
     for (target, sources) in &package.sources {
         if !cfg.packages.is_empty() && !cfg.packages.contains(target) {
             continue;
@@ -152,7 +154,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         if indices.is_empty() {
             continue;
         }
-        let mut discovered = syntax::discover_target(&paths.session, &contents, &indices)
+        let discovered = syntax::discover_target(&paths.session, &contents, &indices)
             .with_context(|| format!("scan Swift target {target}"))?;
         // List only needs evidence that can expose a built-in replacement.
         // A map also needs ordinary methods that support edits alone.
@@ -175,21 +177,74 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         } else {
             baseline_store.clone()
         };
-        let evidence = store.as_deref().and_then(|dir| {
-            discovered.apply_index(&paths.session, dir, &package.modules[target], &paths_in_target, &indices)
-                .inspect_err(|err| eprintln!("warning: cannot read Swift index for {target}, retaining conservative exclusions: {err:#}"))
-                .ok()
-        });
-        if let Some(mut evidence) = evidence {
+        if store.is_some() {
+            for &i in &indices {
+                let path = &sources[i];
+                ensure!(
+                    files.get(path) == Some(&crate::util::sha256_bytes(contents[i].as_bytes())),
+                    "Swift source changed before indexing: {path}"
+                );
+            }
+        }
+        scans.insert(
+            target,
+            TargetScan {
+                paths: paths_in_target,
+                indices,
+                discovered,
+                store,
+            },
+        );
+    }
+
+    // Wait until all target builds have finished before opening a store.
+    // Retain the scan metadata across targets, not their source text.
+    let mut batches = BTreeMap::new();
+    for (&target, scan) in &scans {
+        let Some(store) = &scan.store else { continue };
+        if let Some(request) =
+            scan.discovered
+                .index_target(&package.modules[target], &scan.paths, &scan.indices)
+        {
+            batches
+                .entry(store)
+                .or_insert_with(BTreeMap::new)
+                .insert(target.as_str(), request);
+        }
+    }
+    let mut confirmed = BTreeMap::new();
+    for (store, batch) in batches {
+        match syntax::read_index(&paths.session, store, &batch) {
+            Ok(results) => confirmed.extend(results),
+            Err(err) => eprintln!(
+                "warning: cannot read Swift index, retaining conservative exclusions: {err:#}"
+            ),
+        }
+    }
+
+    let mut ordinary_methods = BTreeMap::new();
+    let mut sites = Vec::new();
+    let mut dropped = Vec::new();
+    let mut mutants = Vec::new();
+    let mut seeds = Vec::new();
+    let mut shadows = BTreeMap::new();
+    for (target, scan) in scans {
+        let sources = &package.sources[target];
+        let TargetScan {
+            paths: paths_in_target,
+            indices,
+            mut discovered,
+            ..
+        } = scan;
+        if let Some(mut evidence) = confirmed.remove(target) {
+            discovered.apply_index(&indices, &evidence);
             for &i in &indices {
                 if evidence[i].is_empty() {
                     continue;
                 }
                 let path = &sources[i];
-                let source = contents[i].as_bytes();
                 ensure!(
-                    files.get(path) == Some(&crate::util::sha256_bytes(source))
-                        && source == std::fs::read(&paths_in_target[i])?,
+                    files.get(path) == Some(&crate::util::sha256_file(&paths_in_target[i])?),
                     "Swift source changed during indexing: {path}"
                 );
                 ordinary_methods

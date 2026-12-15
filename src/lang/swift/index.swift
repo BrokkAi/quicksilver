@@ -313,16 +313,16 @@ private let collectOccurrence: IndexCallback = { context, occurrence in
   return true
 }
 
-func ordinaryMethods(
-  library: String, store: String, module: String, files: [String], candidates: [[IndexCandidate]]
-) throws
-  -> [[Int]]
-{
-  guard files.count == candidates.count, !module.isEmpty, store.hasPrefix("/"),
-    files.allSatisfy({ $0.hasPrefix("/") }),
-    Set(files.map(IndexPath.init)).count == files.count
-  else { throw IndexFailure.invalid }
-  if files.isEmpty { return [] }
+// One inventory is shared across all targets in a request. Units belonging to
+// a requested module are opened once and their current record dependencies kept.
+private final class IndexInventory {
+  var records: [String: String] = [:]
+  var coverage: [IndexPath: Int] = [:]
+  var invalid = false
+}
+
+func ordinaryMethods(library: String, store: String, targets: [IndexTarget]) throws -> [[[Int]]?] {
+  guard store.hasPrefix("/") else { throw IndexFailure.invalid }
   let api = try IndexAPI(library)
   var error: IndexPtr?
   let storePtr = store.withCString { api.create($0, &error) }
@@ -336,31 +336,62 @@ func ordinaryMethods(
   guard api.units(storePtr, 1, Unmanaged.passUnretained(names).toOpaque(), collectUnit),
     !names.invalid
   else { throw IndexFailure.invalid }
-  var records: [String: String] = [:]
-  var coverage: [IndexPath: Int] = [:]
+
+  let requestedModules = Set(targets.map { IndexPath($0.module) })
+  var inventories: [IndexPath: IndexInventory] = [:]
+  for module in requestedModules { inventories[module] = IndexInventory() }
   for name in names.names {
     let unit = try api.open(api.unitCreate, storePtr, name)
     defer { api.unitDispose(unit) }
-    guard let unitModule = indexString(api.unitModule(unit)),
-      let main = indexString(api.unitMain(unit))
-    else { throw IndexFailure.invalid }
-    guard unitModule.utf8.elementsEqual(module.utf8), !main.isEmpty else { continue }
+    guard let unitModule = indexString(api.unitModule(unit)) else { throw IndexFailure.invalid }
+    let module = IndexPath(unitModule)
+    guard let inventory = inventories[module] else { continue }
+    guard let main = indexString(api.unitMain(unit)) else {
+      inventory.invalid = true
+      continue
+    }
+    guard !main.isEmpty else { continue }
     let dependencies = Dependencies(api)
     guard
       api.dependencies(unit, Unmanaged.passUnretained(dependencies).toOpaque(), collectDependency),
       !dependencies.invalid
-    else { throw IndexFailure.invalid }
-    let matches = dependencies.entries.filter { IndexPath($0.1) == IndexPath(main) }
-    guard matches.count == 1 else { throw IndexFailure.invalid }
-    coverage[IndexPath(main), default: 0] += 1
-    let (record, path) = matches[0]
-    if let prior = records[record], IndexPath(prior) != IndexPath(path) {
-      throw IndexFailure.invalid
+    else {
+      inventory.invalid = true
+      continue
     }
-    records[record] = path
+    let matches = dependencies.entries.filter { IndexPath($0.1) == IndexPath(main) }
+    guard matches.count == 1 else {
+      inventory.invalid = true
+      continue
+    }
+    inventory.coverage[IndexPath(main), default: 0] += 1
+    let (record, path) = matches[0]
+    if let prior = inventory.records[record], IndexPath(prior) != IndexPath(path) {
+      inventory.invalid = true
+    }
+    inventory.records[record] = path
   }
-  guard files.allSatisfy({ coverage[IndexPath($0)] == 1 }), coverage.values.allSatisfy({ $0 == 1 })
+
+  return targets.map { target in
+    try? ordinaryMethods(
+      target: target, inventory: inventories[IndexPath(target.module)], api: api, store: storePtr)
+  }
+}
+
+private func ordinaryMethods(
+  target: IndexTarget, inventory: IndexInventory?, api: IndexAPI, store: IndexPtr
+) throws -> [[Int]] {
+  guard target.files.count == target.candidates.count, !target.module.isEmpty,
+    target.files.allSatisfy({ $0.hasPrefix("/") }),
+    Set(target.files.map(IndexPath.init)).count == target.files.count
   else { throw IndexFailure.invalid }
+  if target.files.isEmpty { return [] }
+  guard let inventory, !inventory.invalid,
+    target.files.allSatisfy({ inventory.coverage[IndexPath($0)] == 1 }),
+    inventory.coverage.values.allSatisfy({ $0 == 1 })
+  else { throw IndexFailure.invalid }
+  let records = inventory.records
+  let storePtr = store
   var definitions: Set<Definition> = []
   var witnesses: Set<String> = []
   var extensions: [String: Set<UInt32>] = [:]
@@ -380,7 +411,7 @@ func ordinaryMethods(
   var counts: [String: Int] = [:]
   for definition in definitions { counts[definition.usr, default: 0] += 1 }
   let definitionsByPath = Dictionary(grouping: definitions, by: \.path)
-  return zip(files, candidates).map { file, fileCandidates in
+  return zip(target.files, target.candidates).map { file, fileCandidates in
     let rows = definitionsByPath[IndexPath(file), default: []].map { def in
       let validExtension: Bool
       if let ext = def.extensionUSR {

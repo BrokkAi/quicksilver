@@ -36,6 +36,9 @@ struct ShadowInfo: Codable {
 struct IndexRequest: Codable {
   var library: String
   var store: String
+  var targets: [IndexTarget]
+}
+struct IndexTarget: Codable {
   var module: String
   var files: [String]
   var candidates: [[IndexCandidate]]
@@ -636,9 +639,8 @@ func run(_ request: Request) throws -> Any {
     guard let index = request.index else {
       throw NSError(domain: "missing index request", code: 1)
     }
-    return try ordinaryMethods(
-      library: index.library, store: index.store, module: index.module, files: index.files,
-      candidates: index.candidates)
+    return try encodeValue(
+      ordinaryMethods(library: index.library, store: index.store, targets: index.targets))
   case "types":
     return try encodeValue(targetShadows(request.sources ?? []))
   case "scan":
