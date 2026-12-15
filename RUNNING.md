@@ -166,10 +166,15 @@ retains the last 64 KiB of each stream for diagnostics. A failed baseline
 or a missing, ambiguous or unrecognized result stops mapping. A single
 line that looks like a test record and exceeds 64 KiB counts as ambiguous.
 
+On macOS and Linux, timeout cleanup stops test runners and helpers in
+their process groups. Tests that detach a helper into its own group
+should arrange their own cleanup.
+
 Swift compiles the captured edits together. A compilation failure stops
 the build and keeps the edits pending. Use `test` to resume an interrupted
-edited run. Quicksilver checks the staged test binaries and resource bundles
-before resuming. Built-in runs require a fresh run and support a limit.
+edited run. Quicksilver checks the staged test binaries, resource bundles
+and framework links before resuming. Built-in runs require a fresh run
+and support a limit.
 Swift omits cross-commit import via `build --from`, built-in `--resume`,
 sharding and `audit-selection`. State lives under
 `.git/quicksilver-swift/<workspace-key>/`. Run `clean` for that package

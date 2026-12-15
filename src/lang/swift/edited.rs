@@ -24,6 +24,20 @@ struct SwiftGeneration {
 }
 
 fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
+    fn runtime_tree(name: &str) -> bool {
+        [
+            ".bundle",
+            ".resources",
+            ".framework",
+            ".xcframework",
+            ".xctest",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    }
+    fn runtime_library(name: &str) -> bool {
+        name.ends_with(".dylib") || name.ends_with(".so") || name.contains(".so.")
+    }
     fn collect(
         root: &Path,
         canonical_root: &Path,
@@ -48,24 +62,41 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let resources =
-                in_resources || name.ends_with(".bundle") || name.ends_with(".resources");
+            let resources = in_resources || runtime_tree(&name);
             let relative = || -> Result<String> {
-                Ok(path.strip_prefix(root)?.to_string_lossy().into_owned())
+                Ok(path
+                    .strip_prefix(root)?
+                    .to_str()
+                    .context("non-UTF-8 Swift artifact path")?
+                    .to_owned())
             };
-            if kind.is_symlink() && resources {
+            if kind.is_symlink() && (resources || runtime_library(&name)) {
                 // Record the link as well as its destination contents. A
                 // replaced link can otherwise silently select other resources.
                 let target = std::fs::read_link(&path)?;
-                hashes.insert(relative()?, format!("link:{}", target.display()));
+                hashes.insert(
+                    relative()?,
+                    format!(
+                        "link:{}",
+                        crate::util::sha256_bytes(target.as_os_str().as_encoded_bytes())
+                    ),
+                );
                 let resolved = path.canonicalize()?;
                 anyhow::ensure!(
                     resolved.starts_with(canonical_root),
                     "Swift resource escapes generation directory"
                 );
                 if resolved.is_dir() {
+                    anyhow::ensure!(
+                        resources,
+                        "Swift dynamic library link points to a directory"
+                    );
                     collect(root, canonical_root, &path, true, ancestors, hashes)?;
-                } else if resolved.is_file() {
+                } else {
+                    anyhow::ensure!(
+                        resolved.is_file(),
+                        "Swift resource is not a regular file or directory"
+                    );
                     hashes.insert(
                         format!("{}/", relative()?),
                         crate::util::sha256_file(&path)?,
@@ -85,12 +116,7 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
                 };
                 #[cfg(not(unix))]
                 let executable = false;
-                if resources
-                    || executable
-                    || name.ends_with(".so")
-                    || name.ends_with(".dylib")
-                    || name.ends_with(".xctest")
-                {
+                if resources || executable || runtime_library(&name) || name.ends_with(".xctest") {
                     hashes.insert(relative()?, crate::util::sha256_file(&path)?);
                 }
             }
@@ -105,24 +131,27 @@ fn swift_binary_hashes(run_dir: &Path) -> Result<BTreeMap<String, String>> {
         "generation manifest is not Swift"
     );
     let mut binaries = BTreeMap::new();
-    let names: BTreeSet<_> = manifest.tests.iter().map(|test| &test.binary).collect();
-    let canonical_root = run_dir.canonicalize()?;
-    for name in names {
-        let binary = run_dir.join(name);
-        if binary.is_dir() {
-            collect(
-                run_dir,
-                &canonical_root,
-                &binary,
-                false,
-                &mut Vec::new(),
-                &mut binaries,
-            )?;
-        } else {
-            let hash = crate::util::sha256_file(&binary)
-                .with_context(|| format!("missing Swift test binary {}", binary.display()))?;
-            binaries.insert(name.clone(), hash);
-        }
+    if !manifest.tests.is_empty() {
+        anyhow::ensure!(
+            manifest.tests.iter().all(|test| test.binary == "build"),
+            "invalid Swift generation test binary path"
+        );
+        let binary = run_dir.join("build");
+        let metadata = std::fs::symlink_metadata(&binary)
+            .with_context(|| format!("missing Swift test artifacts {}", binary.display()))?;
+        anyhow::ensure!(
+            metadata.file_type().is_dir(),
+            "Swift test artifacts must be a real directory"
+        );
+        let canonical_root = run_dir.canonicalize()?;
+        collect(
+            run_dir,
+            &canonical_root,
+            &binary,
+            false,
+            &mut Vec::new(),
+            &mut binaries,
+        )?;
     }
     anyhow::ensure!(
         manifest.tests.is_empty() || !binaries.is_empty(),
@@ -464,6 +493,89 @@ mod tests {
         std::fs::remove_file(resources.join("link"))?;
         symlink("missing", resources.join("link"))?;
         assert!(swift_binary_hashes(run_dir).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn swift_framework_and_runtime_links_track_identity_and_reject_escapes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = tmp.path();
+        let build = root.join("build");
+        let framework = build.join("Kit.framework");
+        for version in ["A", "B"] {
+            let dir = framework.join("Versions").join(version);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("Kit"), b"identical binary")?;
+        }
+        symlink("A", framework.join("Versions/Current"))?;
+        symlink("Versions/Current/Kit", framework.join("Kit"))?;
+        std::fs::write(build.join("libreal.so.1"), b"library")?;
+        std::fs::write(build.join("libother.so.1"), b"library")?;
+        symlink("libreal.so.1", build.join("libalias.so"))?;
+        symlink("unrelated-first", build.join("scratch-link"))?;
+        let xc = build.join("Another.xcframework/macos");
+        std::fs::create_dir_all(&xc)?;
+        std::fs::write(xc.join("resource.txt"), b"one")?;
+        let test_bundle = build.join("Tests.xctest/Contents/Resources");
+        std::fs::create_dir_all(&test_bundle)?;
+        std::fs::write(test_bundle.join("data.txt"), b"test data")?;
+        let manifest = BinariesManifest {
+            language: crate::lang::Language::Swift,
+            tests: vec![ManifestTest {
+                binary: "build".into(),
+                name: "test".into(),
+                cwd_rel: String::new(),
+                id: "test".into(),
+                package: String::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        let original = swift_binary_hashes(root)?;
+        assert!(original.contains_key("build/Kit.framework/Versions/Current"));
+        assert!(original.contains_key("build/Kit.framework/Kit"));
+        assert!(original.contains_key("build/libalias.so"));
+        assert!(original.contains_key("build/Another.xcframework/macos/resource.txt"));
+        assert!(original.contains_key("build/Tests.xctest/Contents/Resources/data.txt"));
+        assert!(!original.contains_key("build/scratch-link"));
+        std::fs::remove_file(framework.join("Versions/Current"))?;
+        symlink("B", framework.join("Versions/Current"))?;
+        assert_ne!(original, swift_binary_hashes(root)?);
+        std::fs::remove_file(framework.join("Versions/Current"))?;
+        symlink("A", framework.join("Versions/Current"))?;
+        std::fs::remove_file(framework.join("Kit"))?;
+        symlink("Versions/B/Kit", framework.join("Kit"))?;
+        assert_ne!(original, swift_binary_hashes(root)?);
+        std::fs::remove_file(framework.join("Kit"))?;
+        symlink("Versions/Current/Kit", framework.join("Kit"))?;
+        assert_eq!(original, swift_binary_hashes(root)?);
+        std::fs::remove_file(build.join("libalias.so"))?;
+        symlink("libother.so.1", build.join("libalias.so"))?;
+        assert_ne!(original, swift_binary_hashes(root)?);
+        std::fs::remove_file(build.join("libalias.so"))?;
+        symlink(outside.path(), build.join("libalias.so"))?;
+        assert!(swift_binary_hashes(root).is_err());
+        std::fs::remove_file(build.join("libalias.so"))?;
+        symlink("libreal.so.1", build.join("libalias.so"))?;
+        std::fs::remove_file(framework.join("Versions/Current"))?;
+        symlink("..", framework.join("Versions/Current"))?;
+        assert!(swift_binary_hashes(root).is_err());
+        std::fs::remove_file(framework.join("Versions/Current"))?;
+        symlink("A", framework.join("Versions/Current"))?;
+        std::fs::rename(&build, root.join("actual-build"))?;
+        symlink("actual-build", &build)?;
+        assert!(swift_binary_hashes(root).is_err());
+        std::fs::remove_file(&build)?;
+        std::fs::rename(root.join("actual-build"), &build)?;
+        let mut invalid_manifest = manifest;
+        invalid_manifest.tests[0].binary = "elsewhere".into();
+        std::fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&invalid_manifest)?,
+        )?;
+        assert!(swift_binary_hashes(root).is_err());
         Ok(())
     }
 }

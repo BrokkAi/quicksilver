@@ -27,6 +27,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 04:56Z) Rechecked Autocull in an isolated clone. The revised Swift implementation listed the same 84 AppleKit mutants and 39 UI mutants as the earlier runs.
 - [x] (2026-12-15 13:58Z) Verified the shared Swift toolchain policy and full-stream test classification. Both Swift integrations, 272 active library tests, formatting and Clippy passed.
 - [x] (2026-12-15 14:08Z) Checked relative PATH wrappers and child-first timeout cleanup. Both Swift integrations, 276 active library tests, formatting and Clippy passed.
+- [x] (2026-12-15 14:17Z) Verified process-group cleanup and staged framework changes in 278 active library tests. Formatting and Clippy passed.
 
 ## Surprises & Discoveries
 
@@ -63,6 +64,8 @@ On 2026-12-15 the user chose one toolchain environment for Swift builds and test
 On 2026-12-15 Codex chose the launch directory as the base for relative PATH entries. SwiftPM, SwiftSyntax and the execution digest use the same expanded paths. A matching test override must not reintroduce the original relative spelling after the process changes directories.
 
 On 2026-12-15 a timeout probe reproduced an orphan when a launcher exited on SIGINT before reaping its separately grouped child. This supersedes the interrupt-first strategy on macOS and Linux. Stop verified children before the launcher, allow 250 ms for the launcher to reap them, then check for remaining children before terminating a stuck launcher. Avoid sending signals to a saved PID after the launcher has been reaped.
+
+On 2026-12-15 a further timeout check identified helpers in the test runner's process group. Stop the group when a verified runner leads it. Never use a group ID obtained from a child that joined an unrelated group. Include staged framework links in the generation receipt because the link can select a different version without changing any binary's contents.
 
 ## Outcomes & Retrospective
 
@@ -169,3 +172,5 @@ The new wrapper also reproduced a Swift 6.4.4 compile failure during map. Its bo
 Updated 2026-12-15 after the third design check-in. A passing XCTest writing 102,400 bytes caused a harness fault even with a complete pass record in the retained output. The CLI regression now covers that volume and verifies that a conflicting test PATH fails early with guidance to set the build PATH. Unit tests exercise split markers, separate streams, duplicate terminals and crashes with long logs. A single candidate record longer than 64 KiB still stops classification because its contents are ambiguous.
 
 Updated 2026-12-15 after testing both Swift drivers through relative wrappers. The Swift compiler, package inspection, test listing and filtered tests all used the intended wrappers from different working directories. The macOS timeout test confirmed that a launcher configured to exit on interrupt reaped its resistant child in a separate process group.
+
+Updated 2026-12-15 to cover subprocesses sharing the runner's process group. Both the separate-group and inherited-group probes stopped the test and its helper. The framework regression switches Versions/Current and the top-level binary link between two versions with identical payloads. The generation receipt detects both changes and rejects links outside the generation.

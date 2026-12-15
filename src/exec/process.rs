@@ -170,8 +170,43 @@ fn wait_measured_unix(
     ))
 }
 
-/// Kill only direct children still parented by the live SwiftPM process. The
-/// list API takes a byte capacity but returns a count of pid_t entries.
+// The caller has just verified this is a direct SwiftPM child. Defer the
+// owned parent group until all other direct child groups are addressed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn kill_verified_swift_child(pid: libc::pid_t, parent: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let group = unsafe { libc::getpgid(pid) };
+    if group <= 0 {
+        return false;
+    }
+    if group == parent {
+        return true;
+    }
+    unsafe {
+        if group == pid {
+            libc::kill(-pid, libc::SIGKILL);
+        } else {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn kill_swift_parent_group(parent: libc::pid_t, inherited: bool) {
+    // SwiftPM is started as group leader by process_group(0). Recheck that
+    // identity immediately before addressing the entire owned group.
+    if inherited && parent > 1 && unsafe { libc::getpgid(parent) } == parent {
+        unsafe {
+            libc::kill(-parent, libc::SIGKILL);
+        }
+    }
+}
+
+/// Find runner groups through verified direct children of SwiftPM. The list
+/// API takes a byte capacity but returns a count of pid_t entries.
 #[cfg(target_os = "macos")]
 fn kill_swift_children(parent: libc::pid_t) {
     let mut pids = vec![0 as libc::pid_t; 64];
@@ -188,6 +223,7 @@ fn kill_swift_children(parent: libc::pid_t) {
             pids.resize(pids.len() * 2, 0);
             continue;
         }
+        let mut inherited = false;
         for pid in pids.into_iter().take(count) {
             if pid <= 0 {
                 continue;
@@ -204,11 +240,10 @@ fn kill_swift_children(parent: libc::pid_t) {
                 )
             };
             if read == size as libc::c_int && info.pbi_ppid == parent as u32 {
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+                inherited |= kill_verified_swift_child(pid, parent);
             }
         }
+        kill_swift_parent_group(parent, inherited);
         return;
     }
 }
@@ -243,16 +278,16 @@ fn kill_swift_children(parent: libc::pid_t) {
                 .filter(|p| *p > 1),
         );
     }
+    let mut inherited = false;
     for pid in pids {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
         if linux_stat_parent(&stat) == Some(parent) {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
+            inherited |= kill_verified_swift_child(pid, parent);
         }
     }
+    kill_swift_parent_group(parent, inherited);
 }
 
 #[cfg(not(unix))]
@@ -1676,8 +1711,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn swift_timeout_reaps_resistant_child_before_signaling_parent() {
+    fn exercise_swift_runner_group(inherited: bool) {
         use std::os::unix::process::CommandExt;
         struct Cleanup {
             parent: std::process::Child,
@@ -1698,19 +1732,60 @@ mod tests {
                 }
             }
         }
+        fn identity(pid: i32) -> Option<(u64, u64, bool)> {
+            #[cfg(target_os = "macos")]
+            {
+                let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+                let size = std::mem::size_of::<libc::proc_bsdinfo>();
+                let n = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDTBSDINFO,
+                        0,
+                        (&mut info as *mut libc::proc_bsdinfo).cast(),
+                        size as libc::c_int,
+                    )
+                };
+                (n == size as libc::c_int).then_some((
+                    info.pbi_start_tvsec,
+                    info.pbi_start_tvusec,
+                    info.pbi_status != libc::SZOMB,
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (_, tail) = stat.rsplit_once(')')?;
+                let fields: Vec<_> = tail.split_whitespace().collect();
+                Some((fields.get(19)?.parse().ok()?, 0, *fields.first()? != "Z"))
+            }
+        }
+        fn same_running(pid: i32, original: (u64, u64, bool)) -> bool {
+            identity(pid).is_some_and(|now| now.0 == original.0 && now.1 == original.1 && now.2)
+        }
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
         let ready = dir.path().join("ready");
         let reaped = dir.path().join("reaped");
+        let helper_file = dir.path().join("helper.pid");
+        let runner = "trap '' INT TERM; /bin/sh -c 'trap \"\" INT TERM; echo ready > \"$1\"; exec /bin/sleep 3' sh \"$1\" & echo $! > \"$2\"; wait";
+        let inherited_script = "trap 'exit 0' INT; /bin/sh -c \"$4\" sh \"$2\" \"$5\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
         #[cfg(target_os = "macos")]
-        let script = "set -m; trap 'exit 0' INT; /bin/sh -c 'trap \"\" INT TERM; echo ready > \"$1\"; exec /bin/sleep 3' sh \"$2\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
+        let detached_script = "set -m; trap 'exit 0' INT; /bin/sh -c \"$4\" sh \"$2\" \"$5\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
         #[cfg(target_os = "linux")]
-        let script = "trap 'exit 0' INT; setsid /bin/sh -c 'trap \"\" INT TERM; echo ready > \"$1\"; exec /bin/sleep 3' sh \"$2\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
+        let detached_script = "trap 'exit 0' INT; setsid /bin/sh -c \"$4\" sh \"$2\" \"$5\" & echo $! > \"$1\"; wait; echo reaped > \"$3\"";
+        let script = if inherited {
+            inherited_script
+        } else {
+            detached_script
+        };
         let parent = Command::new("/bin/sh")
             .args(["-c", script, "sh"])
             .arg(&pid_file)
             .arg(&ready)
             .arg(&reaped)
+            .arg(runner)
+            .arg(&helper_file)
             .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1726,7 +1801,12 @@ mod tests {
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok());
             if let Some(pid) = pid {
-                if ready.is_file() {
+                if ready.is_file()
+                    && std::fs::read_to_string(&helper_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .is_some()
+                {
                     break pid;
                 }
             }
@@ -1738,15 +1818,54 @@ mod tests {
         };
         let parent_group = unsafe { libc::getpgid(cleanup.parent.id() as i32) };
         let child_group = unsafe { libc::getpgid(pid) };
-        assert!(parent_group > 0 && child_group > 0 && parent_group != child_group);
+        let helper: i32 = std::fs::read_to_string(&helper_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let helper_group = unsafe { libc::getpgid(helper) };
+        assert!(parent_group > 0 && child_group > 0);
+        assert_eq!(
+            parent_group == child_group,
+            inherited,
+            "unexpected runner process group"
+        );
+        assert_eq!(
+            helper_group, child_group,
+            "helper must share runner's group"
+        );
+        let child_identity = identity(pid).expect("runner identity");
+        let helper_identity = identity(helper).expect("helper identity");
         let (result, _) =
             wait_swift_measured(&mut cleanup.parent, Duration::from_millis(100)).unwrap();
         cleanup.waited = true;
         assert!(matches!(result, WaitResult::Timeout));
-        assert!(
-            reaped.is_file(),
-            "parent exited before reaping the resistant child"
-        );
+        if !inherited {
+            assert!(
+                reaped.is_file(),
+                "parent exited before reaping the resistant child"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while (same_running(pid, child_identity) || same_running(helper, helper_identity))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!same_running(pid, child_identity), "runner survived");
+        assert!(!same_running(helper, helper_identity), "helper survived");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn swift_timeout_stops_detached_runner_group_and_allows_reaping() {
+        exercise_swift_runner_group(false);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn swift_timeout_stops_inherited_runner_group() {
+        exercise_swift_runner_group(true);
     }
 
     #[test]
