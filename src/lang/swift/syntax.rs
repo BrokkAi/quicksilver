@@ -7,21 +7,22 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{Mutex, OnceLock},
 };
 
 use super::environment::{self, Environment};
 use crate::sitemap::SwiftShadows;
 
-const SOURCE: &str = include_str!("helper.swift");
+pub(super) const SOURCES: &[(&str, &str)] = &[
+    ("helper.swift", include_str!("helper.swift")),
+    ("index.swift", include_str!("index.swift")),
+    ("index.h", include_str!("index.h")),
+];
 static TOOLCHAINS: OnceLock<Mutex<BTreeMap<String, Toolchain>>> = OnceLock::new();
-static NEXT: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 struct Toolchain {
     host: PathBuf,
+    index_library: PathBuf,
     key: String,
 }
 
@@ -38,7 +39,10 @@ pub(crate) struct Function {
 }
 fn toolchain(env: &Environment) -> Result<Toolchain> {
     let mut hash = Sha256::new();
-    hash.update(SOURCE.as_bytes());
+    for (name, text) in SOURCES {
+        hash.update(name.as_bytes());
+        hash.update(text.as_bytes());
+    }
     hash.update(env.digest().as_bytes());
     let env_key = format!("{:x}", hash.finalize());
     let cache = TOOLCHAINS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -61,22 +65,21 @@ fn toolchain(env: &Environment) -> Result<Toolchain> {
         .pointer("/paths/runtimeResourcePath")
         .and_then(|v| v.as_str())
         .context("missing Swift runtimeResourcePath")?;
-    let host = Path::new(resource).join("host");
+    let resource = Path::new(resource);
+    let library = format!("libIndexStore.{}", std::env::consts::DLL_EXTENSION);
     let mut hash = Sha256::new();
     hash.update(env_key.as_bytes());
     hash.update(&output.stdout);
     let tc = Toolchain {
-        host,
+        host: resource.join("host"),
+        index_library: resource
+            .parent()
+            .context("invalid Swift resource directory")?
+            .join(library),
         key: format!("{:x}", hash.finalize()),
     };
     cache.lock().unwrap().insert(env_key, tc.clone());
     Ok(tc)
-}
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     let tc = toolchain(env)?;
@@ -88,21 +91,14 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     }
     let tmp_root = session.join("tmp");
     std::fs::create_dir_all(&tmp_root)?;
-    let dir = loop {
-        let dir = tmp_root.join(format!(
-            "swift-helper-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => break TempDir(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let src = dir.0.join("helper.swift");
-    let output_bin = dir.0.join("helper");
-    std::fs::write(&src, SOURCE)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("swift-helper-")
+        .tempdir_in(tmp_root)?;
+    let dir = scratch.path();
+    let output_bin = dir.join("helper");
+    for (name, contents) in SOURCES {
+        std::fs::write(dir.join(name), contents)?;
+    }
     let output = env
         .command("swiftc")
         .arg("-parse-as-library")
@@ -113,8 +109,11 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
         .args(["-Xlinker", "-rpath", "-Xlinker"])
         .arg(&tc.host)
         .arg("-module-cache-path")
-        .arg(dir.0.join("module-cache"))
-        .arg(&src)
+        .arg(dir.join("module-cache"))
+        .arg("-import-objc-header")
+        .arg(dir.join("index.h"))
+        .arg(dir.join("helper.swift"))
+        .arg(dir.join("index.swift"))
         .arg("-o")
         .arg(&output_bin)
         .output()
@@ -175,25 +174,48 @@ pub(crate) fn scan(session: &Path, source: &str) -> Result<Vec<Function>> {
 }
 
 #[derive(Deserialize)]
-struct Discovery {
-    shadows: SwiftShadows,
-    functions: Vec<Vec<Function>>,
+pub(super) struct Discovery {
+    pub shadows: SwiftShadows,
+    pub functions: Vec<Vec<Function>>,
+    pub needs_index: bool,
 }
 
-pub(crate) fn discover_target(
+/// Use the library from the same toolchain that produced the index.
+pub(super) fn ordinary_methods(
+    session: &Path,
+    store: &Path,
+    module: &str,
+    files: &[PathBuf],
+) -> Result<Vec<Vec<usize>>> {
+    let tc = toolchain(&environment::current()?)?;
+    let methods: Vec<Vec<usize>> = serde_json::from_value(call(
+        session,
+        serde_json::json!({"cmd":"index","source":"","index":{
+            "library":tc.index_library,"store":store,"module":module,"files":files
+        }}),
+    )?)?;
+    anyhow::ensure!(
+        methods.len() == files.len(),
+        "Swift index file count mismatch"
+    );
+    Ok(methods)
+}
+
+pub(super) fn discover_target(
     session: &Path,
     sources: &[String],
     indices: &[usize],
-) -> Result<(SwiftShadows, Vec<Vec<Function>>)> {
+    ordinary: Option<&[Vec<usize>]>,
+) -> Result<Discovery> {
     let result: Discovery = serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"discover", "source":"", "sources":sources, "indices":indices}),
+        serde_json::json!({"cmd":"discover", "source":"", "sources":sources, "indices":indices, "ordinary":ordinary}),
     )?)?;
     anyhow::ensure!(
         result.functions.len() == indices.len(),
         "SwiftSyntax discovery count mismatch"
     );
-    Ok((result.shadows, result.functions))
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -208,10 +230,11 @@ pub(crate) fn scan_batch(
     session: &Path,
     sources: &[&str],
     shadows: &SwiftShadows,
+    ordinary: &[usize],
 ) -> Result<Vec<Vec<Function>>> {
     let functions: Vec<Vec<Function>> = serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"scanBatch", "source":"", "sources":sources, "shadows":shadows}),
+        serde_json::json!({"cmd":"scanBatch", "source":"", "sources":sources, "shadows":shadows, "ordinary":[ordinary]}),
     )?)?;
     anyhow::ensure!(
         functions.len() == sources.len(),
@@ -237,11 +260,12 @@ pub(super) fn render(
     source: &str,
     arms: &RenderArms,
     shadows: &SwiftShadows,
+    ordinary: &[usize],
 ) -> Result<String> {
     let arms: Vec<_> = arms.iter().map(|(key, (site, variants))| serde_json::json!({"key":key,"site":site,"variants":variants})).collect();
     Ok(serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"render", "source":source, "arms":arms, "shadows":shadows}),
+        serde_json::json!({"cmd":"render", "source":source, "arms":arms, "shadows":shadows, "ordinary":[ordinary]}),
     )?)?)
 }
 

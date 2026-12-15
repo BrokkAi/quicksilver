@@ -660,9 +660,23 @@ fn capture_files(
                 .as_ref()
                 .and_then(|inputs| inputs.shadows.get(&site.package))
                 .with_context(|| format!("missing Swift type information for {}", site.package))?;
+            // A file mapped in multiple targets cannot borrow one target's proof
+            // for the others. Missing or mixed evidence stays conservative.
+            let same_target = ranges.iter().all(|range| {
+                map.site(range.site_id)
+                    .is_some_and(|other| other.package == site.package)
+            });
+            let ordinary = if same_target {
+                map.swift_inputs
+                    .as_ref()
+                    .map(|inputs| inputs.ordinary(&site.package, &rel))
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
             let split = |candidate: &str| {
                 crate::lang::swift::capture::split_swift(
-                    &original, candidate, ranges, session, shadows,
+                    &original, candidate, ranges, session, shadows, ordinary,
                 )
             };
             let bodies = match split(&edited) {
@@ -1398,7 +1412,7 @@ mod swift_capture_tests {
             end: f.body_end_byte,
         }];
         let shadows = Default::default();
-        let result = split_swift(original, edited, &ranges, session.path(), &shadows).unwrap();
+        let result = split_swift(original, edited, &ranges, session.path(), &shadows, &[]).unwrap();
         assert_eq!(result, vec![(1, "{ return #\"{ raw }\"# }".into())]);
         assert!(split_swift(
             original,
@@ -1406,6 +1420,7 @@ mod swift_capture_tests {
             &ranges,
             session.path(),
             &shadows,
+            &[],
         )
         .is_err());
     }
@@ -1437,7 +1452,8 @@ mod swift_capture_tests {
             &unsafe_method,
             &[range(safe)],
             session.path(),
-            &shadows
+            &shadows,
+            &[],
         )
         .is_err());
         assert!(split_swift(
@@ -1445,9 +1461,78 @@ mod swift_capture_tests {
             safe,
             &[range(&unsafe_method)],
             session.path(),
-            &shadows
+            &shadows,
+            &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn swift_capture_uses_original_ordinary_offsets_after_edits_shift_names() {
+        if std::process::Command::new("swiftc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let original = "// café\nstruct Item: Codable {\n    func flag() -> Bool { return true }\n    func touch() { print(1) }\n    func witness() -> Bool { return true }\n}\n";
+        let edited = original
+            .replace("{ return true }", "{ false /* longer edit */ }")
+            .replace("{ print(1) }", "{ print(2) }");
+        // Evidence is keyed by the UTF-8 byte offset of each original name token.
+        let ordinary = [
+            original.find("flag").unwrap(),
+            original.find("touch").unwrap(),
+        ];
+        let shadows = Default::default();
+        let scans = crate::lang::swift::syntax::scan_batch(
+            session.path(),
+            &[original, original],
+            &shadows,
+            &ordinary,
+        )
+        .unwrap();
+        let ranges: Vec<_> = scans[0]
+            .iter()
+            .enumerate()
+            .map(|(i, f)| BodyRange {
+                site_id: i as u32 + 1,
+                fqn: f.name.clone(),
+                start: f.body_start_byte,
+                end: f.body_end_byte,
+            })
+            .collect();
+        assert_eq!(ranges.len(), 3);
+        // The unproven witness remains explicit in this accepted edit.
+        let accepted = edited.replace(
+            "func witness() -> Bool { false /* longer edit */ }",
+            "func witness() -> Bool { return true }",
+        );
+        let changes = split_swift(
+            original,
+            &accepted,
+            &ranges,
+            session.path(),
+            &shadows,
+            &ordinary,
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().any(|(_, body)| body.contains("false")));
+        assert!(changes.iter().any(|(_, body)| body.contains("print(2)")));
+        // Evidence for other methods must not make an unproven witness eligible.
+        assert!(split_swift(
+            original,
+            &edited,
+            &ranges,
+            session.path(),
+            &shadows,
+            &ordinary
+        )
+        .is_err());
+        assert!(split_swift(original, &accepted, &ranges, session.path(), &shadows, &[]).is_err());
     }
 
     #[test]
@@ -1545,6 +1630,7 @@ mod swift_capture_tests {
             go_provenance: None,
             swift_inputs: Some(crate::sitemap::SwiftInputs {
                 shadows: BTreeMap::from([("p".into(), shadows)]),
+                ordinary_methods: BTreeMap::new(),
                 execution_digest: "test".into(),
                 fingerprint: "test".into(),
                 resolution: None,

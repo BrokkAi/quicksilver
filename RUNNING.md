@@ -114,12 +114,28 @@ by name. SwiftSyntax cannot resolve types imported from other modules.
 
 Swift can infer a result builder for a method that implements a protocol
 requirement. Adding an explicit return can silently disable that builder.
-Quicksilver skips methods declared directly in a type or extension with
-an inheritance clause unless it finds an explicit return in the method
-outside conditional compilation. This also excludes some ordinary methods,
-including methods on types that only conform to marker protocols. Check
-`dropped` for these exclusions. A method in a separate extension without
-an inheritance clause remains eligible.
+For a type or extension with an inheritance clause, Quicksilver uses
+the Swift compiler's index to distinguish ordinary methods from protocol
+implementations and overrides. For example, `struct Item: Codable` can
+have a handwritten `func isEmpty() -> Bool { count == 0 }` with both
+Boolean mutations. The compiler's synthesized Codable methods stay out
+of the map.
+
+`list` may build the package with SwiftPM when it needs this evidence.
+It doesn't run tests. `map` and `run` collect the index during the
+unmodified baseline build. This build uses a fresh scratch directory so
+an older conformance can't affect the results. Dependencies may rebuild.
+Regenerate existing Swift maps with `quicksilver map` after upgrading.
+
+If the index is unavailable or inconclusive, Quicksilver keeps the
+conservative rule for these declarations. Protocol implementations,
+overrides and unresolved methods need an explicit return at function
+scope outside conditional compilation. Removing that return in an edit
+can make the edit ineligible. Look for `potential implicit result builder
+witness` in the map's `dropped` entries. This can include requirements
+that don't use builders. The same caution applies to methods named
+`_body(configuration:)` and `_apply(to:)`, since the Swift index can
+omit their SwiftUI protocol links.
 
 When rewriting implicit returns, Quicksilver treats direct calls to
 `fatalError` and `preconditionFailure` as terminating the function.

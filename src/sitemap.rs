@@ -59,10 +59,23 @@ pub struct SwiftShadows {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwiftInputs {
     pub shadows: BTreeMap<String, SwiftShadows>,
+    /// Verified ordinary method name-token UTF-8 offsets, keyed by target and relative file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ordinary_methods: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
     pub execution_digest: String,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+}
+
+impl SwiftInputs {
+    pub fn ordinary(&self, target: &str, path: &str) -> &[usize] {
+        self.ordinary_methods
+            .get(target)
+            .and_then(|files| files.get(path))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -712,6 +725,27 @@ pub fn random_id() -> String {
 mod tests {
     use super::*;
     use crate::discover::ReturnKind;
+
+    #[test]
+    fn swift_ordinary_evidence_is_optional_and_scoped_to_target_and_file() {
+        let legacy = r#"{"shadows":{},"execution_digest":"e","fingerprint":"f"}"#;
+        let mut inputs: SwiftInputs = serde_json::from_str(legacy).unwrap();
+        assert!(inputs.ordinary("A", "a.swift").is_empty());
+        assert!(serde_json::to_value(&inputs)
+            .unwrap()
+            .get("ordinary_methods")
+            .is_none());
+        inputs.ordinary_methods.insert(
+            "A".into(),
+            BTreeMap::from([("a.swift".into(), vec![4, 17])]),
+        );
+        assert_eq!(inputs.ordinary("A", "a.swift"), &[4, 17]);
+        assert!(inputs.ordinary("B", "a.swift").is_empty());
+        assert!(inputs.ordinary("A", "b.swift").is_empty());
+        let roundtrip: SwiftInputs =
+            serde_json::from_value(serde_json::to_value(inputs).unwrap()).unwrap();
+        assert_eq!(roundtrip.ordinary("A", "a.swift"), &[4, 17]);
+    }
 
     fn decl(path: &str, fqn: &str, start: usize, end: usize, body: usize) -> FnDecl {
         FnDecl {

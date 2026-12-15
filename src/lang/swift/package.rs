@@ -11,6 +11,8 @@ pub(crate) struct Package {
     // SwiftPM compiles staged bindings too. Only tracked source files can
     // supply mutation sites, but every source contributes type declarations.
     pub sources: BTreeMap<String, Vec<String>>,
+    // SwiftPM normalizes target names such as "My-Lib" for the compiler.
+    pub modules: BTreeMap<String, String>,
     pub tracked: BTreeSet<String>,
     pub fingerprint: String,
     pub target: String,
@@ -559,6 +561,7 @@ pub(crate) fn prepare(
         .collect::<std::result::Result<_, _>>()?;
     let description = swift(&selected, "describe", resolution.is_some())?;
     let mut sources = BTreeMap::new();
+    let mut modules = BTreeMap::new();
     for target in description["targets"]
         .as_array()
         .context("missing Swift targets")?
@@ -569,6 +572,10 @@ pub(crate) fn prepare(
             continue;
         }
         let name = target["name"].as_str().context("target name")?;
+        modules.insert(
+            name.to_owned(),
+            target["c99name"].as_str().unwrap_or(name).to_owned(),
+        );
         let dir = Path::new(target["path"].as_str().context("target path")?);
         let mut files = Vec::new();
         for source in target["sources"].as_array().context("target sources")? {
@@ -591,6 +598,7 @@ pub(crate) fn prepare(
     }
     Ok(Package {
         sources,
+        modules,
         tracked,
         target,
         resolution,

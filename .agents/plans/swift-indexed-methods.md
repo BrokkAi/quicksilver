@@ -15,8 +15,10 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 
 - [x] (2026-12-15 21:04Z) Probed Swift 6.4.4 on macOS with an imported builder protocol, separate extension conformance, ordinary helpers and the Codable reproduction.
 - [x] (2026-12-15 21:40Z) Assigned the index reader, SwiftPM build support, SwiftSyntax policy, capture and CLI tests to parallel workers.
-- [ ] Connect compiler evidence to discovery, recorded maps, capture and rendering.
-- [ ] Verify native tests and actual SwiftPM workflows including conservative fallback.
+- [x] (2026-12-15 21:46Z) Connected compiler evidence to discovery, recorded maps, capture and rendering.
+- [x] (2026-12-15 21:51Z) Passed native tests, library tests, the first CLI campaign, the existing Swift end-to-end test and the staged-binding test. Reproduced missing witness metadata on an SDK protocol and added a regression.
+- [x] (2026-12-15 21:53Z) Verified conservative fallback on an unbuildable package after a successful indexed campaign. Confirmed 297 library tests passed, two ignored, and native capture tests cover conditional branches and constrained extension identities.
+- [ ] Verify the final SDK case through the CLI and confirm packaged sources.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -26,6 +28,10 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 An index store contains records for files and units that describe which records belong to a compilation. An incremental build leaves old records on disk. A method can implement a requirement through a conformance declared in another file. The compiler can record that relationship at the extension instead of at the method definition. Joining the records for the current target by the compiler's stable symbol identifier handles that case.
 
 The Swift symbol graph option for skipping protocol implementations still emitted a documented builder witness in a probe. Searching a dumped syntax tree for builder temporaries missed an empty body and caught unrelated nested closures.
+
+The [IndexStore limitations documented by outskirts](https://outskirts.dev/docs/troubleshooting/#known-swift-bugs) include missing relations on two SwiftUI requirements. A Swift 6.4.4 scratch build on this host confirmed the issue for TextFieldStyle. The compiler recorded an implicit ViewBuilder.buildBlock call but only a childOf relation on the method. ButtonStyle.makeBody and imported custom builder requirements with an opaque return, a default implementation or a leading underscore all had the expected overrideOf relation. The reader withholds evidence for the two affected spellings, including when an explicit return already suppresses builder inference.
+
+SwiftPM can normalize a target name such as Fixture-Model to Fixture_Model. Select the compiler module via the target's c99name from swift package describe. IndexStore line numbers are unreliable in CR-only files. The reader accepts CRLF and withholds evidence for bare carriage returns.
 
 
 ## Decision Log
@@ -40,12 +46,15 @@ The Swift symbol graph option for skipping protocol implementations still emitte
 - Decision: Keep potentially affected witnesses excluded if no unconditional function-scope return is present. Apply evidence only to the same declaration when its body shifts.
   Rationale: A witness relation does not tell us which requirement carries a result builder. An edited body may remove the return that suppressed inference in the original.
   Date/Author: 2026-12-15, Codex.
+- Decision: Compile the unmodified baseline in a fresh SwiftPM scratch directory separate from the instrumented build. Resolve current target units by exact path and require one per source even when only some files were selected.
+  Rationale: An index can retain older records. Separate scratch space costs dependency build time but avoids relying on timestamps or the layout of incremental caches.
+  Date/Author: 2026-12-15, Codex.
 
 
 ## Outcomes & Retrospective
 
 
-The design limits changes to Swift and its saved inputs. Unknown or ambiguous methods retain the existing drop reason. Ordinary non-builder protocol witnesses without an explicit return remain a conservative exclusion.
+The design limits behavior changes to Swift and its saved inputs. The CLI fixture recovered both Boolean mutations of Item.isEmpty and ordinary Void methods. Both built-in and edited variants were caught by the test suite. Implicit builder bodies still produced 13 and removing the explicit return on a witness was rejected. Unknown or ambiguous methods retain the existing drop reason. Ordinary non-builder protocol witnesses without an explicit return remain a conservative exclusion.
 
 
 ## Context and Orientation
@@ -84,10 +93,10 @@ From the repository root with the pinned Rust toolchain and Swift 6 host librari
     cargo fmt --all --check
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked --lib
-    cargo test --locked --test swift --test swift_binding
-    cargo package --locked --list
+    cargo test --locked --test swift --test swift_binding --test swift_index
+    cargo package --allow-dirty --locked --list
 
-Include the new index integration test target when separate. Check that the Swift reader and header are in the package. Use the default Cargo setup and leave the Rust build cache configuration unchanged.
+Check that the Swift reader and header are in the package. Use the default Cargo setup and leave the Rust build cache configuration unchanged.
 
 
 ## Validation and Acceptance
@@ -114,3 +123,5 @@ In the initial probe, both Item.isEmpty and a Void helper had only the parent re
 The Swift function `ordinaryMethods(library:store:module:files:)` returns one array of byte offsets per input file. The Rust adapter validates the shape. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
 
 Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation before integration.
+
+Revision 2, 2026-12-15. Recorded the integrated design, standalone SwiftPM probes and the SDK regression discovered during verification.

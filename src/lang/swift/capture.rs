@@ -12,10 +12,11 @@ pub(crate) fn split_swift(
     ranges: &[BodyRange],
     session: &Path,
     shadows: &crate::sitemap::SwiftShadows,
+    ordinary: &[usize],
 ) -> Result<Vec<(u32, String)>> {
     use crate::lang::swift::syntax::scan_batch;
     use anyhow::{ensure, Context};
-    let scans = scan_batch(session, &[original, edited], shadows)?;
+    let scans = scan_batch(session, &[original, edited], shadows, ordinary)?;
     let before = &scans[0];
     let after = &scans[1];
     let mut pairs = Vec::new();

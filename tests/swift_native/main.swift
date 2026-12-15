@@ -7,11 +7,13 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String) {
 }
 func request(
   _ cmd: String, _ source: String = "", sources: [String]? = nil,
-  arms: [Arm]? = nil, shadows: ShadowInfo? = nil, version: Int = 1, indices: [Int]? = nil
+  arms: [Arm]? = nil, shadows: ShadowInfo? = nil, version: Int = 1, indices: [Int]? = nil,
+  ordinary: [[Int]]? = nil
 ) -> Request {
   Request(
     version: version, cmd: cmd, source: source, arms: arms, sources: sources, shadows: shadows,
-    indices: indices ?? (cmd == "discover" ? sources.map { Array($0.indices) } : nil))
+    indices: indices ?? (cmd == "discover" ? sources.map { Array($0.indices) } : nil),
+    ordinary: ordinary)
 }
 func json(_ value: Any) throws -> Data {
   try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
@@ -48,6 +50,7 @@ struct NativeTests {
     let sources = [source, sibling, extensionSource]
     let result = try run(request("discover", sources: sources)) as! [String: Any]
     let shadows = try decoded(result["shadows"]!, as: ShadowInfo.self)
+    check(result["needs_index"] as? Bool == true, "selected dropped witness must need index")
     let batches = result["functions"] as! [[Any]]
     let rescans = try run(request("scanBatch", sources: sources, shadows: shadows))
     let rescanData = try json(rescans)
@@ -82,6 +85,8 @@ struct NativeTests {
     let emptySelection =
       try run(request("discover", sources: selectionSources, indices: [])) as! [String: Any]
     check((emptySelection["functions"] as! [[Any]]).isEmpty, "empty selection must not scan files")
+    check(emptySelection["needs_index"] as? Bool == false, "empty selection must not need index")
+    check(selected["needs_index"] as? Bool == false, "eligible functions must not need index")
     let functions = try decoded(batches[0], as: [Function].self)
     func find(_ name: String) -> Function {
       guard let function = functions.first(where: { $0.name.contains(name) }) else {
@@ -128,6 +133,195 @@ struct NativeTests {
     do {
       _ = try run(request("scan", source, version: 2))
       fatalError("accepted unknown protocol")
+    } catch {}
+
+    // The supplied offsets are compiler-index evidence for names in the original source.
+    // Non-ASCII text ahead of declarations makes byte-vs-character offsets observable.
+    let prefix = String(repeating: " ", count: 300)
+    let policySource = """
+      // 🧪
+      @resultBuilder struct BBuilder {
+        static func buildBlock(_ xs: Int...) -> Int { xs.reduce(10, +) }
+      }
+      protocol B { @BBuilder func built() -> Int; @BBuilder func witness() -> Int }
+      struct C: B {
+        func pad() -> Int { return 1\(prefix) }
+        func flag() -> Bool { true }
+        func noop() { print(1) }
+        func built() -> Int { 1; 2 }
+        func explicit() -> Int { return 3 }
+        func witness() -> Int { return 3 }
+      }
+      precondition(C().built() == 13 && C().witness() == 3 && C().explicit() == 3)
+      """
+    func nameOffset(_ text: String, _ name: String) -> Int {
+      let range = text.range(of: "func " + name + "(", options: .backwards)!
+      return text[..<range.lowerBound].utf8.count + "func ".utf8.count
+    }
+    let flagOffset = nameOffset(policySource, "flag")
+    let voidOffset = nameOffset(policySource, "noop")
+    let explicitOffset = nameOffset(policySource, "explicit")
+    let proof = [flagOffset, voidOffset, explicitOffset]
+    let policyShadows = targetShadows([policySource])
+    let withProof = try decoded(
+      run(request("scan", policySource, shadows: policyShadows, ordinary: [proof])),
+      as: [Function].self)
+    func get(_ functions: [Function], _ name: String) -> Function {
+      functions.first { $0.name.contains("." + name + "(") }!
+    }
+    check(get(withProof, "flag").dropped == nil, "proven Bool helper was dropped")
+    check(get(withProof, "noop").dropped == nil, "proven Void helper was dropped")
+    check(get(withProof, "built").dropped == guardReason, "builder should remain excluded")
+    let withoutProof = try decoded(
+      run(request("scan", policySource, shadows: policyShadows)), as: [Function].self)
+    check(get(withoutProof, "flag").dropped == guardReason, "missing evidence must be conservative")
+    let wrongOffset = try decoded(
+      run(request("scan", policySource, shadows: policyShadows, ordinary: [[flagOffset - 1]])),
+      as: [Function].self)
+    check(get(wrongOffset, "flag").dropped == guardReason, "non-exact evidence must be ignored")
+    let policyDiscover =
+      try run(request("discover", sources: [policySource, sibling], ordinary: [proof, []]))
+      as! [String: Any]
+    check(policyDiscover["needs_index"] as? Bool == true, "dropped builder must need index")
+    let withoutBuilder =
+      try run(request("discover", sources: [policySource, sibling], indices: [1])) as! [String: Any]
+    check(withoutBuilder["needs_index"] as? Bool == false, "unselected witness must not need index")
+    let discoveredPolicy = try decoded(
+      (policyDiscover["functions"] as! [[Any]])[0], as: [Function].self)
+    check(
+      get(discoveredPolicy, "flag").dropped == nil
+        && get(discoveredPolicy, "built").dropped == guardReason, "discovery proof alignment")
+    let flagBody = get(withProof, "flag").bodyStartByte
+    let flagRender =
+      try run(
+        request(
+          "render", policySource,
+          arms: [Arm(key: flagBody, site: 9, variants: [["flag", "{ false }"]])],
+          shadows: policyShadows, ordinary: [proof])) as! String
+    check(flagRender.contains("__QuicksilverRuntime.site_\(flagBody)"), "proven helper must render")
+    do {
+      _ = try run(
+        request(
+          "render", policySource, arms: [Arm(key: flagBody, site: 9, variants: [])],
+          shadows: policyShadows))
+      fatalError("render must reject the helper without proof")
+    } catch {}
+    let shift = nameOffset(policySource, "built") - flagOffset
+    check(shift > 0 && shift < prefix.utf8.count, "collision fixture padding")
+    let shifted = policySource.replacingOccurrences(
+      of: prefix, with: String(repeating: " ", count: prefix.count - shift)
+    )
+    .replacingOccurrences(
+      of: "func explicit() -> Int { return 3 }", with: "func explicit() -> Int { 3 }"
+    )
+    .replacingOccurrences(
+      of: "func witness() -> Int { return 3 }", with: "func witness() -> Int { 3 }")
+    check(
+      nameOffset(shifted, "built") == flagOffset, "fixture must collide with prior proof offset")
+    let capture = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [policySource, shifted], shadows: policyShadows, ordinary: [proof])),
+      as: [[Function]].self)
+    check(
+      get(capture[1], "flag").dropped == nil && get(capture[1], "noop").dropped == nil,
+      "shifted proofs must follow unique identities")
+    check(
+      get(capture[1], "built").dropped == guardReason, "colliding offset must not certify a builder"
+    )
+    check(
+      get(capture[1], "explicit").dropped == nil,
+      "proven ordinary method must retain evidence after removing an explicit return")
+    check(
+      get(capture[1], "witness").dropped == guardReason,
+      "unproven witness must be excluded after removing an explicit return")
+    let conditional = """
+      struct D: Codable {
+      #if A
+      func same() -> Bool { true }
+      #else
+      func same() -> Bool { false }
+      #endif
+      }
+      """
+    let conditionalShadows = targetShadows([conditional])
+    let conditionalProof = nameOffset(conditional, "same")  // Last occurrence: #else.
+    let conditionalEdit = conditional.replacingOccurrences(of: "{ true }", with: "{ 1 == 1 }")
+    let conditionalScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [conditional, conditional, conditionalEdit],
+          shadows: conditionalShadows, ordinary: [[conditionalProof]])), as: [[Function]].self)
+    for scan in conditionalScans {
+      let first = scan.first { $0.name.contains("[#if A]") }!
+      let second = scan.first { $0.name.contains("[#else]") }!
+      check(first.dropped == guardReason, "unproven conditional branch must remain excluded")
+      check(second.dropped == nil, "proven branch must survive unchanged and shifted edits")
+    }
+
+    // Identical raw names in the same context are genuinely ambiguous even if
+    // they appear in distinct #if directives.
+    let duplicate = """
+      struct D: Codable {
+      #if A
+      func same() -> Bool { true }
+      #endif
+      #if A
+      func same() -> Bool { false }
+      #endif
+      }
+      """
+    let duplicateShadows = targetShadows([duplicate])
+    let duplicateProof = nameOffset(duplicate, "same")
+    let duplicates = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [duplicate, duplicate],
+          shadows: duplicateShadows, ordinary: [[duplicateProof]])), as: [[Function]].self)
+    check(
+      duplicates[1].allSatisfy { $0.dropped == guardReason },
+      "same-context ambiguity must never transfer proof")
+
+    let unique = "struct D: Codable { func same() -> Bool { true } }"
+    let ambiguous =
+      "struct D: Codable { func same() -> Bool { true }; func same() -> Bool { false } }"
+    let uniqueShadows = targetShadows([unique])
+    let becameAmbiguous = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [unique, ambiguous], shadows: uniqueShadows,
+          ordinary: [[nameOffset(unique, "same")]])), as: [[Function]].self)
+    check(
+      becameAmbiguous[1].allSatisfy { $0.dropped == guardReason },
+      "proof must not transfer when the edit introduces ambiguity")
+    let wasAmbiguous = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [ambiguous, unique], shadows: uniqueShadows,
+          ordinary: [[nameOffset(ambiguous, "same")]])), as: [[Function]].self)
+    check(
+      wasAmbiguous[1].allSatisfy { $0.dropped == guardReason },
+      "proof must not transfer when the original was ambiguous")
+
+    let constrained = """
+      struct Box<T> {}
+      extension Box: Codable where T == Int { func value() -> Bool { true } }
+      extension Box: Codable where T == String { func value() -> Bool { false } }
+      """
+    let constrainedShadows = targetShadows([constrained])
+    let constrainedProof = nameOffset(constrained, "value")
+    let constrainedEdit = constrained.replacingOccurrences(of: "{ true }", with: "{ 1 == 1 }")
+    let constrainedScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [constrained, constrainedEdit],
+          shadows: constrainedShadows, ordinary: [[constrainedProof]])), as: [[Function]].self)
+    check(
+      constrainedScans[1][0].dropped == guardReason && constrainedScans[1][1].dropped == nil,
+      "distinct extension constraints must preserve only the matching proof")
+    do {
+      _ = try run(request("discover", sources: [policySource, sibling], ordinary: [proof]))
+      fatalError("misaligned proof arrays must be rejected")
     } catch {}
 
     // Exercise the isolated policy directly with hypothetical compiler evidence.
@@ -180,6 +374,8 @@ struct NativeTests {
         executable.terminationStatus == 0,
         "\(binary.lastPathComponent) fixture failed with mutant \(mutant ?? "off")")
     }
+    let policyBinary = try compileFixture(policySource, name: "policy-fixture")
+    try runFixture(policyBinary, mutant: nil)
     let originalBinary = try compileFixture(source, name: "fixture")
     try runFixture(originalBinary, mutant: nil)
     let renderedBinary = try compileFixture(rendered, name: "rendered-fixture")
@@ -213,6 +409,15 @@ struct NativeTests {
     let wireResult = envelope["value"] as! [String: Any]
     let wireFunctions = try json(wireResult["functions"]!)
     check(wireFunctions == discoveryData, "wire discovery differs from native API")
+    let (proofStatus, proofData) = try wire([
+      "version": 1, "cmd": "scan", "source": policySource, "ordinary": [proof],
+    ])
+    check(proofStatus == 0, "helper wire proof scan failed")
+    let proofEnvelope = try JSONSerialization.jsonObject(with: proofData) as! [String: Any]
+    let wireProof = try decoded(proofEnvelope["value"]!, as: [Function].self)
+    check(
+      get(wireProof, "flag").dropped == nil && get(wireProof, "built").dropped == guardReason,
+      "wire evidence must certify only the intended method")
     let (badStatus, _) = try wire(["version": 2, "cmd": "scan", "source": source])
     check(badStatus != 0, "wire accepted unsupported version")
     print("Swift helper wire protocol tests passed")

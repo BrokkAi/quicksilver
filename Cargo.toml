@@ -12,7 +12,7 @@ keywords = ["mutation-testing", "cargo", "testing"]
 categories = ["development-tools::testing", "command-line-utilities"]
 # Only what builds and documents the tool. Tests, fixtures, research notes
 # and benchmark scripts stay in the repository.
-include = ["src/**/*.rs", "src/**/*.go", "!src/**/*_test.go", "src/lang/go/go.mod", "src/**/*.swift", "Cargo.toml", "Cargo.lock", "README.md", "RUNNING.md", "LICENSE"]
+include = ["src/**/*.rs", "src/**/*.go", "!src/**/*_test.go", "src/lang/go/go.mod", "src/**/*.swift", "src/lang/swift/index.h", "Cargo.toml", "Cargo.lock", "README.md", "RUNNING.md", "LICENSE"]
 
 [lib]
 name = "cargo_quicksilver"
@@ -45,13 +45,11 @@ serde_json = "1"
 sha2 = "0.10"
 shell-words = "1.1"
 syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit"] }
+tempfile = "3"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wait-timeout = "0.2"
-
-[dev-dependencies]
-tempfile = "3"
 
 # Line tables only: enough for backtraces, much smaller than full debuginfo.
 [profile.dev]

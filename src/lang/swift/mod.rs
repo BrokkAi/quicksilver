@@ -44,7 +44,7 @@ fn execution_digest(cfg: &Config) -> Result<String> {
         &cfg.sandbox_dir,
         cfg.timeout_floor,
         &cfg.test_budget,
-        include_str!("helper.swift"),
+        syntax::SOURCES,
     ))?))
 }
 
@@ -104,6 +104,26 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         .as_deref()
         .map(|spec| crate::discover::diff_lines(&cfg.repo_root, spec))
         .transpose()?;
+    // Records from previous builds can outlive a changed conformance. Only
+    // consult units produced for this unmodified checkout and configuration.
+    let baseline = tempfile::Builder::new()
+        .prefix("swift-index-")
+        .tempdir_in(&paths.runs)?;
+    let listing = name == "list";
+    let (tests, baseline_store) = if listing {
+        (Vec::new(), None)
+    } else {
+        eprintln!("checking Swift baseline in {}", worker.display());
+        test_run::indexed_baseline(cfg, &worker, baseline.path())?
+    };
+    // A list can still report syntactically safe methods if the package
+    // doesn't build. Share one attempt across targets that need the index.
+    let list_store = std::cell::LazyCell::new(|| {
+        test_run::list_index(cfg, &worker, baseline.path())
+            .inspect_err(|err| eprintln!("warning: cannot index Swift package, retaining conservative exclusions: {err:#}"))
+            .ok()
+    });
+    let mut ordinary_methods = BTreeMap::new();
     let mut sites = Vec::new();
     let mut dropped = Vec::new();
     let mut mutants = Vec::new();
@@ -116,14 +136,14 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         // An extension can use a generic parameter declared in another
         // source file, and a staged binding can shadow a standard type.
         // Limit mutations only after analyzing the entire compiled target.
-        let contents = sources
+        let paths_in_target = sources
             .iter()
-            .map(|path| {
-                Ok(std::fs::read_to_string(worktree::checked_source_path(
-                    &worker, path,
-                )?)?)
-            })
+            .map(|path| worktree::checked_source_path(&worker, path))
             .collect::<Result<Vec<_>>>()?;
+        let contents = paths_in_target
+            .iter()
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
         let indices: Vec<_> = sources
             .iter()
             .enumerate()
@@ -132,9 +152,47 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                     .then_some(i)
             })
             .collect();
-        let (types, discovered) = syntax::discover_target(&paths.session, &contents, &indices)
-            .with_context(|| format!("scan Swift target {target}"))?;
-        for (index, functions) in indices.into_iter().zip(discovered) {
+        if indices.is_empty() {
+            continue;
+        }
+        let scan = |ordinary: Option<&[Vec<usize>]>| {
+            syntax::discover_target(&paths.session, &contents, &indices, ordinary)
+                .with_context(|| format!("scan Swift target {target}"))
+        };
+        let initial = listing.then(|| scan(None)).transpose()?;
+        let store = match &initial {
+            Some(result) if result.needs_index => list_store.as_deref(),
+            Some(_) => None,
+            None => baseline_store.as_deref(),
+        };
+        let evidence = store.and_then(|dir| {
+            syntax::ordinary_methods(&paths.session, dir, &package.modules[target], &paths_in_target)
+                .inspect_err(|err| eprintln!("warning: cannot read Swift index for {target}, retaining conservative exclusions: {err:#}"))
+                .ok()
+        });
+        let discovered = match (initial, evidence.as_deref()) {
+            (Some(result), None) => result,
+            (_, ordinary) => scan(ordinary)?,
+        };
+        if let Some(mut evidence) = evidence {
+            for &i in &indices {
+                if evidence[i].is_empty() {
+                    continue;
+                }
+                let path = &sources[i];
+                let source = contents[i].as_bytes();
+                ensure!(
+                    files.get(path) == Some(&crate::util::sha256_bytes(source))
+                        && source == std::fs::read(&paths_in_target[i])?,
+                    "Swift source changed during indexing: {path}"
+                );
+                ordinary_methods
+                    .entry(target.clone())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(path.clone(), std::mem::take(&mut evidence[i]));
+            }
+        }
+        for (index, functions) in indices.into_iter().zip(discovered.functions) {
             let path = &sources[index];
             if let Some(reason) = functions
                 .first()
@@ -188,7 +246,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 });
             }
         }
-        shadows.insert(target.clone(), types);
+        shadows.insert(target.clone(), discovered.shadows);
     }
     for (site, (id, salt)) in sites
         .iter_mut()
@@ -197,10 +255,11 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         site.site_id = id;
         site.salt = salt;
     }
-    let map = SiteMap {
+    let mut map = SiteMap {
         language: Language::Swift,
         swift_inputs: Some(sitemap::SwiftInputs {
             shadows,
+            ordinary_methods,
             execution_digest: execution_digest(cfg)?,
             fingerprint: package.fingerprint,
             resolution: package.resolution.map(String::from_utf8).transpose()?,
@@ -223,7 +282,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         crate_roots: Default::default(),
         test_packages: vec![],
         build_env: Default::default(),
-        tests: vec![],
+        tests,
         hits: Default::default(),
         cpu_secs_by_test: Default::default(),
         not_green: vec![],
@@ -235,6 +294,9 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         run_dir: paths.runs.join(name),
         map_secs: 0.0,
     };
+    if !listing {
+        check_baseline(cfg, &mut map, baseline.path())?;
+    }
     Ok((map, mutants))
 }
 
@@ -312,8 +374,14 @@ pub(crate) fn compile(
             .shadows
             .get(target)
             .context("missing Swift target type information")?;
-        let rendered = syntax::render(&cfg.paths().session, &source, &edits, shadows)
-            .with_context(|| format!("instrument {path}"))?;
+        let rendered = syntax::render(
+            &cfg.paths().session,
+            &source,
+            &edits,
+            shadows,
+            inputs.ordinary(target, path),
+        )
+        .with_context(|| format!("instrument {path}"))?;
         std::fs::write(file, rendered)?;
     }
     let mut tests = test_run::build_and_list(cfg, worker, run_dir)?;
@@ -351,15 +419,13 @@ fn retain_slowest(tests: &mut [TestInfo], sample: &SiteRecording) {
     }
 }
 
-fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Result<()> {
-    eprintln!("checking Swift baseline in {}", map.worker.display());
-    map.tests = test_run::build_and_list(cfg, &map.worker, &map.run_dir)?;
+fn check_baseline(cfg: &Config, map: &mut SiteMap, run_dir: &Path) -> Result<()> {
     map.skipped_tests = crate::index::drop_skipped(cfg, &mut map.tests)?;
     map.tests.sort_by(|a, b| a.id.cmp(&b.id));
     let mut skipped = None;
     for _ in 0..cfg.baseline_runs.max(1) {
         let baseline =
-            green(cfg, &map.worker, &map.run_dir, &map.tests).context("Swift baseline failed")?;
+            green(cfg, &map.worker, run_dir, &map.tests).context("Swift baseline failed")?;
         retain_slowest(&mut map.tests, &baseline);
         ensure!(
             skipped.as_ref().is_none_or(|ids| *ids == baseline.skipped),
@@ -371,6 +437,10 @@ fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Re
         eprintln!("Swift baseline skipped {id}");
         map.skipped_tests.push(id);
     }
+    Ok(())
+}
+
+fn record(cfg: &Config, map: &mut SiteMap, arms: &[(u32, String, String)]) -> Result<()> {
     eprintln!(
         "recording {} Swift sites with {} tests",
         map.sites.len(),

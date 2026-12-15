@@ -22,6 +22,12 @@ struct ShadowInfo: Codable {
   var generics: [String: [String]]
   var aliases: [String]?
 }
+struct IndexRequest: Codable {
+  var library: String
+  var store: String
+  var module: String
+  var files: [String]
+}
 struct Request: Codable {
   var version: Int
   var cmd: String
@@ -30,6 +36,8 @@ struct Request: Codable {
   var sources: [String]?
   var shadows: ShadowInfo?
   var indices: [Int]?
+  var ordinary: [[Int]]?
+  var index: IndexRequest?
 }
 
 // Inspect the entire file, including signatures, closures, and inactive #if clauses.
@@ -131,9 +139,10 @@ func typePathComponents(_ type: TypeSyntax) -> [String] {
   return []
 }
 
-// Syntax alone cannot resolve imported protocol requirements. Keep that uncertainty
-// explicit so a future compiler-backed caller can supply evidence without changing
-// the shared engine or duplicating the eligibility rules.
+// Syntax alone cannot resolve imported protocol requirements. The index can
+// provide positive evidence that a method is not a protocol witness.
+let potentialBuilderReason = "potential implicit result builder witness"
+
 enum BuilderContext {
   case unknown
   case provenNotBuilder
@@ -191,7 +200,7 @@ func eligibility(
   } else if nearestHasInheritance == true && !hasDefiniteReturn
     && builderContext != .provenNotBuilder
   {
-    reason = "potential implicit result builder witness"
+    reason = potentialBuilderReason
   } else if node.modifiers.contains(where: {
     ["distributed"].contains($0.name.text)
   }) {
@@ -237,11 +246,14 @@ func eligibility(
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
   let typeNames: TypeNameFinder
+  let ordinary: Set<Int>
+  var nameOffsets: [Int] = []
   var functions: [Function] = []
   var contexts: [[String]] = []
   var bodies: [Int: (CodeBlockSyntax, Bool)] = [:]
-  init(_ source: String, _ typeNames: TypeNameFinder) {
+  init(_ source: String, _ typeNames: TypeNameFinder, ordinary: Set<Int> = []) {
     self.typeNames = typeNames
+    self.ordinary = ordinary
     self.lineStarts =
       [0] + source.utf8.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil }
     super.init(viewMode: .sourceAccurate)
@@ -330,10 +342,12 @@ final class Collector: SyntaxVisitor {
       (isStatic ? "static " : "") + node.name.text + generic + "(" + labels + ")"
       + effects + result + constraints
     let name = (scopes.reversed() + [member]).joined(separator: ".")
+    let nameOffset = node.name.positionAfterSkippingLeadingTrivia.utf8Offset
     let decision = eligibility(
       node: node, body: body, typeNames: typeNames, shadowed: shadowed,
       genericNames: genericNames, throughAlias: throughAlias, local: local,
-      nearestHasInheritance: nearestHasInheritance, hasDefiniteReturn: hasDefiniteReturn)
+      nearestHasInheritance: nearestHasInheritance, hasDefiniteReturn: hasDefiniteReturn,
+      builderContext: ordinary.contains(nameOffset) ? .provenNotBuilder : .unknown)
     let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
     let bs = body.leftBrace.positionAfterSkippingLeadingTrivia.utf8Offset
     let be = body.rightBrace.endPositionBeforeTrailingTrivia.utf8Offset
@@ -351,6 +365,7 @@ final class Collector: SyntaxVisitor {
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
         dropped: decision.reason))
+    nameOffsets.append(nameOffset)
     contexts.append(Array(context.reversed()))
     if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }
     return .skipChildren
@@ -478,6 +493,13 @@ func swiftLiteral(_ value: String) -> String {
 struct Discovery: Encodable {
   var shadows: ShadowInfo
   var functions: [[Function]]
+  var needsIndex: Bool
+
+  init(shadows: ShadowInfo, functions: [[Function]]) {
+    self.shadows = shadows
+    self.functions = functions
+    self.needsIndex = functions.joined().contains { $0.dropped == potentialBuilderReason }
+  }
 }
 
 func targetShadows(_ sources: [String]) -> ShadowInfo {
@@ -493,7 +515,9 @@ func targetShadows(_ sources: [String]) -> ShadowInfo {
   return info
 }
 
-func collect(_ source: String, shadows: ShadowInfo?) -> (Collector, String?) {
+func collect(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) -> (
+  Collector, String?
+) {
   let tree = Parser.parse(source: source)
   let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
   if let shadows {
@@ -504,13 +528,13 @@ func collect(_ source: String, shadows: ShadowInfo?) -> (Collector, String?) {
     }
   }
   typeNames.walk(tree)
-  let visitor = Collector(source, typeNames)
+  let visitor = Collector(source, typeNames, ordinary: ordinary)
   visitor.walk(tree)
   return (visitor, locationUse(tree))
 }
 
-func scan(_ source: String, shadows: ShadowInfo?) -> [Function] {
-  let (visitor, location) = collect(source, shadows: shadows)
+func scan(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) -> [Function] {
+  let (visitor, location) = collect(source, shadows: shadows, ordinary: ordinary)
   if let location {
     for index in visitor.functions.indices {
       visitor.functions[index].dropped = "file contains \(location)"
@@ -538,6 +562,47 @@ func scan(_ source: String, shadows: ShadowInfo?) -> [Function] {
   return visitor.functions
 }
 
+// Proof belongs to the original declaration, not a byte position in an edit.
+// Match the raw declaration name and syntax context without concatenating them;
+// transfer only unique matches on both sides.
+private struct CaptureIdentity: Hashable {
+  var name: String
+  var context: [String]
+}
+
+func editedOrdinary(
+  original: Collector, edited: Collector, ordinary: Set<Int>
+) -> Set<Int> {
+  func identities(_ collector: Collector) -> [CaptureIdentity] {
+    collector.functions.indices.map {
+      CaptureIdentity(name: collector.functions[$0].name, context: collector.contexts[$0])
+    }
+  }
+  let before = identities(original)
+  let after = identities(edited)
+  var originalCounts: [CaptureIdentity: Int] = [:]
+  var editedCounts: [CaptureIdentity: Int] = [:]
+  for identity in before { originalCounts[identity, default: 0] += 1 }
+  for identity in after { editedCounts[identity, default: 0] += 1 }
+  let proven = Set(
+    before.enumerated().compactMap { index, identity in
+      ordinary.contains(original.nameOffsets[index]) && originalCounts[identity] == 1
+        && editedCounts[identity] == 1 ? identity : nil
+    })
+  return Set(
+    after.enumerated().compactMap { index, identity in
+      proven.contains(identity) ? edited.nameOffsets[index] : nil
+    })
+}
+
+func ordinaryLists(_ request: Request, count: Int) throws -> [[Int]] {
+  guard let ordinary = request.ordinary else { return Array(repeating: [], count: count) }
+  guard ordinary.count == count else {
+    throw NSError(domain: "invalid ordinary evidence count", code: 1)
+  }
+  return ordinary
+}
+
 func encodeValue<T: Encodable>(_ value: T) throws -> Any {
   let encoder = JSONEncoder()
   encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -547,15 +612,33 @@ func encodeValue<T: Encodable>(_ value: T) throws -> Any {
 func run(_ request: Request) throws -> Any {
   guard request.version == 1 else { throw NSError(domain: "unsupported protocol version", code: 1) }
   switch request.cmd {
+  case "index":
+    guard let index = request.index else {
+      throw NSError(domain: "missing index request", code: 1)
+    }
+    return try ordinaryMethods(
+      library: index.library, store: index.store, module: index.module, files: index.files)
   case "types":
     return try encodeValue(targetShadows(request.sources ?? []))
   case "scan":
-    return try encodeValue(scan(request.source, shadows: request.shadows))
+    let ordinary = try ordinaryLists(request, count: 1)
+    return try encodeValue(
+      scan(request.source, shadows: request.shadows, ordinary: Set(ordinary[0])))
   case "scanBatch":
     guard let sources = request.sources, let shadows = request.shadows else {
       throw NSError(domain: "missing batch sources or shadows", code: 1)
     }
-    return try encodeValue(sources.map { scan($0, shadows: shadows) })
+    let ordinary = Set(try ordinaryLists(request, count: 1)[0])
+    if ordinary.isEmpty { return try encodeValue(sources.map { scan($0, shadows: shadows) }) }
+    guard let source = sources.first else { return try encodeValue([[Function]]()) }
+    let (original, _) = collect(source, shadows: shadows)
+    var functions = [scan(source, shadows: shadows, ordinary: ordinary)]
+    for edit in sources.dropFirst() {
+      let (edited, _) = collect(edit, shadows: shadows)
+      let proof = editedOrdinary(original: original, edited: edited, ordinary: ordinary)
+      functions.append(scan(edit, shadows: shadows, ordinary: proof))
+    }
+    return try encodeValue(functions)
   case "discover":
     guard let sources = request.sources, let indices = request.indices else {
       throw NSError(domain: "missing discovery sources or indices", code: 1)
@@ -563,20 +646,27 @@ func run(_ request: Request) throws -> Any {
     guard indices.allSatisfy({ sources.indices.contains($0) }),
       zip(indices, indices.dropFirst()).allSatisfy({ $0 < $1 })
     else { throw NSError(domain: "invalid discovery indices", code: 1) }
+    let ordinary = try ordinaryLists(request, count: sources.count)
     let shadows = targetShadows(sources)
     return try encodeValue(
       Discovery(
         shadows: shadows,
-        functions: indices.map { scan(sources[$0], shadows: shadows) }))
+        functions: indices.map { scan(sources[$0], shadows: shadows, ordinary: Set(ordinary[$0])) })
+    )
   case "render":
-    return try render(request.source, arms: request.arms ?? [], shadows: request.shadows)
+    let ordinary = try ordinaryLists(request, count: 1)
+    return try render(
+      request.source, arms: request.arms ?? [], shadows: request.shadows, ordinary: Set(ordinary[0])
+    )
   default:
     throw NSError(domain: "unknown command", code: 1)
   }
 }
 
-func render(_ source: String, arms: [Arm], shadows: ShadowInfo?) throws -> String {
-  let (visitor, location) = collect(source, shadows: shadows)
+func render(_ source: String, arms: [Arm], shadows: ShadowInfo?, ordinary: Set<Int> = []) throws
+  -> String
+{
+  let (visitor, location) = collect(source, shadows: shadows, ordinary: ordinary)
   if let location, !arms.isEmpty {
     throw NSError(domain: "cannot instrument file containing \(location)", code: 1)
   }

@@ -78,7 +78,9 @@ git and Go 1.21 or newer on `PATH`; it does not need mbx or cargo-nextest.
 from source with Cargo requires Rust; a prebuilt binary does not.
 
 For Swift packages, use Git and a Swift 6 toolchain with SwiftPM,
-SwiftParser and SwiftSyntax. On macOS, select Xcode's command-line tools.
+SwiftParser and SwiftSyntax. Quicksilver also uses the toolchain's
+`libIndexStore` when available to recognize ordinary methods on conforming
+types and subclasses. On macOS, select Xcode's command-line tools.
 
 
 ## Results on real projects
@@ -290,7 +292,8 @@ From a repository checkout, run the checks for the backend you're changing.
 The Go and Swift checks run independently of Cargo. The Swift script uses
 Python 3 to locate the Swift 6 toolchain's host libraries. For an end-to-end
 check through the CLI, run `cargo test --test edited` for Rust,
-`cargo test --test go_campaign` for Go or `cargo test --test swift` for Swift.
+`cargo test --test go_campaign` for Go or
+`cargo test --test swift --test swift_binding --test swift_index` for Swift.
 
 ## License
 
