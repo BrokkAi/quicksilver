@@ -5,7 +5,10 @@ use std::{
     process::{Command, Output},
 };
 
-const SOURCE: &str = r#"import Sibling
+const SOURCE: &str = r##"import Sibling
+
+// #column in a comment and a string is not a source-location expression.
+private let columnText = "#column"
 
 public struct Store {
     public init() {}
@@ -39,7 +42,9 @@ public actor Counter {
         return siblingValue()
     }
 }
-"#;
+"##;
+
+const COLUMN_SOURCE: &str = "public func sourceColumn() -> Int { return #column }\npublic func excludedValue() -> Int { return 9 }\n";
 
 fn write(root: &Path, path: &str, content: &str) {
     let path = root.join(path);
@@ -135,6 +140,9 @@ fn swiftpm_cli_end_to_end() {
         "nested/Package.swift",
         r#"// swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+precondition(ProcessInfo.processInfo.environment["FIXTURE_INHERITED"] == nil)
+precondition(ProcessInfo.processInfo.environment["FIXTURE_BUILD"] == "build-ok")
 let package = Package(
     name: "Fixture",
     platforms: [.macOS(.v15)],
@@ -164,11 +172,13 @@ let package = Package(name: "Sibling", platforms: [.macOS(.v15)],
     );
     let source_path = "nested/target/Fixture.swift";
     write(&root, source_path, SOURCE);
+    write(&root, "nested/target/Column.swift", COLUMN_SOURCE);
     write(
         &root,
         "nested/Tests/FixtureTests/FixtureTests.swift",
         &r#"import XCTest
 import Testing
+import Foundation
 @testable import Fixture
 
 final class FixtureTests: XCTestCase {
@@ -177,6 +187,9 @@ final class FixtureTests: XCTestCase {
         XCTAssertTrue(result)
         _ = platformFlag()
         XCTAssertEqual(sourceLine(), __SOURCE_LINE__)
+        XCTAssertEqual(sourceColumn(), __SOURCE_COLUMN__)
+        XCTAssertNil(ProcessInfo.processInfo.environment["FIXTURE_INHERITED"])
+        XCTAssertEqual(ProcessInfo.processInfo.environment["FIXTURE_TEST"], "test-ok")
     }
 }
 
@@ -197,8 +210,13 @@ final class FixtureTests: XCTestCase {
                 .unwrap()
                 + 1)
             .to_string(),
+        )
+        .replace(
+            "__SOURCE_COLUMN__",
+            &(COLUMN_SOURCE.find("#column").unwrap() + 1).to_string(),
         ),
     );
+    let mut fixture_config = String::from("[build-env]\nFIXTURE_BUILD = 'build-ok'\n");
     // The helper must use the compiler selected by [build-env], both when
     // discovering the toolchain and when compiling the SwiftSyntax helper.
     #[cfg(unix)]
@@ -229,16 +247,14 @@ final class FixtureTests: XCTestCase {
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        write(
-            &root,
-            "nested/quicksilver.toml",
-            &format!(
-                "[build-env]\nPATH = {}\n",
-                serde_json::to_string(path.to_str().unwrap()).unwrap()
-            ),
-        );
+        fixture_config.push_str(&format!(
+            "PATH = {}\n",
+            serde_json::to_string(path.to_str().unwrap()).unwrap()
+        ));
         log
     };
+    fixture_config.push_str("[test-env]\nFIXTURE_TEST = 'test-ok'\n");
+    write(&root, "nested/quicksilver.toml", &fixture_config);
     git(&root, &["init", "-q"]);
     git(&root, &["add", "."]);
     git(
@@ -259,6 +275,7 @@ final class FixtureTests: XCTestCase {
             .current_dir(&root)
             .env("HOME", &home)
             .env("TMPDIR", &temp)
+            .env("FIXTURE_INHERITED", "must-not-leak")
             .args(["--lang", "swift", "--manifest-path", "nested/Package.swift"])
             .args(args)
             .output()
@@ -283,7 +300,17 @@ final class FixtureTests: XCTestCase {
         );
         fs::write(&compiler_log, "").unwrap();
     }
+    assert!(
+        String::from_utf8_lossy(&list.stderr)
+            .contains("skipping target/Column.swift: file contains #column"),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
     let list = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        !list.contains("sourceColumn()") && !list.contains("excludedValue()"),
+        "{list}"
+    );
     let platform_ids: std::collections::BTreeSet<_> = list
         .lines()
         .filter(|line| line.contains("platformValue()"))
@@ -318,6 +345,12 @@ final class FixtureTests: XCTestCase {
     let map_path = find_sitemap(&root.join(".git")).expect("Swift sitemap missing");
     let map = json(&map_path);
     let sites = map["sites"].as_array().unwrap();
+    assert!(
+        !sites.iter().any(|s| s["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("Column.swift"))),
+        "{map}"
+    );
     let site = |name: &str| {
         sites
             .iter()
@@ -371,6 +404,18 @@ final class FixtureTests: XCTestCase {
     write(&root, source_path, &caught);
     must(&["build"]);
     write(&root, source_path, SOURCE);
+    let stale = run(&["--timeout-floor-ms", "6001", "test"]);
+    assert!(
+        !stale.status.success(),
+        "changed timeout must not reuse saved state: {}",
+        String::from_utf8_lossy(&stale.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&stale.stderr)
+            .contains("Swift environment or test settings changed"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
     let edited_report = tmp.path().join("edited.json");
     must(&["--json", edited_report.to_str().unwrap(), "test"]);
     let edited = json(&edited_report);

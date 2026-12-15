@@ -23,6 +23,21 @@ struct Request: Codable {
   var arms: [Arm]?
 }
 
+// Inspect the entire file, including signatures, closures, and inactive #if clauses.
+final class ColumnFinder: SyntaxVisitor {
+  var found = false
+  override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind {
+    if node.macroName.text == "column" { found = true }
+    return .visitChildren
+  }
+}
+
+func containsColumn(_ tree: some SyntaxProtocol) -> Bool {
+  let finder = ColumnFinder(viewMode: .sourceAccurate)
+  finder.walk(tree)
+  return finder.found
+}
+
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
   var functions: [Function] = []
@@ -260,7 +275,14 @@ func run(_ request: Request) throws -> Any {
   let tree = Parser.parse(source: request.source)
   let visitor = Collector(request.source)
   visitor.walk(tree)
+  let hasColumn = containsColumn(tree)
   if request.cmd == "scan" {
+    if hasColumn {
+      for index in visitor.functions.indices {
+        visitor.functions[index].dropped = "file contains #column"
+        visitor.functions[index].replacements = []
+      }
+    }
     // Qualify duplicate declarations without changing unique names.
     var totals: [String: Int] = [:]
     for function in visitor.functions { totals[function.name, default: 0] += 1 }
@@ -284,6 +306,9 @@ func run(_ request: Request) throws -> Any {
     return try JSONSerialization.jsonObject(with: encoder.encode(visitor.functions))
   }
   guard request.cmd == "render" else { throw NSError(domain: "unknown command", code: 1) }
+  guard !hasColumn || (request.arms ?? []).isEmpty else {
+    throw NSError(domain: "cannot instrument file containing #column", code: 1)
+  }
   var bytes = Array(request.source.utf8)
   var edits: [(Int, Int, String)] = []
   var seen = Set<Int>()
@@ -301,6 +326,10 @@ func run(_ request: Request) throws -> Any {
         variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
         variant[1].trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}")
       else { throw NSError(domain: "invalid replacement", code: 1) }
+      let variantTree = Parser.parse(source: "func __qs() " + variant[1])
+      guard !containsColumn(variantTree) else {
+        throw NSError(domain: "replacement contains #column", code: 1)
+      }
       let replacement = addReturn(variant[1], isVoid)
         .replacingOccurrences(of: "\r\n", with: "\r")
         .replacingOccurrences(of: "\n", with: "\r")

@@ -19,6 +19,7 @@ A developer working in a mixed Rust and Swift repository can select one Package.
 - [x] (2026-12-15 03:50Z) Covered conditional declarations, test crashes and mixed edits raised during review.
 - [x] (2026-12-15 03:54Z) Verified termination of a separate XCTest process that ignored interrupts on macOS.
 - [x] (2026-12-15 04:05Z) Checked pinned SwiftPM dependencies, staged resources, source locations, custom targets, configured toolchain selection and simulated Linux process handling.
+- [x] (2026-12-15 04:16Z) Validated the controlled Swift environment, timeout changes, explicit source columns and partially tracked frameworks.
 
 ## Surprises & Discoveries
 
@@ -45,6 +46,8 @@ On 2026-12-15 Codex chose to disambiguate duplicate function names with declarat
 On 2026-12-15 Codex chose to interrupt SwiftPM first so that it can forward the signal and reap the test. On macOS, after a one-second grace period, check which direct children still belong to SwiftPM before terminating them. Keep the timeout verdict when the test exits during the grace period.
 
 On 2026-12-15 Codex chose to store the resolved dependencies with the coverage map. A fresh worktree must build the same dependency graph as the original coverage run. A version range in Package.swift alone cannot establish that. A resumed test also needs the resource bundles used in the instrumented build.
+
+On 2026-12-15 the user selected a controlled Swift environment. Keep both workflows, pass a fixed set of inherited variables plus configured inputs to Swift commands and include timeout settings in the execution digest. Skip files with explicit #column expressions because inserting the switch moved a probe from column 31 to 125. Merge ignored library payloads into the committed framework tree on setup and validate the complete snapshot on resume.
 
 ## Outcomes & Retrospective
 
@@ -97,7 +100,7 @@ Repeat map on a clean commit and build after editing a function in the user's ch
 
 The following summaries are from the first complete smoke runs and checks. For the Go environment test on this host use a temporary Go installation on PATH and TMPDIR=/private/tmp. The camera tests depend on an optional external data set.
 
-    cargo test --locked --lib       256 passed, 2 ignored
+    cargo test --locked --lib       261 passed, 2 ignored
     cargo test --locked --test swift       1 passed
     AutocullAppleKit       92 sites, 23 tests, 2 skipped
     AutocullUI             33 sites, 13 tests
@@ -128,3 +131,5 @@ Updated 2026-12-15 after testing the review fixes and inspecting SwiftPM process
 Updated 2026-12-15 with macOS timeout recovery and the confirmed AppleKit crash verdict.
 
 Updated 2026-12-15 to record dependency pinning and the second review checks.
+
+Updated 2026-12-15 after the design check-in. The Swift CLI fixture confirmed that the manifest and tests received configured variables while unrelated inherited variables stayed out. Changing the timeout floor invalidated saved results. An edited test retry rejected a modified Package.resolved. A separate local xcframework fixture failed before the fix because libNative.a was ignored. After the fix its staged library had the same SHA-256 as the source, and the test caught the mutation.

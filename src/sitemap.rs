@@ -50,6 +50,7 @@ pub struct MapSite {
 /// has no committed lockfile. The fingerprint also covers these bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwiftInputs {
+    pub execution_digest: String,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,

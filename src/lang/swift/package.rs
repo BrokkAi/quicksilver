@@ -43,15 +43,8 @@ fn relative(base: &Path, path: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-// Hash a tree deterministically. Copy only when requested; all resolved paths must
-// remain within the supplied root. The depth limit also rejects symlink cycles.
-fn artifact(
-    src: &Path,
-    dst: Option<&Path>,
-    root: &Path,
-    hash: &mut Sha256,
-    depth: usize,
-) -> Result<()> {
+// Hash the completed snapshot, rejecting symlinks outside the worker tree.
+fn artifact(src: &Path, root: &Path, hash: &mut Sha256, depth: usize) -> Result<()> {
     if depth > 64 {
         bail!("artifact nesting or symlink cycle: {}", src.display());
     }
@@ -63,9 +56,6 @@ fn artifact(
     }
     if resolved.is_dir() {
         hash.update(b"directory\0");
-        if let Some(dst) = dst {
-            std::fs::create_dir_all(dst)?;
-        }
         let mut entries = std::fs::read_dir(&resolved)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -73,23 +63,11 @@ fn artifact(
             let name = name.to_str().context("non-UTF8 artifact name")?;
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
-            let child_dst = dst.map(|p| p.join(name));
-            artifact(&entry.path(), child_dst.as_deref(), root, hash, depth + 1)?;
+            artifact(&entry.path(), root, hash, depth + 1)?;
         }
     } else if resolved.is_file() {
         hash.update(b"file\0");
-        // Hash the exact snapshot SwiftPM will read, even when a sibling
-        // build replaces the input between discovery and copying.
-        let snapshot = if let Some(dst) = dst {
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&resolved, dst)?;
-            dst
-        } else {
-            &resolved
-        };
-        let mut file = std::fs::File::open(snapshot)?;
+        let mut file = std::fs::File::open(&resolved)?;
         let mut file_hash = Sha256::new();
         let mut buf = [0u8; 65536];
         loop {
@@ -122,10 +100,113 @@ fn safe_destination(tree: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-fn swift(cfg: &crate::config::Config, package: &Path, verb: &str, pinned: bool) -> Result<Value> {
-    let mut cmd = Command::new("swift");
+// Populate only missing entries. Existing worker files are never overwritten;
+// on resume every entry in the existing generation must already be present.
+fn materialize_artifact(
+    src: &Path,
+    dst: &Path,
+    original: &Path,
+    tree: &Path,
+    materialize: bool,
+    depth: usize,
+) -> Result<()> {
+    if depth > 64 {
+        bail!("artifact nesting or symlink cycle: {}", src.display());
+    }
+    let source = src
+        .canonicalize()
+        .with_context(|| format!("resolving {}", src.display()))?;
+    if !source.starts_with(original) {
+        bail!("artifact escapes repository: {}", src.display());
+    }
+    let exists = match std::fs::symlink_metadata(dst) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if exists {
+        let resolved = dst
+            .canonicalize()
+            .with_context(|| format!("resolving {}", dst.display()))?;
+        if !resolved.starts_with(tree) {
+            bail!("worker artifact escapes repository: {}", dst.display());
+        }
+        if source.is_dir() != resolved.is_dir() || source.is_file() != resolved.is_file() {
+            bail!("worker artifact has incompatible type: {}", dst.display());
+        }
+    } else {
+        if !materialize {
+            bail!(
+                "existing Swift generation is missing artifact: {}",
+                dst.display()
+            );
+        }
+        safe_destination(tree, dst.strip_prefix(tree)?)?;
+        if source.is_dir() {
+            std::fs::create_dir_all(dst)?;
+        } else if source.is_file() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut input = std::fs::File::open(&source)?;
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.set_permissions(input.metadata()?.permissions())?;
+        } else {
+            bail!("unsupported artifact: {}", src.display());
+        }
+    }
+    if source.is_dir() {
+        let mut entries = std::fs::read_dir(&source)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            materialize_artifact(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                original,
+                tree,
+                materialize,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ignored_entries(original: &Path, requested: &Path) -> Result<Vec<PathBuf>> {
+    let bytes = output(
+        Command::new("git")
+            .current_dir(original)
+            .args([
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ])
+            .arg(requested),
+    )?;
+    bytes
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let name = std::str::from_utf8(p).context("non-UTF8 ignored artifact")?;
+            let path = relative(Path::new(""), Path::new(name))?;
+            if !path.starts_with(requested) {
+                bail!("ignored artifact escapes requested path: {name}");
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+fn swift(package: &Path, verb: &str, pinned: bool) -> Result<Value> {
+    let mut cmd = super::environment::current().command("swift");
     cmd.current_dir(package)
-        .envs(&cfg.build_env)
         .args(["package", "--package-path"])
         .arg(package)
         .args(["--manifest-cache", "none"]);
@@ -177,6 +258,16 @@ fn install_resolution(tree: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+fn verify_resolution(tree: &Path, rel: &Path, expected: &[u8]) -> Result<()> {
+    safe_destination(tree, rel)?;
+    let existing = std::fs::read(tree.join(rel))
+        .context("existing Swift generation is missing Package.resolved")?;
+    if existing != expected {
+        bail!("existing Swift generation has altered Package.resolved");
+    }
+    Ok(())
+}
+
 fn remote_dependency(dep: &Value) -> Result<bool> {
     if dep.get("fileSystem").is_some() {
         Ok(false)
@@ -192,6 +283,7 @@ pub(crate) fn prepare(
     worker: &Path,
     pinned: Option<&[u8]>,
     resolve: bool,
+    materialize: bool,
 ) -> Result<Package> {
     let original = crate::worktree::repo_of(&cfg.repo_root)?
         .toplevel
@@ -212,17 +304,16 @@ pub(crate) fn prepare(
     let lock_rel = selected_rel.join("Package.resolved");
     safe_destination(&tree, &lock_rel)?;
     if let Some(bytes) = pinned {
-        install_resolution(&tree, &lock_rel, bytes)?;
+        if materialize {
+            install_resolution(&tree, &lock_rel, bytes)?;
+        } else {
+            verify_resolution(&tree, &lock_rel, bytes)?;
+        }
     }
     let mut hash = Sha256::new();
-    hash.update(output(
-        Command::new("swift").envs(&cfg.build_env).arg("--version"),
-    )?);
-    let target_info = output(
-        Command::new("swift")
-            .envs(&cfg.build_env)
-            .arg("-print-target-info"),
-    )?;
+    let env = super::environment::current();
+    hash.update(output(env.command("swift").arg("--version"))?);
+    let target_info = output(env.command("swift").arg("-print-target-info"))?;
     let target_json: Value =
         serde_json::from_slice(&target_info).context("parsing swift target info")?;
     let target = target_json["target"]["triple"]
@@ -230,7 +321,6 @@ pub(crate) fn prepare(
         .context("missing Swift target triple")?
         .to_owned();
     hash.update(&target_info);
-    hash.update(serde_json::to_vec(&cfg.build_env)?);
     let mut pending = vec![selected_rel.clone()];
     let mut seen = BTreeSet::new();
     let mut has_remote = false;
@@ -242,7 +332,7 @@ pub(crate) fn prepare(
         if !package.canonicalize()?.starts_with(&tree) {
             bail!("package escapes worker tree");
         }
-        let manifest = swift(cfg, &package, "dump-package", false)?;
+        let manifest = swift(&package, "dump-package", false)?;
         for dep in manifest["dependencies"].as_array().into_iter().flatten() {
             has_remote |= remote_dependency(dep)?;
             if let Some(local) = dep["fileSystem"].as_array() {
@@ -271,47 +361,50 @@ pub(crate) fn prepare(
                 let name = path.to_str().context("non-UTF8 artifact path")?;
                 hash.update((name.len() as u64).to_le_bytes());
                 hash.update(name.as_bytes());
-                // Existing artifacts, including tracked symlinks, are read only.
-                // Resolving them still must not leave the worker tree.
                 if std::fs::symlink_metadata(&dst).is_ok() {
-                    artifact(&dst, None, &tree, &mut hash, 0)?;
+                    // Only ignored paths are overlaid on tracked directories.
+                    for entry in ignored_entries(&original, &path)? {
+                        materialize_artifact(
+                            &original.join(&entry),
+                            &tree.join(&entry),
+                            &original,
+                            &tree,
+                            materialize,
+                            0,
+                        )?;
+                    }
                 } else {
-                    safe_destination(&tree, &path)?;
-                    artifact(&original.join(&path), Some(&dst), &original, &mut hash, 0)?;
+                    materialize_artifact(
+                        &original.join(&path),
+                        &dst,
+                        &original,
+                        &tree,
+                        materialize,
+                        0,
+                    )?;
                 }
+                artifact(&dst, &tree, &mut hash, 0)?;
             }
         }
         // Generated ignored Swift can be required for describing FFI packages.
         if has_local_binary {
-            let mut git = Command::new("git");
-            git.current_dir(&original)
-                .args([
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                    "--",
-                ])
-                .arg(rel.join("Sources"));
-            for file in output(&mut git)?
-                .split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-            {
-                let name = std::str::from_utf8(file).context("non-UTF8 ignored source")?;
+            for path in ignored_entries(&original, &rel.join("Sources"))? {
+                let name = path.to_str().context("non-UTF8 ignored source")?;
                 if !name.ends_with(".swift") {
                     continue;
                 }
-                let path = relative(Path::new(""), Path::new(name))?;
                 let dst = tree.join(&path);
                 hash.update((name.len() as u64).to_le_bytes());
                 hash.update(name.as_bytes());
-                if std::fs::symlink_metadata(&dst).is_ok() {
-                    artifact(&dst, None, &tree, &mut hash, 0)?;
-                } else {
-                    safe_destination(&tree, &path)?;
-                    artifact(&original.join(&path), Some(&dst), &original, &mut hash, 0)?;
-                }
+                materialize_artifact(
+                    &original.join(&path),
+                    &dst,
+                    &original,
+                    &tree,
+                    materialize,
+                    0,
+                )?;
+                artifact(&dst, &tree, &mut hash, 0)?;
             }
         }
     }
@@ -319,11 +412,13 @@ pub(crate) fn prepare(
         if let Some(bytes) = pinned {
             Some(bytes.to_vec())
         } else if resolve {
+            if !materialize {
+                bail!("existing Swift generation requires pinned Package.resolved");
+            }
             safe_destination(&tree, &lock_rel)?;
             output(
-                Command::new("swift")
+                env.command("swift")
                     .current_dir(&selected)
-                    .envs(&cfg.build_env)
                     .args(["package", "--package-path"])
                     .arg(&selected)
                     .args(["--manifest-cache", "none", "resolve"]),
@@ -357,7 +452,7 @@ pub(crate) fn prepare(
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8(p.to_vec()))
         .collect::<std::result::Result<_, _>>()?;
-    let description = swift(cfg, &selected, "describe", resolution.is_some())?;
+    let description = swift(&selected, "describe", resolution.is_some())?;
     let mut sources = BTreeMap::new();
     for target in description["targets"]
         .as_array()
@@ -423,6 +518,100 @@ mod tests {
         std::fs::write(tree.path().join(lock), b"old").unwrap();
         install_resolution(tree.path(), lock, b"pinned\n").unwrap();
         assert_eq!(std::fs::read(tree.path().join(lock)).unwrap(), b"pinned\n");
+    }
+
+    #[test]
+    fn validation_requires_exact_existing_resolution() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = Path::new("Package.resolved");
+        assert!(verify_resolution(tree.path(), path, b"pinned").is_err());
+        std::fs::write(tree.path().join(path), b"changed").unwrap();
+        assert!(verify_resolution(tree.path(), path, b"pinned").is_err());
+        std::fs::write(tree.path().join(path), b"pinned").unwrap();
+        verify_resolution(tree.path(), path, b"pinned").unwrap();
+    }
+
+    #[test]
+    fn overlays_missing_binary_without_overwriting_and_checks_resume() {
+        let original = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        let original_root = original.path().canonicalize().unwrap();
+        let worker_root = worker.path().canonicalize().unwrap();
+        let src = original_root.as_path().join("Framework");
+        let dst = worker_root.as_path().join("Framework");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("metadata"), b"original").unwrap();
+        std::fs::write(dst.join("metadata"), b"tracked").unwrap();
+        std::fs::write(src.join("binary"), b"binary").unwrap();
+        assert!(materialize_artifact(
+            &src.join("binary"),
+            &dst.join("binary"),
+            original_root.as_path(),
+            worker_root.as_path(),
+            false,
+            0
+        )
+        .is_err());
+        materialize_artifact(
+            &src.join("binary"),
+            &dst.join("binary"),
+            original_root.as_path(),
+            worker_root.as_path(),
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dst.join("metadata")).unwrap(), b"tracked");
+        let mut first = Sha256::new();
+        artifact(&dst, worker_root.as_path(), &mut first, 0).unwrap();
+        materialize_artifact(
+            &src.join("binary"),
+            &dst.join("binary"),
+            original_root.as_path(),
+            worker_root.as_path(),
+            false,
+            0,
+        )
+        .unwrap();
+        let mut second = Sha256::new();
+        artifact(&dst, worker_root.as_path(), &mut second, 0).unwrap();
+        assert_eq!(first.finalize(), second.finalize());
+        std::fs::remove_file(dst.join("binary")).unwrap();
+        assert!(materialize_artifact(
+            &src.join("binary"),
+            &dst.join("binary"),
+            original_root.as_path(),
+            worker_root.as_path(),
+            false,
+            0
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_artifact_symlink_outside_tree() {
+        let original = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        let original_root = original.path().canonicalize().unwrap();
+        let worker_root = worker.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("binary"), b"outside").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("binary"),
+            original_root.as_path().join("binary"),
+        )
+        .unwrap();
+        assert!(materialize_artifact(
+            &original_root.as_path().join("binary"),
+            &worker_root.as_path().join("binary"),
+            original_root.as_path(),
+            worker_root.as_path(),
+            true,
+            0
+        )
+        .is_err());
     }
 
     #[cfg(unix)]

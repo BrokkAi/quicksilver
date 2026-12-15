@@ -511,6 +511,8 @@ pub fn configure(cfg: &Config, paths: &Paths) -> Result<()> {
     let mut settings = Settings::new(parent, cfg.test_env.clone(), &RealDirs::from_env())?;
     configure_go(&mut settings, cfg)?;
     if cfg.language == crate::lang::Language::Swift {
+        settings.fixed.clear();
+        settings.copies.clear();
         settings.swift_fixed = cfg
             .build_env
             .iter()

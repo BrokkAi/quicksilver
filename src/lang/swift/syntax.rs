@@ -3,16 +3,17 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
+
+use super::environment::{self, Environment};
 
 const SOURCE: &str = include_str!("helper.swift");
 static TOOLCHAINS: OnceLock<Mutex<BTreeMap<String, Toolchain>>> = OnceLock::new();
@@ -34,79 +35,17 @@ pub(crate) struct Function {
     pub replacements: Vec<String>,
     pub dropped: Option<String>,
 }
-struct Environment {
-    values: BTreeMap<OsString, OsString>,
-    overrides: BTreeSet<OsString>,
-}
-
-fn effective_environment(
-    mut values: BTreeMap<OsString, OsString>,
-    overrides: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Environment {
-    let mut names = BTreeSet::new();
-    for (name, value) in overrides {
-        names.insert(name.clone());
-        values.insert(name, value);
-    }
-    Environment {
-        values,
-        overrides: names,
-    }
-}
-
-/// CLI operations configure the sandbox before using SwiftSyntax. Standalone
-/// callers without configured settings use the inherited environment.
-fn environment() -> Environment {
-    let overrides = crate::sandbox::current()
-        .map(|settings| {
-            settings
-                .swift_environment()
-                .iter()
-                .map(|(k, v)| (OsString::from(k.as_str()), OsString::from(v.as_str())))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    effective_environment(std::env::vars_os().collect(), overrides)
-}
-
-fn environment_key(env: &Environment) -> String {
+fn toolchain(env: &Environment) -> Result<Toolchain> {
     let mut hash = Sha256::new();
     hash.update(SOURCE.as_bytes());
-    for (key, value) in &env.values {
-        let name = key.to_string_lossy();
-        let toolchain_input = matches!(
-            name.as_ref(),
-            "PATH"
-                | "DEVELOPER_DIR"
-                | "TOOLCHAINS"
-                | "SDKROOT"
-                | "CC"
-                | "CXX"
-                | "CPATH"
-                | "LIBRARY_PATH"
-        ) || name.starts_with("SWIFT_")
-            || name.starts_with("DYLD_")
-            || name.starts_with("LD_");
-        if !toolchain_input && !env.overrides.contains(key) {
-            continue;
-        }
-        for part in [key.as_encoded_bytes(), value.as_encoded_bytes()] {
-            hash.update((part.len() as u64).to_le_bytes());
-            hash.update(part);
-        }
-    }
-    format!("{:x}", hash.finalize())
-}
-
-fn toolchain(env: &Environment) -> Result<Toolchain> {
-    let env_key = environment_key(env);
+    hash.update(env.digest().as_bytes());
+    let env_key = format!("{:x}", hash.finalize());
     let cache = TOOLCHAINS.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some(tc) = cache.lock().unwrap().get(&env_key).cloned() {
         return Ok(tc);
     }
-    let output = Command::new("swiftc")
-        .env_clear()
-        .envs(&env.values)
+    let output = env
+        .command("swiftc")
         .arg("-print-target-info")
         .output()
         .context("run swiftc -print-target-info")?;
@@ -163,9 +102,8 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     let src = dir.0.join("helper.swift");
     let output_bin = dir.0.join("helper");
     std::fs::write(&src, SOURCE)?;
-    let output = Command::new("swiftc")
-        .env_clear()
-        .envs(&env.values)
+    let output = env
+        .command("swiftc")
         .arg("-I")
         .arg(&tc.host)
         .arg("-L")
@@ -189,10 +127,9 @@ fn helper(session: &Path, env: &Environment) -> Result<PathBuf> {
     Ok(target)
 }
 fn call(session: &Path, request: serde_json::Value) -> Result<serde_json::Value> {
-    let env = environment();
-    let mut child = Command::new(helper(session, &env)?)
-        .env_clear()
-        .envs(&env.values)
+    let env = environment::current();
+    let mut child = env
+        .command(helper(session, &env)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -264,20 +201,30 @@ exit 1
         let trace = temp.path().join("trace");
         let mut values = BTreeMap::new();
         values.insert("PATH".into(), bin.into_os_string());
-        values.insert("QS_SWIFT_TEST_TRACE".into(), trace.clone().into_os_string());
-        let first_env = effective_environment(
+        let first_env = Environment::from_values(
             values.clone(),
-            [("QS_SWIFT_TEST_SETTING".into(), "first".into())],
+            [
+                ("QS_SWIFT_TEST_TRACE".into(), trace.clone().into_os_string()),
+                ("QS_SWIFT_TEST_SETTING".into(), "first".into()),
+            ],
         );
         let first = helper(temp.path(), &first_env).unwrap();
         values.insert("UNRELATED_SESSION_VARIABLE".into(), "different".into());
-        let same_env = effective_environment(
+        let same_env = Environment::from_values(
             values.clone(),
-            [("QS_SWIFT_TEST_SETTING".into(), "first".into())],
+            [
+                ("QS_SWIFT_TEST_TRACE".into(), trace.clone().into_os_string()),
+                ("QS_SWIFT_TEST_SETTING".into(), "first".into()),
+            ],
         );
         assert_eq!(helper(temp.path(), &same_env).unwrap(), first);
-        let second_env =
-            effective_environment(values, [("QS_SWIFT_TEST_SETTING".into(), "second".into())]);
+        let second_env = Environment::from_values(
+            values,
+            [
+                ("QS_SWIFT_TEST_TRACE".into(), trace.clone().into_os_string()),
+                ("QS_SWIFT_TEST_SETTING".into(), "second".into()),
+            ],
+        );
         let second = helper(temp.path(), &second_env).unwrap();
         assert_ne!(first, second);
         let log = std::fs::read_to_string(trace).unwrap();

@@ -492,7 +492,7 @@ pub fn run_swift_exact_with_env(
         .write(true)
         .create_new(true)
         .open(output_dir.join("stderr"))?;
-    let mut cmd = Command::new("swift");
+    let mut cmd = crate::lang::swift::environment::current().command("swift");
     if cwd.join("Package.resolved").is_file() {
         cmd.args(["test", "--force-resolved-versions"]);
     } else {
@@ -508,10 +508,6 @@ pub fn run_swift_exact_with_env(
         .env_remove("CARGO_TARGET_DIR")
         .stdout(Stdio::from(out.try_clone()?))
         .stderr(Stdio::from(err.try_clone()?));
-    if let Some(settings) = crate::sandbox::current() {
-        cmd.envs(settings.swift_environment().iter().cloned());
-    }
-    cmd.env_remove("QS_MUTANT").env_remove("QS_RECORD_SITES");
     let _sandbox = sandbox(&mut cmd)?;
     if let Some(sandbox) = _sandbox.as_ref() {
         if !extra_env

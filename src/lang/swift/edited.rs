@@ -163,7 +163,7 @@ pub(crate) fn validate_generation(
     );
     anyhow::ensure!(receipt.worker.is_dir() && crate::worktree::head(&receipt.worker)? == map.commit,
         "Swift generation worker is missing or at a different commit; run `quicksilver build --rebuild`");
-    super::verify(cfg, map, &receipt.worker)?;
+    super::verify(cfg, map, &receipt.worker, false)?;
     anyhow::ensure!(
         swift_worker_diff_hash(&receipt.worker)? == receipt.worker_diff_sha256,
         "Swift generation worker changed; run `quicksilver build --rebuild`"
@@ -240,7 +240,7 @@ pub(crate) fn build(
     let scratch = crate::util::sha256_bytes(paths.state.as_os_str().as_encoded_bytes());
     let worker_name = |number| format!("edited-{}-{number}", &scratch[..16]);
     let worker = super::worker(cfg, &worker_name(generation), &map.commit)?;
-    super::verify(cfg, map, &worker)?;
+    super::verify(cfg, map, &worker, true)?;
     super::compile(cfg, map, &worker, &run_dir, &arms)?;
     let receipt = SwiftGeneration {
         map_id: map.map_id.clone(),

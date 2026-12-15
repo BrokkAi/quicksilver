@@ -2,6 +2,7 @@
 //! package, leaving its dependencies available in the same Git checkout.
 pub(crate) mod builtin;
 pub(crate) mod edited;
+pub(crate) mod environment;
 mod package;
 pub(crate) mod syntax;
 pub(crate) mod test_run;
@@ -27,18 +28,34 @@ pub(crate) fn worker(cfg: &Config, name: &str, commit: &str) -> Result<PathBuf> 
     Ok(dir)
 }
 
-// Include test policy in the input digest. Persist no environment values.
-fn fingerprint(cfg: &Config, package: &package::Package) -> Result<String> {
+// Compare execution settings before capturing edits or reusing any verdict.
+// Only the digest is persisted, including for configured test variables.
+fn execution_digest(cfg: &Config) -> Result<String> {
     Ok(crate::util::sha256_bytes(&serde_json::to_vec(&(
-        &package.fingerprint,
+        environment::current().digest(),
         &cfg.test_env,
         &cfg.skip_tests,
         cfg.sandbox,
+        &cfg.sandbox_dir,
+        cfg.timeout_floor,
+        &cfg.test_budget,
         include_str!("helper.swift"),
     ))?))
 }
 
-pub(crate) fn verify(cfg: &Config, map: &SiteMap, worker: &Path) -> Result<()> {
+pub(crate) fn check_settings(cfg: &Config, map: &SiteMap) -> Result<()> {
+    let inputs = map
+        .swift_inputs
+        .as_ref()
+        .context("missing Swift map inputs")?;
+    ensure!(
+        inputs.execution_digest == execution_digest(cfg)?,
+        "Swift environment or test settings changed, run quicksilver map again"
+    );
+    Ok(())
+}
+
+fn verify(cfg: &Config, map: &SiteMap, worker: &Path, materialize: bool) -> Result<()> {
     ensure!(
         worktree::head(&cfg.repo_root)? == map.commit && cfg.prefix == map.prefix,
         "Swift map is for a different checkout or commit, run quicksilver map again"
@@ -48,17 +65,18 @@ pub(crate) fn verify(cfg: &Config, map: &SiteMap, worker: &Path) -> Result<()> {
         .as_ref()
         .context("missing Swift map inputs")?;
     let pinned = inputs.resolution.as_deref().map(str::as_bytes);
-    let package = package::prepare(cfg, worker, pinned, true)?;
+    let package = package::prepare(cfg, worker, pinned, true, materialize)?;
     ensure!(
-        inputs.fingerprint == fingerprint(cfg, &package)? && pinned == package.resolution.as_deref(),
-        "Swift toolchain, dependencies, artifacts or test settings changed, run quicksilver map again"
+        inputs.fingerprint == package.fingerprint && pinned == package.resolution.as_deref(),
+        "Swift toolchain, dependencies or artifacts changed, run quicksilver map again"
     );
     Ok(())
 }
 
 pub(crate) fn check_inputs(cfg: &Config, map: &SiteMap) -> Result<()> {
+    check_settings(cfg, map)?;
     let dir = worker(cfg, worktree::MAIN, &map.commit)?;
-    verify(cfg, map, &dir)
+    verify(cfg, map, &dir, true)
 }
 
 pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>)> {
@@ -68,7 +86,7 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     paths.ensure()?;
     // Unlike Cargo, SwiftPM permits a source target rooted at target/.
     let files = sitemap::tracked_file_hashes_except(&worker, |_| false)?;
-    let package = package::prepare(cfg, &worker, None, name != "list")?;
+    let package = package::prepare(cfg, &worker, None, name != "list", true)?;
     for target in &cfg.packages {
         ensure!(
             package.sources.contains_key(target),
@@ -94,9 +112,16 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
                 continue;
             }
             let source = std::fs::read_to_string(worktree::checked_source_path(&worker, path)?)?;
-            for f in
-                syntax::scan(&paths.session, &source).with_context(|| format!("scan {path}"))?
+            let functions =
+                syntax::scan(&paths.session, &source).with_context(|| format!("scan {path}"))?;
+            if let Some(reason) = functions
+                .first()
+                .and_then(|f| f.dropped.as_deref())
+                .filter(|reason| reason.contains("#column"))
             {
+                eprintln!("skipping {path}: {reason}");
+            }
+            for f in functions {
                 if diff
                     .as_ref()
                     .is_some_and(|d| !d.selects(path, f.start_line, f.end_line))
@@ -152,7 +177,8 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
     let map = SiteMap {
         language: Language::Swift,
         swift_inputs: Some(sitemap::SwiftInputs {
-            fingerprint: fingerprint(cfg, &package)?,
+            execution_digest: execution_digest(cfg)?,
+            fingerprint: package.fingerprint,
             resolution: package.resolution.map(String::from_utf8).transpose()?,
         }),
         go_provenance: None,

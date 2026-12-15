@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
@@ -30,7 +29,7 @@ pub(crate) fn build_and_list(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let mut command = Command::new("swift");
+    let mut command = super::environment::current().command("swift");
     command
         .current_dir(worker)
         .args(["test", "list", "--scratch-path"])

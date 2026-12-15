@@ -1317,6 +1317,7 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
         bail!("Go build support is not yet wired");
     }
     let _target_lease = if map.language == crate::lang::Language::Swift {
+        crate::lang::swift::check_settings(cfg, &map)?;
         None
     } else {
         crate::artifacts::TargetLease::if_needed(cfg, &map.worker)?
@@ -1328,7 +1329,7 @@ pub fn build(cfg: &Config, paths: &Paths, sources: &CaptureSources) -> Result<Bu
             "the map is not for HEAD; run `cargo quicksilver map` before carrying or rebuilding mutants"
         );
     }
-    if cfg.build_env != map.build_env {
+    if cfg.language != crate::lang::Language::Swift && cfg.build_env != map.build_env {
         warn!(
             "[build-env] in quicksilver.toml differs from the one `map` used, so these binaries may not behave as the map recorded; run `cargo quicksilver map` again"
         );

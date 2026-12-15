@@ -104,15 +104,36 @@ sources. It maps functions and methods, including actor methods and
 `async throws` functions. Built-ins cover common numeric, Boolean, string,
 optional and void returns. The map lists unsupported declarations in
 `dropped`. Local functions inside a mapped function belong to its body.
+Instrumentation can change column numbers, so Quicksilver reports and
+skips files containing an explicit Swift `#column` expression. Comments
+and ordinary strings mentioning `#column` are safe. Calls to a function
+whose default argument uses `#column` in another file may still see a
+different column.
 
 Keep relative package dependencies in the same repository. Prepare any
 ignored local `.xcframework` and generated Swift bindings before running
 Quicksilver. It copies these inputs into its worktrees, including ignored
 Swift files under `Sources/` in packages that declare local binary targets.
+If framework metadata is committed and the binary payload is ignored,
+Quicksilver fills in the missing files while keeping the committed metadata.
 For versioned dependencies, Quicksilver resolves the package in its worktree
 and saves `Package.resolved` with the coverage map. Edited builds reuse
 those revisions even if a newer version becomes available. Run `map` again
-after changing the toolchain, dependencies, binary inputs or test settings.
+after changing the toolchain, dependencies, binary inputs or test settings,
+including `--timeout-floor-ms` and `[test-budget]`.
+
+Swift commands inherit a limited set of system, locale and toolchain
+variables, including `PATH`, `HOME`, `TMPDIR`, `DEVELOPER_DIR`, `SDKROOT` and
+`TOOLCHAINS`. Quicksilver records a digest of those values in the map.
+Set other inputs in the selected package's `quicksilver.toml`. Use
+`[build-env]` for values needed by the manifest or compiler and `[test-env]`
+for values needed by a test. For example, a package with optional camera
+fixtures can enable them with this setting.
+
+```toml
+[test-env]
+AUTOCULL_CAMERA_FIXTURES = "/absolute/path/to/camera-fixtures"
+```
 
 Quicksilver checks the original and instrumented tests and records which
 functions each test enters. Each invocation uses `swift test --skip-build
