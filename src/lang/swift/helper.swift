@@ -274,7 +274,6 @@ final class Collector: SyntaxVisitor {
   let typeNames: TypeNameFinder
   let ordinary: Set<Int>
   let hasBareCR: Bool
-  var nameOffsets: [Int] = []
   var functions: [Function] = []
   var contexts: [[String]] = []
   var bodies: [Int: (CodeBlockSyntax, Bool)] = [:]
@@ -417,7 +416,6 @@ final class Collector: SyntaxVisitor {
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
         dropped: decision.reason, needsIndex: decision.needsIndex && candidate != nil,
         candidate: candidate))
-    nameOffsets.append(nameOffset)
     contexts.append(Array(context.reversed()))
     if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }
     return .skipChildren
@@ -617,39 +615,6 @@ func scan(
   return visitor.functions
 }
 
-// Proof belongs to the original declaration, not a byte position in an edit.
-// Match the raw declaration name and syntax context without concatenating them;
-// transfer only unique matches on both sides.
-private struct CaptureIdentity: Hashable {
-  var name: String
-  var context: [String]
-}
-
-func editedOrdinary(
-  original: Collector, edited: Collector, ordinary: Set<Int>
-) -> Set<Int> {
-  func identities(_ collector: Collector) -> [CaptureIdentity] {
-    collector.functions.indices.map {
-      CaptureIdentity(name: collector.functions[$0].name, context: collector.contexts[$0])
-    }
-  }
-  let before = identities(original)
-  let after = identities(edited)
-  var originalCounts: [CaptureIdentity: Int] = [:]
-  var editedCounts: [CaptureIdentity: Int] = [:]
-  for identity in before { originalCounts[identity, default: 0] += 1 }
-  for identity in after { editedCounts[identity, default: 0] += 1 }
-  let proven = Set(
-    before.enumerated().compactMap { index, identity in
-      ordinary.contains(original.nameOffsets[index]) && originalCounts[identity] == 1
-        && editedCounts[identity] == 1 ? identity : nil
-    })
-  return Set(
-    after.enumerated().compactMap { index, identity in
-      proven.contains(identity) ? edited.nameOffsets[index] : nil
-    })
-}
-
 func ordinaryLists(_ request: Request, count: Int) throws -> [[Int]] {
   guard let ordinary = request.ordinary else { return Array(repeating: [], count: count) }
   guard ordinary.count == count else {
@@ -685,16 +650,27 @@ func run(_ request: Request) throws -> Any {
       throw NSError(domain: "missing batch sources or shadows", code: 1)
     }
     let ordinary = Set(try ordinaryLists(request, count: 1)[0])
-    if ordinary.isEmpty { return try encodeValue(sources.map { scan($0, shadows: shadows) }) }
     guard let source = sources.first else { return try encodeValue([[Function]]()) }
-    let trees = sources.map { Parser.parse(source: $0) }
-    let (original, _) = collect(source, shadows: shadows, tree: trees[0])
-    var functions = [scan(source, shadows: shadows, ordinary: ordinary, tree: trees[0])]
-    for index in sources.indices.dropFirst() {
-      let edit = sources[index]
-      let (edited, _) = collect(edit, shadows: shadows, tree: trees[index])
-      let proof = editedOrdinary(original: original, edited: edited, ordinary: ordinary)
-      functions.append(scan(edit, shadows: shadows, ordinary: proof, tree: trees[index]))
+    let original = scan(source, shadows: shadows, ordinary: ordinary)
+    var functions = [original]
+    for edit in sources.dropFirst() {
+      var edited = scan(edit, shadows: shadows)
+      // Rust validates every byte outside mapped bodies after this alignment.
+      // A changed declaration list must never transfer any original proof.
+      if original.count == edited.count
+        && zip(original, edited).allSatisfy({ $0.name == $1.name })
+      {
+        for index in edited.indices {
+          guard let old = original[index].candidate, ordinary.contains(old.offset),
+            let candidate = edited[index].candidate,
+            edited[index].dropped == potentialBuilderReason
+          else { continue }
+          edited[index].dropped = nil
+          edited[index].needsIndex = false
+          edited[index].replacements = candidate.replacements
+        }
+      }
+      functions.append(edited)
     }
     return try encodeValue(functions)
   case "discover":

@@ -407,6 +407,9 @@ struct NativeTests {
       get(capture[1], "flag").dropped == nil && get(capture[1], "noop").dropped == nil,
       "shifted proofs must follow unique identities")
     check(
+      get(capture[1], "flag").replacements == ["{ return false }"],
+      "transferred proof must restore the edited candidate replacements")
+    check(
       get(capture[1], "built").dropped == guardReason, "colliding offset must not certify a builder"
     )
     check(
@@ -439,8 +442,8 @@ struct NativeTests {
       check(second.dropped == nil, "proven branch must survive unchanged and shifted edits")
     }
 
-    // Identical raw names in the same context are genuinely ambiguous even if
-    // they appear in distinct #if directives.
+    // Ordered, disambiguated names let an unchanged same-context declaration
+    // retain proof for its exact occurrence.
     let duplicate = """
       struct D: Codable {
       #if A
@@ -459,8 +462,77 @@ struct NativeTests {
           "scanBatch", sources: [duplicate, duplicate],
           shadows: duplicateShadows, ordinary: [[duplicateProof]])), as: [[Function]].self)
     check(
-      duplicates[1].allSatisfy { $0.dropped == guardReason },
-      "same-context ambiguity must never transfer proof")
+      duplicates[1].count == 2 && duplicates[1][0].dropped == guardReason
+        && duplicates[1][1].dropped == nil,
+      "unchanged same-context declarations must retain only the proven occurrence")
+
+    let separateElse = """
+      struct Platforms: Codable {
+      #if os(macOS)
+      func macOnly() -> Bool { true }
+      #else
+      func shared() -> Bool { false }
+      #endif
+      #if os(Linux)
+      func linuxOnly() -> Bool { true }
+      #else
+      func shared() -> Bool { true }
+      #endif
+      }
+      """
+    let platformShadows = targetShadows([separateElse])
+    let secondElseProof = nameOffset(separateElse, "shared")
+    let firstElseRange = separateElse.range(of: "func shared(")!
+    let firstElseProof = separateElse[..<firstElseRange.lowerBound].utf8.count + "func ".utf8.count
+    let shiftedElse = separateElse.replacingOccurrences(
+      of: "func macOnly() -> Bool { true }", with: "func macOnly() -> Bool { 1 == 1 }")
+    let changedBoundary = separateElse.replacingOccurrences(
+      of: "#else\nfunc shared() -> Bool { true }",
+      with: "#elseif os(iOS)\nfunc shared() -> Bool { true }")
+    let platformScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [separateElse, separateElse, shiftedElse, changedBoundary],
+          shadows: platformShadows, ordinary: [[secondElseProof]])), as: [[Function]].self)
+    for scan in platformScans[1...2] {
+      let shared = scan.filter { $0.name.contains(".shared(") }
+      check(
+        shared.count == 2 && shared[0].dropped == guardReason && shared[1].dropped == nil,
+        "separate #else contexts must preserve only the ordered proven occurrence")
+    }
+    let changedShared = platformScans[3].filter { $0.name.contains(".shared(") }
+    check(
+      changedShared.count == 2 && changedShared.allSatisfy { $0.dropped == guardReason },
+      "changed branch names must not transfer proof")
+    let firstProofScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [separateElse, shiftedElse], shadows: platformShadows,
+          ordinary: [[firstElseProof]])), as: [[Function]].self)
+    let firstProofShared = firstProofScans[1].filter { $0.name.contains(".shared(") }
+    check(
+      firstProofShared[0].dropped == nil && firstProofShared[1].dropped == guardReason,
+      "proof for the first branch must not leak into the second")
+    let malformedEdit = separateElse.replacingOccurrences(
+      of: "func shared() -> Bool { true }", with: "func shared() -> Bool { let = }")
+    let malformedScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [separateElse, malformedEdit], shadows: platformShadows,
+          ordinary: [[secondElseProof]])), as: [[Function]].self)
+    let malformed = malformedScans[1].last { $0.name.contains(".shared(") }!
+    check(
+      malformed.dropped == "invalid syntax" && malformed.candidate == nil,
+      "proof must never recover invalid syntax")
+    let locationEdit = separateElse + "\nlet location = #line"
+    let locationScans = try decoded(
+      run(
+        request(
+          "scanBatch", sources: [separateElse, locationEdit], shadows: platformShadows,
+          ordinary: [[secondElseProof]])), as: [[Function]].self)
+    check(
+      locationScans[1].allSatisfy { $0.dropped == "file contains #line" && $0.candidate == nil },
+      "proof must never recover location exclusions")
 
     let unique = "struct D: Codable { func same() -> Bool { true } }"
     let ambiguous =

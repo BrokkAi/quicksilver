@@ -23,6 +23,8 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 22:01Z) Passed the changed-line and test-dependency regression cases. Applied second review feedback by deriving the need for a list build from the actual built-in replacements hidden by the guard.
 - [x] (2026-12-15 22:03Z) Verified the expanded CLI diff fixture, native Swift tests, formatting, Clippy and library tests. With a broken package, selecting the newly added opaque, empty and custom-return methods alongside an edited free function listed only the free function and produced no build warning.
 - [x] (2026-12-15 22:31Z) Reproduced an escaped method name mismatch after review. Used SwiftSyntax's existing name tokens to match the compiler index, including the opening backtick. Removed the indexed rescan from list.
+- [x] (2026-12-15 22:34Z) Verified the escaped helpers and escaped imported witness in the CLI campaign. The new native tests also cover collisions at both positions of an escaped name.
+- [x] (2026-12-15 22:37Z) Simplified capture and verified the native regression for separate #else branches with proof for either declaration. The Swift CLI and staged-binding tests also passed after the index changes.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -40,6 +42,8 @@ SwiftPM can normalize a target name such as Fixture-Model to Fixture_Model. Sele
 On this host both SwiftBuild and the native SwiftPM backend included the test dependency in their default builds. The reported omission did not reproduce on Swift 6.4.4. With an explicit --target both backends still indexed Fixture-Model and skipped the unrelated App product.
 
 For a backtick-escaped method, Swift 6.4.4 IndexStore reports a name without the backticks and a column pointing at the opening backtick. The original byte-prefix check missed both ordinary methods in a Codable probe. After matching compiler names to SwiftSyntax tokens the same probe recovered byte offsets 51 and 87 and left the imported builder witness at 161 excluded.
+
+Two separate conditional blocks can each have an #else branch that defines the same function. The raw context then contains only #else for both functions. Discovery already assigns each of them a distinct qualified name. A separate name and context table for capture lost the distinction, even when the edited body was elsewhere in the same file.
 
 
 ## Decision Log
@@ -65,6 +69,9 @@ For a backtick-escaped method, Swift 6.4.4 IndexStore reports a name without the
   Date/Author: 2026-12-15, Codex.
 - Decision: Use the syntax trees parsed for target discovery for both type collection and method discovery. Return each candidate token's spelling, location and possible replacements to the adapter. Give the index reader the tokens after discovery and apply confirmed matches to the saved results.
   Rationale: The review check-in raised the cost of parsing twice. The reader only needs the symbol name and the possible compiler positions. This keeps the Swift spelling rules in SwiftSyntax and removes the need to reread source files in the index reader or rescan them after an indexed build. Reject a token when multiple definitions can refer to it, including any known witness.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Use the ordered, qualified function names already assigned by discovery to pair the two scans in edited capture.
+  Rationale: A body edit can move offsets without changing the sequence of declarations. Each original token with proof may enable its matching edited candidate. The Rust adapter still reconstructs the entire file and checks every byte outside the mapped bodies.
   Date/Author: 2026-12-15, Codex.
 
 
@@ -148,3 +155,5 @@ Revision 3, 2026-12-15. Recorded the scope of indexed list builds after review a
 Revision 4, 2026-12-15. Narrowed list builds to changes that can affect the output. Kept the map's broader set of editable sites.
 
 Revision 5, 2026-12-15. Moved name matching onto the tokens from discovery to support escaped identifiers without another parse.
+
+Revision 6, 2026-12-15. Reused the qualified names from discovery during edited capture to distinguish methods in separate fallback branches.

@@ -29,6 +29,14 @@ struct Item: Codable {
     func isEmpty() -> Bool { value == 0 }
     func `class`() -> Bool { value == 0 }
     func `ordinary`() -> Int { value }
+#if os(macOS)
+#else
+    func conditional() -> Bool { value == 0 }
+#endif
+#if !os(macOS)
+#else
+    func conditional() -> Bool { value == 0 }
+#endif
     func localHelper() { _ = value }
 }
 class Base {}
@@ -134,6 +142,7 @@ final class FixtureTests: XCTestCase {
         XCTAssertFalse(item.isEmpty())
         XCTAssertFalse(item.`class`())
         XCTAssertEqual(item.`ordinary`(), 1)
+        XCTAssertFalse(item.conditional())
         item.localHelper()
         XCTAssertFalse(item.extensionFlag())
         item.extensionHelper()
@@ -194,6 +203,7 @@ final class FixtureTests: XCTestCase {
         "Item.isEmpty()",
         "Item.`class`()",
         "Item.`ordinary`()",
+        "Item.conditional()",
         "Item.localHelper()",
         "Item.extensionFlag()",
         "Item.extensionHelper()",
@@ -252,6 +262,33 @@ final class FixtureTests: XCTestCase {
         .map(|site| site["fqn"].as_str().unwrap())
         .collect();
     assert_eq!(listed_names, mapped_names, "list and map disagree: {map}");
+    let conditional_sites: Vec<_> = sites
+        .iter()
+        .filter(|s| {
+            s["fqn"]
+                .as_str()
+                .is_some_and(|f| f.contains("Item.conditional()"))
+        })
+        .collect();
+    let conditional_dropped: Vec<_> = map["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d[1].as_str()
+                .is_some_and(|f| f.contains("Item.conditional()"))
+        })
+        .collect();
+    assert_eq!(conditional_sites.len(), 1, "{map}");
+    assert_eq!(conditional_dropped.len(), 1, "{map}");
+    assert_eq!(
+        conditional_dropped[0][2], "potential implicit result builder witness",
+        "{map}"
+    );
+    assert_ne!(
+        conditional_sites[0]["fqn"], conditional_dropped[0][1],
+        "{map}"
+    );
     for name in witnesses {
         assert!(
             map["dropped"]
