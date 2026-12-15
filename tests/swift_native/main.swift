@@ -237,6 +237,108 @@ struct NativeTests {
     check(
       customCapture[1].first { $0.name.contains(".custom(") }?.dropped == nil,
       "ordinary zero-mutant method must remain capturable")
+    // Candidate coordinates are SwiftSyntax token positions, in UTF-8 bytes.
+    let tokenSource = """
+      // 🧪
+      struct Names: Proto {
+        func /* 🧪 */ `repeat`() -> Bool { true }
+        func explicit() -> Bool { return true }
+        func custom() -> Custom { value }
+        func _body(configuration: Int) -> Bool { true }
+        func `_apply`(to: Int) -> Bool { return true }
+        func _body(other: Int) -> Bool { true }
+        @Custom func excluded() -> Bool { true }
+      }
+      """
+    let tokenFunctions = try decoded(run(request("scan", tokenSource)), as: [Function].self)
+    func tokenFunction(_ name: String) -> Function {
+      tokenFunctions.first { $0.name.contains(name) }!
+    }
+    let escapedCandidate = tokenFunction("`repeat`(").candidate!
+    let tokenRange = tokenSource.range(of: "`repeat`")!
+    let tokenOffset = tokenSource[..<tokenRange.lowerBound].utf8.count
+    let tokenPrefix = tokenSource[..<tokenRange.lowerBound]
+    let expectedLine = tokenPrefix.utf8.filter { $0 == 10 }.count + 1
+    let expectedColumn = tokenPrefix.utf8.reversed().prefix { $0 != 10 }.count + 1
+    check(
+      escapedCandidate.name == "repeat" && escapedCandidate.escaped
+        && escapedCandidate.offset == tokenOffset && escapedCandidate.line == expectedLine
+        && escapedCandidate.column == expectedColumn
+        && escapedCandidate.replacements == ["{ return false }"],
+      "escaped candidate must use the opening backtick and UTF-8 coordinates")
+    let startRow = IndexMethodRow(
+      name: "repeat()", line: escapedCandidate.line,
+      column: escapedCandidate.column, eligible: true)
+    let insideRow = IndexMethodRow(
+      name: "repeat()", line: escapedCandidate.line,
+      column: escapedCandidate.column + 1, eligible: true)
+    let witnessRow = IndexMethodRow(
+      name: "repeat()", line: escapedCandidate.line,
+      column: escapedCandidate.column + 1, eligible: false)
+    check(
+      matchIndexCandidates([escapedCandidate], rows: [startRow]) == [tokenOffset],
+      "index may report an escaped name at the opening backtick")
+    check(
+      matchIndexCandidates([escapedCandidate], rows: [insideRow]) == [tokenOffset],
+      "index may report an escaped name just inside the backtick")
+    check(
+      matchIndexCandidates([escapedCandidate], rows: [startRow, witnessRow]).isEmpty,
+      "colliding witness rows must invalidate otherwise eligible evidence")
+    check(
+      matchIndexCandidates([escapedCandidate, escapedCandidate], rows: [startRow]).isEmpty,
+      "duplicate candidates must fail closed")
+    let wrongName = IndexMethodRow(
+      name: "other()", line: escapedCandidate.line,
+      column: escapedCandidate.column, eligible: true)
+    check(
+      matchIndexCandidates([escapedCandidate], rows: [wrongName]).isEmpty,
+      "a position collision with another method must not match")
+    let normalizedCandidate = IndexCandidate(
+      name: "é", line: 1, column: 1, offset: 0,
+      escaped: false, replacements: [])
+    let normalizedRow = IndexMethodRow(name: "e\u{301}()", line: 1, column: 1, eligible: true)
+    check(
+      matchIndexCandidates([normalizedCandidate], rows: [normalizedRow]).isEmpty,
+      "index method names must match byte-for-byte")
+    let explicitCandidate = tokenFunction(".explicit(").candidate!
+    check(
+      !explicitCandidate.escaped && explicitCandidate.replacements == ["{ return false }"],
+      "ordinary candidate must include explicit return and equivalent filtering")
+    check(
+      tokenFunction(".custom(").candidate?.replacements == [],
+      "custom return candidates remain available for edited-only mapping")
+    check(
+      tokenFunction("._body(configuration:").candidate == nil
+        && !tokenFunction("._body(configuration:").needsIndex,
+      "SwiftUI _body witness hole must not produce a candidate")
+    check(
+      tokenFunction(".`_apply`(to:").candidate == nil,
+      "escaped explicit-return SwiftUI _apply witness hole must not produce a candidate")
+    check(
+      tokenFunction("._body(other:").candidate != nil,
+      "different _body argument labels must remain candidates")
+    check(
+      tokenFunction(".excluded(").candidate == nil,
+      "independently excluded attributes must not produce candidates")
+    check(
+      locationFunctions[0].candidate == nil && broken[0].candidate == nil,
+      "location and invalid syntax exclusions must clear candidates")
+    let bareCR = "struct R: P {\rfunc f() -> Bool { true }\r}"
+    let bareCRFunctions = try decoded(run(request("scan", bareCR)), as: [Function].self)
+    check(
+      bareCRFunctions.count == 1 && bareCRFunctions[0].candidate == nil
+        && !bareCRFunctions[0].needsIndex, "bare CR source cannot safely match index locations")
+    let crlf = "struct R: P {\r\nfunc f() -> Bool { true }\r\n}"
+    let crlfFunctions = try decoded(run(request("scan", crlf)), as: [Function].self)
+    check(
+      crlfFunctions.count == 1 && crlfFunctions[0].candidate?.line == 2
+        && crlfFunctions[0].candidate?.column == 6,
+      "CRLF source must preserve UTF-8 candidate locations")
+    let freeFunction = try decoded(
+      run(request("scan", "func free() -> Bool { true }")), as: [Function].self)
+    check(
+      freeFunction.count == 1 && freeFunction[0].candidate == nil,
+      "free functions must not request index evidence")
     let flagOffset = nameOffset(policySource, "flag")
     let voidOffset = nameOffset(policySource, "noop")
     let explicitOffset = nameOffset(policySource, "explicit")

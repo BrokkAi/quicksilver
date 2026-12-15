@@ -2,6 +2,15 @@ import Foundation
 import SwiftParser
 import SwiftSyntax
 
+struct IndexCandidate: Codable {
+  var name: String
+  var line: Int
+  var column: Int
+  var offset: Int
+  var escaped: Bool
+  var replacements: [String]
+}
+
 struct Function: Codable {
   var name: String
   var startByte: Int
@@ -12,6 +21,7 @@ struct Function: Codable {
   var replacements: [String]
   var dropped: String?
   var needsIndex: Bool
+  var candidate: IndexCandidate?
 }
 struct Arm: Codable {
   var key: Int
@@ -28,6 +38,7 @@ struct IndexRequest: Codable {
   var store: String
   var module: String
   var files: [String]
+  var candidates: [[IndexCandidate]]
 }
 struct Request: Codable {
   var version: Int
@@ -154,6 +165,7 @@ struct Eligibility {
   var replacements: [String]
   var reason: String?
   var needsIndex: Bool
+  var candidateReplacements: [String]?
 }
 
 func eligibility(
@@ -244,6 +256,8 @@ func eligibility(
     let equivalent = value.isEmpty ? "{ return }" : "{ return " + value + " }"
     replacements.removeAll { $0 == equivalent }
   }
+  let candidateReplacements: [String]? =
+    nearestHasInheritance == true && reason == nil ? replacements : nil
   var needsIndex = false
   if guarded && !node.hasError && !body.hasError {
     needsIndex = !replacements.isEmpty
@@ -251,13 +265,15 @@ func eligibility(
     replacements = []
   }
   return Eligibility(
-    isVoid: isVoid, replacements: replacements, reason: reason, needsIndex: needsIndex)
+    isVoid: isVoid, replacements: replacements, reason: reason, needsIndex: needsIndex,
+    candidateReplacements: candidateReplacements)
 }
 
 final class Collector: SyntaxVisitor {
   let lineStarts: [Int]
   let typeNames: TypeNameFinder
   let ordinary: Set<Int>
+  let hasBareCR: Bool
   var nameOffsets: [Int] = []
   var functions: [Function] = []
   var contexts: [[String]] = []
@@ -265,6 +281,12 @@ final class Collector: SyntaxVisitor {
   init(_ source: String, _ typeNames: TypeNameFinder, ordinary: Set<Int> = []) {
     self.typeNames = typeNames
     self.ordinary = ordinary
+    // IndexStore reports lines after a bare CR as line 1, so its positions
+    // cannot safely identify declarations in that file.
+    let bytes = Array(source.utf8)
+    self.hasBareCR = bytes.indices.contains { index in
+      bytes[index] == 13 && (index + 1 == bytes.count || bytes[index + 1] != 10)
+    }
     self.lineStarts =
       [0] + source.utf8.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil }
     super.init(viewMode: .sourceAccurate)
@@ -371,11 +393,30 @@ final class Collector: SyntaxVisitor {
       }
       return lo
     }
+    let candidateLine = line(nameOffset)
+    let labelsForIndex = node.signature.parameterClause.parameters.map {
+      identifierName($0.firstName)
+    }
+    let indexName = identifierName(node.name)
+    let swiftUIHole =
+      (indexName == "_body" && labelsForIndex == ["configuration"])
+      || (indexName == "_apply" && labelsForIndex == ["to"])
+    let candidate: IndexCandidate?
+    if let replacements = decision.candidateReplacements, !hasBareCR && !swiftUIHole {
+      candidate = IndexCandidate(
+        name: indexName, line: candidateLine,
+        column: nameOffset - lineStarts[candidateLine - 1] + 1, offset: nameOffset,
+        escaped: node.name.text.hasPrefix("`") && node.name.text.hasSuffix("`"),
+        replacements: replacements)
+    } else {
+      candidate = nil
+    }
     functions.append(
       Function(
         name: name, startByte: start, bodyStartByte: bs, bodyEndByte: be,
         startLine: line(start), endLine: line(max(bs, be - 1)), replacements: decision.replacements,
-        dropped: decision.reason, needsIndex: decision.needsIndex))
+        dropped: decision.reason, needsIndex: decision.needsIndex && candidate != nil,
+        candidate: candidate))
     nameOffsets.append(nameOffset)
     contexts.append(Array(context.reversed()))
     if decision.reason == nil { bodies[bs] = (body, decision.isVoid) }
@@ -507,8 +548,12 @@ struct Discovery: Encodable {
 }
 
 func targetShadows(_ sources: [String]) -> ShadowInfo {
+  targetShadows(trees: sources.map { Parser.parse(source: $0) })
+}
+
+func targetShadows(trees: [SourceFileSyntax]) -> ShadowInfo {
   let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
-  for source in sources { typeNames.walk(Parser.parse(source: source)) }
+  for tree in trees { typeNames.walk(tree) }
   let names = typeNames.names.intersection(builtinTypeNames).sorted()
   var generics: [String: [String]] = [:]
   for (name, params) in typeNames.generics {
@@ -519,10 +564,11 @@ func targetShadows(_ sources: [String]) -> ShadowInfo {
   return info
 }
 
-func collect(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) -> (
-  Collector, String?
-) {
-  let tree = Parser.parse(source: source)
+func collect(
+  _ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = [],
+  tree: SourceFileSyntax? = nil
+) -> (Collector, String?) {
+  let tree = tree ?? Parser.parse(source: source)
   let typeNames = TypeNameFinder(viewMode: .sourceAccurate)
   if let shadows {
     typeNames.names.formUnion(shadows.names)
@@ -537,12 +583,16 @@ func collect(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) ->
   return (visitor, locationUse(tree))
 }
 
-func scan(_ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = []) -> [Function] {
-  let (visitor, location) = collect(source, shadows: shadows, ordinary: ordinary)
+func scan(
+  _ source: String, shadows: ShadowInfo?, ordinary: Set<Int> = [],
+  tree: SourceFileSyntax? = nil
+) -> [Function] {
+  let (visitor, location) = collect(source, shadows: shadows, ordinary: ordinary, tree: tree)
   if let location {
     for index in visitor.functions.indices {
       visitor.functions[index].dropped = "file contains \(location)"
       visitor.functions[index].needsIndex = false
+      visitor.functions[index].candidate = nil
       visitor.functions[index].replacements = []
     }
   }
@@ -622,7 +672,8 @@ func run(_ request: Request) throws -> Any {
       throw NSError(domain: "missing index request", code: 1)
     }
     return try ordinaryMethods(
-      library: index.library, store: index.store, module: index.module, files: index.files)
+      library: index.library, store: index.store, module: index.module, files: index.files,
+      candidates: index.candidates)
   case "types":
     return try encodeValue(targetShadows(request.sources ?? []))
   case "scan":
@@ -636,12 +687,14 @@ func run(_ request: Request) throws -> Any {
     let ordinary = Set(try ordinaryLists(request, count: 1)[0])
     if ordinary.isEmpty { return try encodeValue(sources.map { scan($0, shadows: shadows) }) }
     guard let source = sources.first else { return try encodeValue([[Function]]()) }
-    let (original, _) = collect(source, shadows: shadows)
-    var functions = [scan(source, shadows: shadows, ordinary: ordinary)]
-    for edit in sources.dropFirst() {
-      let (edited, _) = collect(edit, shadows: shadows)
+    let trees = sources.map { Parser.parse(source: $0) }
+    let (original, _) = collect(source, shadows: shadows, tree: trees[0])
+    var functions = [scan(source, shadows: shadows, ordinary: ordinary, tree: trees[0])]
+    for index in sources.indices.dropFirst() {
+      let edit = sources[index]
+      let (edited, _) = collect(edit, shadows: shadows, tree: trees[index])
       let proof = editedOrdinary(original: original, edited: edited, ordinary: ordinary)
-      functions.append(scan(edit, shadows: shadows, ordinary: proof))
+      functions.append(scan(edit, shadows: shadows, ordinary: proof, tree: trees[index]))
     }
     return try encodeValue(functions)
   case "discover":
@@ -652,11 +705,14 @@ func run(_ request: Request) throws -> Any {
       zip(indices, indices.dropFirst()).allSatisfy({ $0 < $1 })
     else { throw NSError(domain: "invalid discovery indices", code: 1) }
     let ordinary = try ordinaryLists(request, count: sources.count)
-    let shadows = targetShadows(sources)
+    let trees = sources.map { Parser.parse(source: $0) }
+    let shadows = targetShadows(trees: trees)
     return try encodeValue(
       Discovery(
         shadows: shadows,
-        functions: indices.map { scan(sources[$0], shadows: shadows, ordinary: Set(ordinary[$0])) })
+        functions: indices.map {
+          scan(sources[$0], shadows: shadows, ordinary: Set(ordinary[$0]), tree: trees[$0])
+        })
     )
   case "render":
     let ordinary = try ordinaryLists(request, count: 1)

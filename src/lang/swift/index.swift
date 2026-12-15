@@ -163,10 +163,59 @@ private struct Definition: Hashable {
   let path: IndexPath
   let line: Int, column: Int
   let extensionUSR: String?
+  let eligibleParent: Bool
 }
-private struct DefinitionLocation: Hashable {
-  let path: IndexPath
+
+// These rows include ineligible definitions so collisions cannot be hidden by
+// witness, USR, or extension filtering.
+struct IndexMethodRow {
+  let name: String
   let line: Int, column: Int
+  let eligible: Bool
+}
+
+private struct IndexPosition: Hashable {
+  let line: Int, column: Int
+}
+
+func matchIndexCandidates(_ candidates: [IndexCandidate], rows: [IndexMethodRow]) -> [Int] {
+  var rowsAt: [IndexPosition: [Int]] = [:]
+  for (index, row) in rows.enumerated() {
+    rowsAt[IndexPosition(line: row.line, column: row.column), default: []].append(index)
+  }
+  func positions(_ candidate: IndexCandidate) -> [IndexPosition] {
+    guard candidate.line > 0, candidate.column > 0 else { return [] }
+    let start = IndexPosition(line: candidate.line, column: candidate.column)
+    if candidate.escaped && candidate.column < Int.max {
+      return [start, IndexPosition(line: candidate.line, column: candidate.column + 1)]
+    }
+    return candidate.escaped ? [] : [start]
+  }
+  var candidatesAt: [IndexPosition: Set<Int>] = [:]
+  var offsets: [Int: Int] = [:]
+  for (index, candidate) in candidates.enumerated() {
+    for position in positions(candidate) { candidatesAt[position, default: []].insert(index) }
+    offsets[candidate.offset, default: 0] += 1
+  }
+  var matches: [Int] = []
+  for (index, candidate) in candidates.enumerated() {
+    guard candidate.offset >= 0, offsets[candidate.offset] == 1, !candidate.name.isEmpty else {
+      continue
+    }
+    let candidatePositions = positions(candidate)
+    guard !candidatePositions.isEmpty else { continue }
+    let candidateIndices = candidatePositions.reduce(into: Set<Int>()) {
+      $0.formUnion(candidatesAt[$1, default: []])
+    }
+    guard candidateIndices == [index] else { continue }
+    let rowIndices = candidatePositions.flatMap { rowsAt[$0, default: []] }
+    guard rowIndices.count == 1 else { continue }
+    let row = rows[rowIndices[0]]
+    let baseName = row.name.utf8.prefix { $0 != 40 }  // "("
+    guard row.eligible, baseName.elementsEqual(candidate.name.utf8) else { continue }
+    matches.append(candidate.offset)
+  }
+  return matches.sorted()
 }
 private final class Occurrences {
   let api: IndexAPI
@@ -241,17 +290,14 @@ private let collectOccurrence: IndexCallback = { context, occurrence in
   if rel.witness || roles & IndexRole.overrideOf != 0 { box.witnesses.insert(usr) }
   // Resolve extension parents after reading all records; protocol extensions
   // and ambiguous or missing extended nominal types remain unknown.
-  guard roles & IndexRole.definition != 0, roles & IndexRole.implicit == 0,
-    rel.parents.count == 1,
-    IndexKind.nominalTypes.contains(rel.parents[0].0)
-      || rel.parents[0].0 == IndexKind.extensionType,
+  guard roles & IndexRole.definition != 0,
     let name = indexString(api.symbolName(symbol)), !name.isEmpty
   else { return true }
-  // SwiftUI witnesses with these spellings can lack overrideOf even when the
-  // compiler infers a builder (observed on Swift 6.4 for TextFieldStyle).
-  // Keep the guard even on explicit returns: an edit may remove the return.
-  // https://outskirts.dev/docs/troubleshooting/#known-swift-bugs
-  if name == "_body(configuration:)" || name == "_apply(to:)" { return true }
+  let parentKind = rel.parents.count == 1 ? rel.parents[0].0 : nil
+  let eligibleParent =
+    roles & IndexRole.implicit == 0
+    && (parentKind.map { IndexKind.nominalTypes.contains($0) || $0 == IndexKind.extensionType }
+      ?? false)
   var line: UInt32 = 0
   var column: UInt32 = 0
   api.lineCol(occurrence, &line, &column)
@@ -262,14 +308,18 @@ private let collectOccurrence: IndexCallback = { context, occurrence in
   box.definitions.insert(
     Definition(
       usr: usr, name: name, path: box.path, line: Int(line), column: Int(column),
-      extensionUSR: rel.parents[0].0 == IndexKind.extensionType ? rel.parents[0].1 : nil))
+      extensionUSR: parentKind == IndexKind.extensionType ? rel.parents[0].1 : nil,
+      eligibleParent: eligibleParent))
   return true
 }
 
-func ordinaryMethods(library: String, store: String, module: String, files: [String]) throws
+func ordinaryMethods(
+  library: String, store: String, module: String, files: [String], candidates: [[IndexCandidate]]
+) throws
   -> [[Int]]
 {
-  guard !module.isEmpty, store.hasPrefix("/"), files.allSatisfy({ $0.hasPrefix("/") }),
+  guard files.count == candidates.count, !module.isEmpty, store.hasPrefix("/"),
+    files.allSatisfy({ $0.hasPrefix("/") }),
     Set(files.map(IndexPath.init)).count == files.count
   else { throw IndexFailure.invalid }
   if files.isEmpty { return [] }
@@ -325,65 +375,28 @@ func ordinaryMethods(library: String, store: String, module: String, files: [Str
     witnesses.formUnion(box.witnesses)
     for (usr, kinds) in box.extensions { extensions[usr, default: []].formUnion(kinds) }
   }
-  // A symbol that maps to multiple definition locations is not a reliable
-  // source-to-index match, even when neither occurrence reports a witness.
+  // Count every definition before eligibility filtering. A repeated USR is
+  // ambiguous even if one of its occurrences is a witness.
   var counts: [String: Int] = [:]
-  var locations: [DefinitionLocation: Int] = [:]
-  for definition in definitions {
-    counts[definition.usr, default: 0] += 1
-    locations[
-      DefinitionLocation(path: definition.path, line: definition.line, column: definition.column),
-      default: 0] += 1
-  }
+  for definition in definitions { counts[definition.usr, default: 0] += 1 }
   let definitionsByPath = Dictionary(grouping: definitions, by: \.path)
-  var result: [[Int]] = []
-  for file in files {
-    let bytes = [UInt8](try Data(contentsOf: URL(fileURLWithPath: file)))
-    var lines = [0]
-    var i = 0
-    var hasBareCarriageReturn = false
-    while i < bytes.count {
-      if bytes[i] == 13 {
-        i += 1
-        if i < bytes.count && bytes[i] == 10 {
-          i += 1
-        } else {
-          hasBareCarriageReturn = true
-        }
-        lines.append(i)
-      } else if bytes[i] == 10 {
-        i += 1
-        lines.append(i)
-      } else {
-        i += 1
-      }
-    }
-    // IndexStore can report every CR-only line as line 1. A matching token at
-    // that location would not prove it is the indexed definition.
-    if hasBareCarriageReturn {
-      result.append([])
-      continue
-    }
-    var offsets: Set<Int> = []
-    for def in definitionsByPath[IndexPath(file), default: []]
-    where counts[def.usr] == 1 && !witnesses.contains(def.usr) {
-      guard locations[DefinitionLocation(path: def.path, line: def.line, column: def.column)] == 1
-      else { continue }
+  return zip(files, candidates).map { file, fileCandidates in
+    let rows = definitionsByPath[IndexPath(file), default: []].map { def in
+      let validExtension: Bool
       if let ext = def.extensionUSR {
-        guard let kinds = extensions[ext], kinds.count == 1, let kind = kinds.first,
-          IndexKind.nominalTypes.contains(kind)
-        else { continue }
+        if let kinds = extensions[ext], kinds.count == 1, let kind = kinds.first {
+          validExtension = IndexKind.nominalTypes.contains(kind)
+        } else {
+          validExtension = false
+        }
+      } else {
+        validExtension = true
       }
-      guard def.line <= lines.count else { throw IndexFailure.invalid }
-      let start = lines[def.line - 1] + def.column - 1
-      let end = def.line < lines.count ? lines[def.line] : bytes.count
-      let token = Array(def.name.prefix { $0 != "(" }.utf8)
-      guard !token.isEmpty, start <= end, token.count <= end - start,
-        Array(bytes[start..<(start + token.count)]) == token
-      else { continue }
-      offsets.insert(start)
+      return IndexMethodRow(
+        name: def.name, line: def.line, column: def.column,
+        eligible: def.eligibleParent && counts[def.usr] == 1 && !witnesses.contains(def.usr)
+          && validExtension)
     }
-    result.append(offsets.sorted())
+    return matchIndexCandidates(fileCandidates, rows: rows)
   }
-  return result
 }

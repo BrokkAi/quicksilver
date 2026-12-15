@@ -27,6 +27,8 @@ const MODEL: &str = r#"import Contracts
 struct Item: Codable {
     var value: Int
     func isEmpty() -> Bool { value == 0 }
+    func `class`() -> Bool { value == 0 }
+    func `ordinary`() -> Int { value }
     func localHelper() { _ = value }
 }
 class Base {}
@@ -40,6 +42,9 @@ struct Local: Buildable {
     func explicit() -> Int { return 7 }
 }
 struct Cross {}
+struct Escaped: EscapedBuildable {
+    func `witness`() -> Int { 1; 2 }
+}
 func safeFallback() -> Bool { true }
 #if canImport(SwiftUI)
 import SwiftUI
@@ -105,6 +110,9 @@ let package = Package(name: "IndexFixture", platforms: [.macOS(.v13)],
         r#"@resultBuilder public struct SumBuilder {
     public static func buildBlock(_ args: Int...) -> Int { args.reduce(10, +) }
 }
+public protocol EscapedBuildable {
+    @SumBuilder func `witness`() -> Int
+}
 public protocol Buildable {
     @SumBuilder func single() -> Int
     @SumBuilder func multi() -> Int
@@ -124,12 +132,15 @@ final class FixtureTests: XCTestCase {
         XCTAssertTrue(safeFallback())
         let item = Item(value: 1)
         XCTAssertFalse(item.isEmpty())
+        XCTAssertFalse(item.`class`())
+        XCTAssertEqual(item.`ordinary`(), 1)
         item.localHelper()
         XCTAssertFalse(item.extensionFlag())
         item.extensionHelper()
         XCTAssertTrue(Child().childFlag())
         Child().childHelper()
         XCTAssertTrue(Cross().ordinary())
+        XCTAssertEqual(Escaped().`witness`(), 13)
         XCTAssertEqual(Local().single(), 13)
         XCTAssertEqual(Local().multi(), 13)
         XCTAssertEqual(Cross().single(), 13)
@@ -181,6 +192,8 @@ final class FixtureTests: XCTestCase {
     let mutants = listed.as_array().unwrap();
     let expected = [
         "Item.isEmpty()",
+        "Item.`class`()",
+        "Item.`ordinary`()",
         "Item.localHelper()",
         "Item.extensionFlag()",
         "Item.extensionHelper()",
@@ -211,6 +224,7 @@ final class FixtureTests: XCTestCase {
         );
     }
     let witnesses = [
+        "Escaped.`witness`()",
         "Local.single()",
         "Local.multi()",
         "Cross.single()",
@@ -286,27 +300,36 @@ final class FixtureTests: XCTestCase {
     write(
         &root,
         "Sources/Fixture/Model.swift",
-        &MODEL.replace(
-            "func isEmpty() -> Bool { value == 0 }",
-            "func isEmpty() -> Bool { true }",
-        ),
+        &MODEL
+            .replace(
+                "func isEmpty() -> Bool { value == 0 }",
+                "func isEmpty() -> Bool { true }",
+            )
+            .replace(
+                "func `ordinary`() -> Int { value }",
+                "func `ordinary`() -> Int { 0 }",
+            ),
     );
     must(&["build"]);
     write(&root, "Sources/Fixture/Model.swift", MODEL);
     let edited_path = tmp.path().join("edited.json");
     must(&["--json", edited_path.to_str().unwrap(), "test"]);
     let edited: Value = serde_json::from_slice(&fs::read(edited_path).unwrap()).unwrap();
-    assert!(
-        edited["mutants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["edits"].as_array().unwrap().iter().any(|e| e["fqn"]
-                .as_str()
-                .is_some_and(|f| f.contains("Item.isEmpty()")))
-                && m["verdict"]["kind"] == "caught"),
-        "{edited}"
-    );
+    for name in ["Item.isEmpty()", "Item.`ordinary`()"] {
+        assert!(
+            edited["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["edits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["fqn"].as_str().is_some_and(|f| f.contains(name)))
+                    && m["verdict"]["kind"] == "caught"),
+            "missing caught edited mutant {name}: {edited}"
+        );
+    }
     let report_path = tmp.path().join("run.json");
     let output = run(&["--json", report_path.to_str().unwrap(), "run"]);
     assert!(
@@ -342,7 +365,7 @@ final class FixtureTests: XCTestCase {
         &MODEL
             .replace(
                 "    func localHelper() { _ = value }\n}",
-                "    func localHelper() { _ = value }\n    func opaque() -> some Codable { self }\n    func empty() {}\n    func copy() -> Item { self }\n}",
+                "    func localHelper() { _ = value }\n    func opaque() -> some Codable { self }\n    func empty() {}\n    func copy() -> Item { self }\n    func _apply(to flag: Bool) -> Bool { flag }\n}",
             )
             .replace(
                 "func safeFallback() -> Bool { true }",

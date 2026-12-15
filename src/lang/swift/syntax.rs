@@ -1,6 +1,6 @@
 //! SwiftSyntax-based discovery and source instrumentation.
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -37,6 +37,19 @@ pub(crate) struct Function {
     pub replacements: Vec<String>,
     pub dropped: Option<String>,
     pub needs_index: bool,
+    candidate: Option<IndexCandidate>,
+}
+
+/// A SwiftSyntax name token and the built-ins the helper would allow if the
+/// compiler confirms the declaration is an ordinary method.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct IndexCandidate {
+    name: String,
+    line: usize,
+    column: usize,
+    offset: usize,
+    escaped: bool,
+    replacements: Vec<String>,
 }
 fn toolchain(env: &Environment) -> Result<Toolchain> {
     let mut hash = Sha256::new();
@@ -180,36 +193,69 @@ pub(super) struct Discovery {
     pub functions: Vec<Vec<Function>>,
 }
 
-/// Use the library from the same toolchain that produced the index.
-pub(super) fn ordinary_methods(
-    session: &Path,
-    store: &Path,
-    module: &str,
-    files: &[PathBuf],
-) -> Result<Vec<Vec<usize>>> {
-    let tc = toolchain(&environment::current()?)?;
-    let methods: Vec<Vec<usize>> = serde_json::from_value(call(
-        session,
-        serde_json::json!({"cmd":"index","source":"","index":{
-            "library":tc.index_library,"store":store,"module":module,"files":files
-        }}),
-    )?)?;
-    anyhow::ensure!(
-        methods.len() == files.len(),
-        "Swift index file count mismatch"
-    );
-    Ok(methods)
+impl Discovery {
+    /// Keep the compiler's view of the whole target, including files outside
+    /// the selection that can introduce conformances. Only send name tokens
+    /// for methods that discovery can use.
+    pub(super) fn apply_index(
+        &mut self,
+        session: &Path,
+        store: &Path,
+        module: &str,
+        files: &[PathBuf],
+        indices: &[usize],
+    ) -> Result<Vec<Vec<usize>>> {
+        let mut candidates = vec![Vec::new(); files.len()];
+        for (&i, functions) in indices.iter().zip(&self.functions) {
+            candidates[i].extend(functions.iter().filter_map(|f| f.candidate.as_ref()));
+        }
+        if candidates.iter().all(Vec::is_empty) {
+            return Ok(vec![Vec::new(); files.len()]);
+        }
+        let tc = toolchain(&environment::current()?)?;
+        let methods: Vec<Vec<usize>> = serde_json::from_value(call(
+            session,
+            serde_json::json!({"cmd":"index","source":"","index":{
+                "library":tc.index_library,"store":store,"module":module,"files":files,
+                "candidates":candidates
+            }}),
+        )?)?;
+        anyhow::ensure!(
+            methods.len() == files.len()
+                && methods.iter().zip(&candidates).all(|(offsets, tokens)| {
+                    offsets.windows(2).all(|w| w[0] < w[1])
+                        && offsets.iter().all(|offset| {
+                            tokens
+                                .binary_search_by_key(offset, |token| token.offset)
+                                .is_ok()
+                        })
+                }),
+            "Swift index returned invalid method offsets"
+        );
+        // Leave the conservative scan intact if any part of the request failed.
+        for (&i, functions) in indices.iter().zip(&mut self.functions) {
+            for f in functions {
+                if let Some(candidate) = f.candidate.take() {
+                    if methods[i].binary_search(&candidate.offset).is_ok() {
+                        f.dropped = None;
+                        f.replacements = candidate.replacements;
+                        f.needs_index = false;
+                    }
+                }
+            }
+        }
+        Ok(methods)
+    }
 }
 
 pub(super) fn discover_target(
     session: &Path,
     sources: &[String],
     indices: &[usize],
-    ordinary: Option<&[Vec<usize>]>,
 ) -> Result<Discovery> {
     let result: Discovery = serde_json::from_value(call(
         session,
-        serde_json::json!({"cmd":"discover", "source":"", "sources":sources, "indices":indices, "ordinary":ordinary}),
+        serde_json::json!({"cmd":"discover", "source":"", "sources":sources, "indices":indices}),
     )?)?;
     anyhow::ensure!(
         result.functions.len() == indices.len(),

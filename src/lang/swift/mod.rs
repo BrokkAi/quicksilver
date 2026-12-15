@@ -152,17 +152,14 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
         if indices.is_empty() {
             continue;
         }
-        let scan = |ordinary: Option<&[Vec<usize>]>| {
-            syntax::discover_target(&paths.session, &contents, &indices, ordinary)
-                .with_context(|| format!("scan Swift target {target}"))
-        };
-        let initial = listing.then(|| scan(None)).transpose()?;
+        let mut discovered = syntax::discover_target(&paths.session, &contents, &indices)
+            .with_context(|| format!("scan Swift target {target}"))?;
         // List only needs evidence that can expose a built-in replacement.
         // A map also needs ordinary methods that support edits alone.
-        let store = if let Some(result) = &initial {
+        let store = if listing {
             let needs_index = indices
                 .iter()
-                .zip(&result.functions)
+                .zip(&discovered.functions)
                 .any(|(&i, functions)| {
                     functions
                         .iter()
@@ -179,14 +176,10 @@ pub(crate) fn discover(cfg: &Config, name: &str) -> Result<(SiteMap, Vec<Mutant>
             baseline_store.clone()
         };
         let evidence = store.as_deref().and_then(|dir| {
-            syntax::ordinary_methods(&paths.session, dir, &package.modules[target], &paths_in_target)
+            discovered.apply_index(&paths.session, dir, &package.modules[target], &paths_in_target, &indices)
                 .inspect_err(|err| eprintln!("warning: cannot read Swift index for {target}, retaining conservative exclusions: {err:#}"))
                 .ok()
         });
-        let discovered = match (initial, evidence.as_deref()) {
-            (Some(result), None) => result,
-            (_, ordinary) => scan(ordinary)?,
-        };
         if let Some(mut evidence) = evidence {
             for &i in &indices {
                 if evidence[i].is_empty() {

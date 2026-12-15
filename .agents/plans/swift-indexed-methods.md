@@ -22,6 +22,7 @@ Issue 46 asks for both Boolean replacements of `Item.isEmpty()` when its body is
 - [x] (2026-12-15 21:57Z) Applied review feedback to list. Share the diff selection predicate between discovery and the build decision, and request the specific production target from SwiftPM.
 - [x] (2026-12-15 22:01Z) Passed the changed-line and test-dependency regression cases. Applied second review feedback by deriving the need for a list build from the actual built-in replacements hidden by the guard.
 - [x] (2026-12-15 22:03Z) Verified the expanded CLI diff fixture, native Swift tests, formatting, Clippy and library tests. With a broken package, selecting the newly added opaque, empty and custom-return methods alongside an edited free function listed only the free function and produced no build warning.
+- [x] (2026-12-15 22:31Z) Reproduced an escaped method name mismatch after review. Used SwiftSyntax's existing name tokens to match the compiler index, including the opening backtick. Removed the indexed rescan from list.
 - [ ] Review, publish and verify the resulting commits.
 
 
@@ -37,6 +38,8 @@ The [IndexStore limitations documented by outskirts](https://outskirts.dev/docs/
 SwiftPM can normalize a target name such as Fixture-Model to Fixture_Model. Select the compiler module via the target's c99name from swift package describe. IndexStore line numbers are unreliable in CR-only files. The reader accepts CRLF and withholds evidence for bare carriage returns.
 
 On this host both SwiftBuild and the native SwiftPM backend included the test dependency in their default builds. The reported omission did not reproduce on Swift 6.4.4. With an explicit --target both backends still indexed Fixture-Model and skipped the unrelated App product.
+
+For a backtick-escaped method, Swift 6.4.4 IndexStore reports a name without the backticks and a column pointing at the opening backtick. The original byte-prefix check missed both ordinary methods in a Codable probe. After matching compiler names to SwiftSyntax tokens the same probe recovered byte offsets 51 and 87 and left the imported builder witness at 161 excluded.
 
 
 ## Decision Log
@@ -59,6 +62,9 @@ On this host both SwiftBuild and the native SwiftPM backend included the test de
   Date/Author: 2026-12-15, Codex.
 - Decision: Compute replacements before applying the potential-builder guard. Signal the need for a list build only when the guard hides at least one replacement.
   Rationale: An opaque return, an unsupported declaration or a body whose only replacement is identical cannot add a built-in to the listing. Map still needs the index for editable methods without built-ins.
+  Date/Author: 2026-12-15, Codex.
+- Decision: Use the syntax trees parsed for target discovery for both type collection and method discovery. Return each candidate token's spelling, location and possible replacements to the adapter. Give the index reader the tokens after discovery and apply confirmed matches to the saved results.
+  Rationale: The review check-in raised the cost of parsing twice. The reader only needs the symbol name and the possible compiler positions. This keeps the Swift spelling rules in SwiftSyntax and removes the need to reread source files in the index reader or rescan them after an indexed build. Reject a token when multiple definitions can refer to it, including any known witness.
   Date/Author: 2026-12-15, Codex.
 
 
@@ -131,7 +137,7 @@ In the initial probe, both Item.isEmpty and a Void helper had only the parent re
 ## Interfaces and Dependencies
 
 
-The Swift function `ordinaryMethods(library:store:module:files:)` returns one array of byte offsets per input file. The Rust adapter validates the shape. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
+The Swift function `ordinaryMethods(library:store:module:files:candidates:)` returns one array of byte offsets per input file. The Rust adapter checks the offsets against the candidate tokens before using any matches. SwiftInputs stores `ordinary_methods[target][path]` with an empty default. The Swift helper applies `BuilderContext.provenNotBuilder` to the matched declaration only.
 
 Revision 1, 2026-12-15. Recorded the design, prototype evidence and validation before integration.
 
@@ -140,3 +146,5 @@ Revision 2, 2026-12-15. Recorded the integrated design, standalone SwiftPM probe
 Revision 3, 2026-12-15. Recorded the scope of indexed list builds after review and the expanded CLI fixture for changed-line selection and test-only dependencies.
 
 Revision 4, 2026-12-15. Narrowed list builds to changes that can affect the output. Kept the map's broader set of editable sites.
+
+Revision 5, 2026-12-15. Moved name matching onto the tokens from discovery to support escaped identifiers without another parse.
